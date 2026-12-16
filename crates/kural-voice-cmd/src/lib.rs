@@ -1,7 +1,13 @@
 //! Deterministic bilingual Tamil and English voice command router (`< 1 ms`).
 
+pub mod lang_detect;
 pub mod parser;
 pub mod router;
+
+pub use lang_detect::{
+    DetectedSpokenLanguage, LanguageDetectSource, StartLanguageResolution,
+    detect_spoken_language_from_text, resolve_start_spoken_language,
+};
 
 pub use parser::{
     AnchoredNumber, FUZZY_MATCH_THRESHOLD, FUZZY_MIN_CHARS, extract_anchored_number,

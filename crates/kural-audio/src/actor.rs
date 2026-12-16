@@ -456,6 +456,7 @@ enum ActorCommand {
 struct AudioHandleInner {
     cmd_tx: mpsc::Sender<ActorCommand>,
     actor_thread: thread::Thread,
+    shutdown_requested: Arc<AtomicBool>,
     rms_rx: watch::Receiver<f32>,
     state_rx: watch::Receiver<AudioState>,
     health_rx: watch::Receiver<AudioHealthStatus>,
@@ -464,6 +465,7 @@ struct AudioHandleInner {
 
 impl Drop for AudioHandleInner {
     fn drop(&mut self) {
+        self.shutdown_requested.store(true, Ordering::Release);
         let _ = self.cmd_tx.try_send(ActorCommand::Shutdown);
         self.actor_thread.unpark();
         if let Ok(mut guard) = self.thread.lock()
@@ -513,6 +515,8 @@ impl AudioHandle {
 
         let cfg = config.clone();
         let vad_impl = vad.unwrap_or_else(|| Box::new(EnergyZcrVad::default()));
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
+        let actor_shutdown = Arc::clone(&shutdown_requested);
 
         let join_handle = thread::Builder::new()
             .name("kural-audio-actor".to_string())
@@ -526,6 +530,7 @@ impl AudioHandle {
                     state_tx,
                     health_tx,
                     backend_mode,
+                    actor_shutdown,
                 );
                 let _ = ready_tx.send(());
                 actor.run_loop();
@@ -539,6 +544,7 @@ impl AudioHandle {
             inner: Arc::new(AudioHandleInner {
                 cmd_tx,
                 actor_thread,
+                shutdown_requested,
                 rms_rx,
                 state_rx,
                 health_rx,
@@ -786,6 +792,7 @@ impl AudioHandle {
 
     /// Explicitly shut down and join the `"kural-audio-actor"` OS thread.
     pub fn shutdown(&self) {
+        self.inner.shutdown_requested.store(true, Ordering::Release);
         let _ = self.inner.cmd_tx.try_send(ActorCommand::Shutdown);
         self.inner.actor_thread.unpark();
         if let Ok(mut guard) = self.inner.thread.lock()
@@ -1204,6 +1211,7 @@ struct AudioActor {
     rms_tx: watch::Sender<f32>,
     state_tx: watch::Sender<AudioState>,
     health_tx: watch::Sender<AudioHealthStatus>,
+    shutdown_requested: Arc<AtomicBool>,
     scratch_pop: Vec<f32>,
 }
 
@@ -1218,6 +1226,7 @@ impl AudioActor {
         state_tx: watch::Sender<AudioState>,
         health_tx: watch::Sender<AudioHealthStatus>,
         backend_mode: BackendMode,
+        shutdown_requested: Arc<AtomicBool>,
     ) -> Self {
         let origin = Instant::now();
         let master_volume = if config.master_volume.is_finite() {
@@ -1311,6 +1320,7 @@ impl AudioActor {
             rms_tx,
             state_tx,
             health_tx,
+            shutdown_requested,
             scratch_pop: vec![0.0_f32; 4096],
         }
     }
@@ -1318,6 +1328,10 @@ impl AudioActor {
     fn run_loop(&mut self) {
         let tick_dur = Duration::from_millis(ACTOR_TICK_MS);
         loop {
+            if self.shutdown_requested.load(Ordering::Acquire) {
+                self.fail_pending_on_shutdown();
+                break;
+            }
             let tick_start = Instant::now();
             if !self.drain_commands(tick_start) {
                 self.fail_pending_on_shutdown();
@@ -1331,6 +1345,10 @@ impl AudioActor {
             self.advance_echo_guard(now);
             self.publish_state();
 
+            if self.shutdown_requested.load(Ordering::Acquire) {
+                self.fail_pending_on_shutdown();
+                break;
+            }
             let elapsed = tick_start.elapsed();
             if elapsed < tick_dur && !self.has_pending_stream_work() {
                 thread::park_timeout(tick_dur - elapsed);

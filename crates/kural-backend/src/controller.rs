@@ -24,7 +24,9 @@ use kural_core::{
 };
 use kural_db::{KuralDb, UserStateStore};
 use kural_voice_cmd::{
-    RouterContext, is_likely_question, parse_quiz_choice, validate_voice_transcript,
+    DetectedSpokenLanguage, LanguageDetectSource, RouterContext, detect_spoken_language_from_text,
+    is_likely_question, parse_quiz_choice, resolve_start_spoken_language,
+    validate_voice_transcript,
 };
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -173,6 +175,7 @@ enum InternalMsg {
         session_id: u64,
         nav_epoch: u64,
         lang: kural_core::Language,
+        detected_language: Option<DetectedSpokenLanguage>,
         auto_triggered: bool,
         age_timed_out: bool,
         outcome: AgeOutcome,
@@ -1104,6 +1107,7 @@ impl BackendController {
                 session_id,
                 nav_epoch,
                 lang,
+                detected_language,
                 auto_triggered,
                 age_timed_out,
                 outcome,
@@ -1114,6 +1118,7 @@ impl BackendController {
                     session_id,
                     nav_epoch,
                     lang,
+                    detected_language,
                     auto_triggered,
                     age_timed_out,
                     outcome,
@@ -1624,6 +1629,7 @@ impl BackendController {
                             session_id,
                             nav_epoch,
                             lang,
+                            detected_language: None,
                             auto_triggered,
                             age_timed_out: false,
                             outcome: AgeOutcome::Retry(RetryReason::TooShort),
@@ -1642,6 +1648,7 @@ impl BackendController {
                             session_id,
                             nav_epoch,
                             lang,
+                            detected_language: None,
                             auto_triggered,
                             age_timed_out: false,
                             outcome: AgeOutcome::Retry(RetryReason::HardwareUnavailable),
@@ -1661,6 +1668,7 @@ impl BackendController {
                             session_id,
                             nav_epoch,
                             lang,
+                            detected_language: None,
                             auto_triggered,
                             age_timed_out: false,
                             outcome: AgeOutcome::Retry(RetryReason::TooShort),
@@ -1761,18 +1769,57 @@ impl BackendController {
                 return;
             }
 
-            let mut transcript: Option<String> = None;
+            let mut primary_txt: Option<String> = None;
             let mut caps: Option<SpeechCapabilities> = None;
+            let samples_for_alt = samples_16k.clone();
             if !samples_16k.is_empty()
                 && !task_cancel.is_cancelled()
                 && let Ok((txt, c)) = ai_worker.transcribe(samples_16k, lang).await
             {
                 let trimmed = txt.trim();
                 if !trimmed.is_empty() {
-                    transcript = Some(trimmed.to_string());
+                    primary_txt = Some(trimmed.to_string());
                 }
                 caps = Some(c);
             }
+
+            let primary_det = primary_txt
+                .as_deref()
+                .map(|t| detect_spoken_language_from_text(t, lang));
+            let skip_secondary = matches!(
+                primary_det,
+                Some(det) if det.source == LanguageDetectSource::ExplicitKeyword && det.language == lang
+            );
+            let secondary_txt =
+                if !skip_secondary && !samples_for_alt.is_empty() && !task_cancel.is_cancelled() {
+                    let alt_lang = match lang {
+                        kural_core::Language::Tamil => kural_core::Language::English,
+                        kural_core::Language::English => kural_core::Language::Tamil,
+                    };
+                    ai_worker
+                        .transcribe_secondary(samples_for_alt, alt_lang)
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+
+            let resolution = resolve_start_spoken_language(
+                primary_txt.as_deref(),
+                secondary_txt.as_deref(),
+                lang,
+            );
+            tracing::info!(
+                active_lang = %lang,
+                detected_lang = %resolution.detected.language,
+                detect_source = ?resolution.detected.source,
+                detect_confidence = resolution.detected.confidence,
+                primary_transcript = ?primary_txt,
+                secondary_transcript = ?secondary_txt,
+                chosen_transcript = ?resolution.chosen_transcript,
+                "Start-screen spoken language detection completed"
+            );
 
             if task_cancel.is_cancelled() {
                 return;
@@ -1781,17 +1828,41 @@ impl BackendController {
                 .send(InternalMsg::StartVoiceAutoRouteDone {
                     session_id,
                     nav_epoch,
-                    lang,
+                    lang: resolution.detected.language,
+                    detected_language: Some(resolution.detected),
                     auto_triggered,
                     age_timed_out,
                     outcome,
-                    transcript,
+                    transcript: resolution.chosen_transcript,
                     caps,
                 })
                 .await;
         });
 
         self.active_voice_task = Some((handle, cancel));
+    }
+
+    fn apply_auto_detected_language(&mut self, target_lang: kural_core::Language) {
+        if self.state.prefs.lang == target_lang {
+            return;
+        }
+        self.state.prefs.lang = target_lang;
+        tracing::info!(
+            %target_lang,
+            "Auto-switched app language from start-screen speech"
+        );
+        let worker = self.ai_worker.clone();
+        let internal_tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            match worker.ensure_language(target_lang).await {
+                Ok(caps) => {
+                    let _ = internal_tx.send(InternalMsg::SpeechCapsUpdated(caps)).await;
+                }
+                Err(err) => {
+                    tracing::warn!(%err, %target_lang, "Failed to switch STT/TTS language");
+                }
+            }
+        });
     }
 
     fn handle_start_voice_auto_route_done(&mut self, data: StartVoiceAutoRouteData) {
@@ -1806,10 +1877,27 @@ impl BackendController {
         }
         self.active_voice_task = None;
 
+        let resolved_lang = data.detected_language.unwrap_or_else(|| {
+            data.transcript
+                .as_deref()
+                .map(|t| detect_spoken_language_from_text(t, self.state.prefs.lang))
+                .unwrap_or(DetectedSpokenLanguage {
+                    language: data.lang,
+                    source: LanguageDetectSource::Fallback,
+                    confidence: 0.5,
+                })
+        });
+
         let Some(target_age) =
             resolve_start_voice_age_route(&data.outcome, data.transcript.as_deref())
         else {
-            if data.caps.is_some() {
+            if resolved_lang.source == LanguageDetectSource::ExplicitKeyword
+                && resolved_lang.language != self.state.prefs.lang
+            {
+                self.apply_auto_detected_language(resolved_lang.language);
+                self.flush_prefs_async();
+                self.publish_snapshot();
+            } else if data.caps.is_some() {
                 self.publish_snapshot();
             }
             if !data.auto_triggered {
@@ -1825,6 +1913,8 @@ impl BackendController {
             self.emit_event(UiTransientEvent::AgeResult(data.outcome));
             return;
         };
+
+        self.apply_auto_detected_language(resolved_lang.language);
 
         let effective_outcome = match data.outcome {
             AgeOutcome::Detected(mut det) => {
@@ -1871,7 +1961,7 @@ impl BackendController {
         };
 
         if let Some(cmd) =
-            extract_opening_followup_command(data.transcript.as_deref(), data.lang, ctx)
+            extract_opening_followup_command(data.transcript.as_deref(), self.state.prefs.lang, ctx)
         {
             match cmd {
                 BackendCommand::OpenKural(_)
@@ -3089,6 +3179,7 @@ struct StartVoiceAutoRouteData {
     session_id: u64,
     nav_epoch: u64,
     lang: kural_core::Language,
+    detected_language: Option<DetectedSpokenLanguage>,
     auto_triggered: bool,
     age_timed_out: bool,
     outcome: AgeOutcome,
@@ -3837,6 +3928,7 @@ mod tests {
                     session_id: ctrl.voice_session_id,
                     nav_epoch: ctrl.nav_epoch,
                     lang: Language::English,
+                    detected_language: None,
                     auto_triggered: true,
                     age_timed_out: false,
                     outcome: make_detected_outcome(age),
@@ -3891,6 +3983,7 @@ mod tests {
                 session_id: stale_session,
                 nav_epoch: stale_epoch,
                 lang: Language::English,
+                detected_language: None,
                 auto_triggered: true,
                 age_timed_out: false,
                 outcome: make_detected_outcome(AgeGroup::Kids),
@@ -3917,6 +4010,7 @@ mod tests {
                 session_id: ctrl_cmd.voice_session_id,
                 nav_epoch: ctrl_cmd.nav_epoch,
                 lang: Language::English,
+                detected_language: None,
                 auto_triggered: true,
                 age_timed_out: false,
                 outcome: make_detected_outcome(AgeGroup::Youth),
@@ -3932,6 +4026,7 @@ mod tests {
                 session_id: ctrl_cmd.voice_session_id,
                 nav_epoch: ctrl_cmd.nav_epoch,
                 lang: Language::English,
+                detected_language: None,
                 auto_triggered: false,
                 age_timed_out: false,
                 outcome: make_detected_outcome(AgeGroup::Adult),
@@ -3952,6 +4047,7 @@ mod tests {
                 session_id: ctrl_cmd.voice_session_id,
                 nav_epoch: ctrl_cmd.nav_epoch,
                 lang: Language::English,
+                detected_language: None,
                 auto_triggered: false,
                 age_timed_out: false,
                 outcome: make_detected_outcome(AgeGroup::Adult),
@@ -3968,6 +4064,133 @@ mod tests {
             ctrl_cmd.cancel_active_capture();
             ai_worker2.shutdown();
             audio2.shutdown();
+            ctrl.cancel_active_tts();
+            ctrl.cancel_active_capture();
+            ai_worker.shutdown();
+            audio.shutdown();
+        });
+    }
+
+    #[test]
+    fn start_voice_auto_route_switches_language_to_tamil_and_english_and_preserves_mixed_fallback()
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = test_config(&tmp);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        rt.block_on(async {
+            let (mut ctrl, snap_rx, _evt_rx, audio, ai_worker) = spawn_test_controller(&cfg);
+            ctrl.handle_command(BackendCommand::SetAutoSpeakText(false));
+
+            // 1. Tamil wake & query speech while app starts in English -> switches to Tamil + age screen.
+            for (age, expected_screen, phrase) in [
+                (AgeGroup::Kids, AppScreen::Kids, "Thiruvalluvar AI Tamil"),
+                (
+                    AgeGroup::Youth,
+                    AppScreen::Youth,
+                    "வணக்கம் திருக்குறள் சொல்லுங்கள்",
+                ),
+                (AgeGroup::Adult, AppScreen::Adult, "vanakkam sollungal"),
+            ] {
+                ctrl.handle_command(BackendCommand::SetLanguage(Language::English));
+                ctrl.handle_command(BackendCommand::Navigate(AppScreen::Start));
+                assert_eq!(ctrl.state.prefs.lang, Language::English);
+
+                ctrl.handle_start_voice_auto_route_done(StartVoiceAutoRouteData {
+                    session_id: ctrl.voice_session_id,
+                    nav_epoch: ctrl.nav_epoch,
+                    lang: Language::Tamil,
+                    detected_language: None,
+                    auto_triggered: false,
+                    age_timed_out: false,
+                    outcome: make_detected_outcome(age),
+                    transcript: Some(phrase.to_string()),
+                    caps: None,
+                });
+
+                assert_eq!(ctrl.state.prefs.lang, Language::Tamil, "phrase={phrase}");
+                assert_eq!(snap_rx.borrow().prefs.lang, Language::Tamil);
+                assert_eq!(ctrl.state.screen, expected_screen);
+                assert_eq!(snap_rx.borrow().screen, expected_screen);
+            }
+
+            // 2. English wake & query speech while app starts in Tamil -> switches to English + age screen.
+            for (age, expected_screen, phrase) in [
+                (AgeGroup::Kids, AppScreen::Kids, "Thiruvalluvar AI English"),
+                (
+                    AgeGroup::Youth,
+                    AppScreen::Youth,
+                    "Hello I want to learn Thirukkural",
+                ),
+                (AgeGroup::Adult, AppScreen::Adult, "திருவள்ளுவர் ஏ ஐ இங்கிலீஷ்"),
+            ] {
+                ctrl.handle_command(BackendCommand::SetLanguage(Language::Tamil));
+                ctrl.handle_command(BackendCommand::Navigate(AppScreen::Start));
+                assert_eq!(ctrl.state.prefs.lang, Language::Tamil);
+
+                ctrl.handle_start_voice_auto_route_done(StartVoiceAutoRouteData {
+                    session_id: ctrl.voice_session_id,
+                    nav_epoch: ctrl.nav_epoch,
+                    lang: Language::English,
+                    detected_language: None,
+                    auto_triggered: false,
+                    age_timed_out: false,
+                    outcome: make_detected_outcome(age),
+                    transcript: Some(phrase.to_string()),
+                    caps: None,
+                });
+
+                assert_eq!(ctrl.state.prefs.lang, Language::English, "phrase={phrase}");
+                assert_eq!(snap_rx.borrow().prefs.lang, Language::English);
+                assert_eq!(ctrl.state.screen, expected_screen);
+                assert_eq!(snap_rx.borrow().screen, expected_screen);
+            }
+
+            // 3. Mixed/Tanglish & neutral utterances preserve current language while routing age tier.
+            for start_lang in [Language::Tamil, Language::English] {
+                for mixed in ["vanakkam hello", "Thiruvalluvar AI"] {
+                    ctrl.handle_command(BackendCommand::SetLanguage(start_lang));
+                    ctrl.handle_command(BackendCommand::Navigate(AppScreen::Start));
+
+                    ctrl.handle_start_voice_auto_route_done(StartVoiceAutoRouteData {
+                        session_id: ctrl.voice_session_id,
+                        nav_epoch: ctrl.nav_epoch,
+                        lang: start_lang,
+                        detected_language: None,
+                        auto_triggered: true,
+                        age_timed_out: false,
+                        outcome: make_detected_outcome(AgeGroup::Youth),
+                        transcript: Some(mixed.to_string()),
+                        caps: None,
+                    });
+
+                    assert_eq!(
+                        ctrl.state.prefs.lang, start_lang,
+                        "mixed fallback start_lang={start_lang:?} phrase={mixed}"
+                    );
+                    assert_eq!(snap_rx.borrow().prefs.lang, start_lang);
+                    assert_eq!(ctrl.state.screen, AppScreen::Youth);
+                }
+            }
+
+            // 4. Combined language switch + opening follow-up command ("Thiruvalluvar AI English Open Kural 42").
+            ctrl.handle_command(BackendCommand::SetLanguage(Language::Tamil));
+            ctrl.handle_command(BackendCommand::Navigate(AppScreen::Start));
+            ctrl.handle_start_voice_auto_route_done(StartVoiceAutoRouteData {
+                session_id: ctrl.voice_session_id,
+                nav_epoch: ctrl.nav_epoch,
+                lang: Language::English,
+                detected_language: None,
+                auto_triggered: false,
+                age_timed_out: false,
+                outcome: make_detected_outcome(AgeGroup::Youth),
+                transcript: Some("Thiruvalluvar AI English Open Kural 42".to_string()),
+                caps: None,
+            });
+            assert_eq!(ctrl.state.prefs.lang, Language::English);
+            assert_eq!(ctrl.state.screen, AppScreen::Youth);
+            assert_eq!(ctrl.state.current_kural.kural.number, 42);
+
             ctrl.cancel_active_tts();
             ctrl.cancel_active_capture();
             ai_worker.shutdown();

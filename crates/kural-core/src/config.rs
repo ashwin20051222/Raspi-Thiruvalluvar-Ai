@@ -201,7 +201,7 @@ impl AppConfig {
         })
     }
 
-    /// Resolve relative `[paths]` and `[telemetry]` trace paths against `base_dir`.
+    /// Resolve relative `[paths]`, `[ai]` LLM paths, and `[telemetry]` trace paths against `base_dir`.
     pub fn resolve_paths(&mut self, base_dir: &Path) {
         if self.paths.kural_db.is_relative() {
             self.paths.kural_db = base_dir.join(&self.paths.kural_db);
@@ -211,6 +211,17 @@ impl AppConfig {
         }
         if self.paths.models_dir.is_relative() {
             self.paths.models_dir = base_dir.join(&self.paths.models_dir);
+        }
+        if let Some(ref mut llm_model) = self.ai.llm_model_path
+            && llm_model.is_relative()
+        {
+            *llm_model = base_dir.join(&*llm_model);
+        }
+        if let Some(ref mut server_bin) = self.ai.llm_server_bin
+            && server_bin.is_relative()
+            && server_bin.components().count() > 1
+        {
+            *server_bin = base_dir.join(&*server_bin);
         }
         if let Some(ref mut trace_path) = self.telemetry.trace_file
             && trace_path.is_relative()
@@ -346,6 +357,40 @@ impl AppConfig {
                 "ai.reranker_min_score ({}) must be finite",
                 self.ai.reranker_min_score
             )));
+        }
+        if self.ai.llm_endpoint.trim().is_empty() || self.ai.llm_model_name.trim().is_empty() {
+            return Err(CoreError::ConfigValidation(
+                "ai.llm_endpoint and ai.llm_model_name must be non-empty".into(),
+            ));
+        }
+        if self.ai.llm_threads < 1 {
+            return Err(CoreError::ConfigValidation(format!(
+                "ai.llm_threads ({}) must be >= 1",
+                self.ai.llm_threads
+            )));
+        }
+        if !(512..=8192).contains(&self.ai.llm_ctx_size) {
+            return Err(CoreError::ConfigValidation(format!(
+                "ai.llm_ctx_size ({}) must be in [512, 8192]",
+                self.ai.llm_ctx_size
+            )));
+        }
+        if !(16..=2048).contains(&self.ai.llm_max_tokens) {
+            return Err(CoreError::ConfigValidation(format!(
+                "ai.llm_max_tokens ({}) must be in [16, 2048]",
+                self.ai.llm_max_tokens
+            )));
+        }
+        if !self.ai.llm_temperature.is_finite() || !(0.0..=2.0).contains(&self.ai.llm_temperature) {
+            return Err(CoreError::ConfigValidation(format!(
+                "ai.llm_temperature ({}) must be finite and in [0.0, 2.0]",
+                self.ai.llm_temperature
+            )));
+        }
+        if self.ai.llm_timeout_ms == 0 || self.ai.llm_first_token_timeout_ms == 0 {
+            return Err(CoreError::ConfigValidation(
+                "ai.llm_timeout_ms and ai.llm_first_token_timeout_ms must be > 0".into(),
+            ));
         }
         if !matches!(
             self.ui.viewport_mode.as_str(),
@@ -554,6 +599,17 @@ pub struct AiConfig {
     pub reranker_top_k: usize,
     pub reranker_blend_alpha: f32,
     pub reranker_min_score: f32,
+    pub llm_endpoint: String,
+    pub llm_model_name: String,
+    pub llm_model_path: Option<PathBuf>,
+    pub llm_server_bin: Option<PathBuf>,
+    pub llm_auto_spawn: bool,
+    pub llm_threads: u16,
+    pub llm_ctx_size: u32,
+    pub llm_max_tokens: u32,
+    pub llm_temperature: f32,
+    pub llm_timeout_ms: u64,
+    pub llm_first_token_timeout_ms: u64,
 }
 
 impl Default for AiConfig {
@@ -575,6 +631,17 @@ impl Default for AiConfig {
             reranker_top_k: 15,
             reranker_blend_alpha: 0.65,
             reranker_min_score: 0.0,
+            llm_endpoint: "http://127.0.0.1:8081/v1/chat/completions".to_string(),
+            llm_model_name: "Qwen3.5-2B-Q4_K_M".to_string(),
+            llm_model_path: None,
+            llm_server_bin: None,
+            llm_auto_spawn: true,
+            llm_threads: 4,
+            llm_ctx_size: 2048,
+            llm_max_tokens: 256,
+            llm_temperature: 0.4,
+            llm_timeout_ms: 30_000,
+            llm_first_token_timeout_ms: 12_000,
         }
     }
 }
@@ -891,6 +958,52 @@ mod tests {
         bad_min.ai.reranker_min_score = f32::INFINITY;
         assert!(matches!(
             bad_min.validate(),
+            Err(CoreError::ConfigValidation(_))
+        ));
+    }
+
+    #[test]
+    fn llm_config_defaults_backward_compat_and_bounds() {
+        let defaults = AiConfig::default();
+        assert_eq!(
+            defaults.llm_endpoint,
+            "http://127.0.0.1:8081/v1/chat/completions"
+        );
+        assert_eq!(defaults.llm_model_name, "Qwen3.5-2B-Q4_K_M");
+        assert!(defaults.llm_auto_spawn);
+        assert_eq!(defaults.llm_threads, 4);
+        assert_eq!(defaults.llm_ctx_size, 2048);
+        assert_eq!(defaults.llm_max_tokens, 256);
+        assert!((defaults.llm_temperature - 0.4).abs() < 1e-6);
+
+        let dir = TempDir::new().expect("tempdir");
+        let cfg_path = dir.path().join("llm.toml");
+        fs::write(
+            &cfg_path,
+            "[ai]\nllm_model_path = \"models/llm/Qwen3.5-2B-Q4_K_M.gguf\"\nllm_server_bin = \"bin/llama-server\"\n",
+        )
+        .expect("write cfg");
+        let loaded = AppConfig::load(Some(&cfg_path)).expect("load llm config");
+        assert_eq!(
+            loaded.ai.llm_model_path,
+            Some(dir.path().join("models/llm/Qwen3.5-2B-Q4_K_M.gguf"))
+        );
+        assert_eq!(
+            loaded.ai.llm_server_bin,
+            Some(dir.path().join("bin/llama-server"))
+        );
+
+        let mut bad_ctx = AppConfig::default();
+        bad_ctx.ai.llm_ctx_size = 128;
+        assert!(matches!(
+            bad_ctx.validate(),
+            Err(CoreError::ConfigValidation(_))
+        ));
+
+        let mut bad_temp = AppConfig::default();
+        bad_temp.ai.llm_temperature = f32::NAN;
+        assert!(matches!(
+            bad_temp.validate(),
             Err(CoreError::ConfigValidation(_))
         ));
     }

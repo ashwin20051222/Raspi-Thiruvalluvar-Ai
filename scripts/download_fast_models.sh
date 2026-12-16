@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Idempotent Phase 4/6 offline model downloader for Thiruvalluvar AI.
-# Verifies non-empty assets, prunes redundant FP32/test payloads, locks/checks SHA256SUMS,
-# and enforces the `<= 350 MB` models/ footprint gate.
+# Idempotent Phase 4/6 offline model downloader for Raspi Thiruvalluvar.
+# Verifies non-empty assets, prunes redundant FP32/test payloads, locks/checks SHA256SUMS.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODELS_DIR="${MODELS_DIR:-${ROOT_DIR}/models}"
+DOWNLOAD_LLM="${DOWNLOAD_LLM:-1}"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
-MAX_MODELS_MB=350
+MAX_MODELS_MB="${MAX_MODELS_MB:-2200}"
 
 log() {
     printf '[models] %s\n' "$*"
@@ -85,7 +85,8 @@ mkdir -p \
     "${MODELS_DIR}/stt_en" \
     "${MODELS_DIR}/stt_ta" \
     "${MODELS_DIR}/tts/en" \
-    "${MODELS_DIR}/tts/ta"
+    "${MODELS_DIR}/tts/ta" \
+    "${MODELS_DIR}/llm"
 
 # 1. Semantic INT8 Embeddings (~64 MB)
 EMB_BASE="https://huggingface.co/777Radik/potion-multilingual-128M-int8/resolve/main"
@@ -109,11 +110,11 @@ TA_STT_BASE="https://huggingface.co/csndhanasekar/sherpa-onnx-indicconformer-ta-
 fetch_file "${TA_STT_BASE}/model.int8.onnx" "${MODELS_DIR}/stt_ta/model.int8.onnx"
 fetch_file "${TA_STT_BASE}/tokens.txt" "${MODELS_DIR}/stt_ta/tokens.txt"
 
-# 5. English Piper VITS INT8 TTS (~21 MB)
+# 5. English Piper VITS Medium Neural TTS (~63 MB)
 extract_tar_bz2_once \
-    "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-lessac-low-int8.tar.bz2" \
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-lessac-medium.tar.bz2" \
     "${MODELS_DIR}/tts/en" \
-    1
+    0
 
 # 6. Tamil Piper VITS TTS (~64 MB)
 TA_TTS_BASE="https://huggingface.co/Jeyaram-K/piper-tamil-voices/resolve/main/ta_IN-ValluvarNeural-medium"
@@ -123,6 +124,14 @@ fetch_file \
 fetch_file \
     "${TA_TTS_BASE}/ta_IN-ValluvarNeural-medium.onnx.json" \
     "${MODELS_DIR}/tts/ta/ta_IN-ValluvarNeural-medium.onnx.json"
+
+# 7. Local Bilingual 2B Q4_K_M GGUF LLM (`unsloth/Qwen3.5-2B-GGUF`, ~1.28 GB)
+if [[ "${DOWNLOAD_LLM}" -eq 1 ]]; then
+    LLM_BASE="https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main"
+    fetch_file \
+        "${LLM_BASE}/Qwen3.5-2B-Q4_K_M.gguf" \
+        "${MODELS_DIR}/llm/Qwen3.5-2B-Q4_K_M.gguf"
+fi
 
 snapshot_ta_tts_checksums() {
     if [[ ! -d "${MODELS_DIR}/tts/ta" ]]; then

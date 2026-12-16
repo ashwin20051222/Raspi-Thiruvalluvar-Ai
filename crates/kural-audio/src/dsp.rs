@@ -17,6 +17,9 @@ pub const TARGET_SAMPLE_RATE_HZ: u32 = 16_000;
 /// Smooth soft-limiter ceiling applied to conditioned output PCM so DAC peaks never hard-clip.
 pub const OUTPUT_SOFT_LIMIT_CEILING: f32 = 0.84;
 
+/// Target hardware output sample rate (`48,000 Hz`) matching Raspberry Pi USB audio & PipeWire.
+pub const OUTPUT_TARGET_SAMPLE_RATE_HZ: u32 = 48_000;
+
 /// Raised-cosine boundary fade duration (`10 ms`) for output PCM click/pop elimination.
 pub const OUTPUT_FADE_MS: u32 = 10;
 
@@ -895,6 +898,27 @@ fn raised_cosine_fade_gain(pos: usize, fade_len: usize) -> f32 {
     (0.5 * (1.0 - (PI * t).cos())) as f32
 }
 
+/// Apply a smooth raised-cosine (`0.5 * (1 - cos(pi * t))`) fade-in and fade-out envelope
+/// of `fade_ms` duration (e.g., `10 ms` = [`OUTPUT_FADE_MS`]) to eliminate boundary clicks/pops.
+pub fn apply_raised_cosine_fade(samples: &mut [f32], sample_rate_hz: u32, fade_ms: u32) {
+    if samples.len() <= 1 || sample_rate_hz == 0 || fade_ms == 0 {
+        return;
+    }
+    let fade_frames =
+        (((u64::from(sample_rate_hz) * u64::from(fade_ms)) / 1000) as usize).min(samples.len() / 2);
+    if fade_frames <= 1 {
+        return;
+    }
+    for (i, sample) in samples[..fade_frames].iter_mut().enumerate() {
+        *sample *= raised_cosine_fade_gain(i, fade_frames);
+    }
+    let out_start = samples.len() - fade_frames;
+    for (i, sample) in samples[out_start..].iter_mut().enumerate() {
+        let rem = fade_frames - 1 - i;
+        *sample *= raised_cosine_fade_gain(rem, fade_frames);
+    }
+}
+
 fn push_trimmed_soft_limited(
     samples: &[f32],
     trim_delay_remaining: &mut usize,
@@ -1324,5 +1348,18 @@ mod tests {
         assert_eq!(streamed.len(), 14_400 * 2); // 300 ms at 48 kHz stereo
         assert!(streamed[0].abs() < 1e-6);
         assert!(streamed[streamed.len() - 1].abs() < 1e-6);
+    }
+
+    #[test]
+    fn apply_raised_cosine_fade_smooths_10ms_boundaries_and_preserves_middle() {
+        assert_eq!(OUTPUT_TARGET_SAMPLE_RATE_HZ, 48_000);
+        assert_eq!(OUTPUT_FADE_MS, 10);
+        let mut samples = vec![1.0_f32; 4_800]; // 100 ms @ 48 kHz
+        apply_raised_cosine_fade(&mut samples, OUTPUT_TARGET_SAMPLE_RATE_HZ, OUTPUT_FADE_MS);
+        // 10 ms @ 48 kHz = 480 samples fade-in & fade-out
+        assert!(samples[0].abs() < 1e-6);
+        assert!((samples[240] - 0.5).abs() < 0.02);
+        assert!((samples[2_400] - 1.0).abs() < 1e-6);
+        assert!(samples[samples.len() - 1].abs() < 1e-6);
     }
 }

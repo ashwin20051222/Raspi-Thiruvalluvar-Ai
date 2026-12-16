@@ -15,7 +15,8 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use kural_ai::{
-    AgeClassifier, COUPLET_PAUSE_MS, SemanticExplainer, SpeechEngine, TtsEngine,
+    AgeClassifier, COUPLET_PAUSE_MS, LlamaServerGuard, LlmRequest, LocalLlmClient,
+    SemanticExplainer, SpeechEngine, TtsEngine, discover_llama_server_bin, discover_llm_gguf_model,
     evaluate_golden_dataset, extract_vocal_tract_features, has_piper_vits_model, load_eval_cases,
     parse_wav_pcm_mono_i16, patch_piper_onnx_dir,
 };
@@ -392,17 +393,18 @@ fn cmd_tts_check(models_dir_override: Option<PathBuf>) -> Result<()> {
 }
 
 fn cmd_download() -> Result<()> {
-    println!("Offline Phase 4 model layout (< 350 MB total under models/):");
-    println!(
-        "  models/embeddings/  -> potion-multilingual-128M-int8 (model.safetensors, tokenizer.json, config.json)"
-    );
+    println!("Offline Phase 4 model layout under models/:");
+    println!("  models/llm/         -> Qwen3.5-2B-Q4_K_M.gguf (+ bundled llama-server binary)");
     println!("  models/vad/         -> silero_vad.onnx");
     println!(
         "  models/stt_en/      -> sherpa-onnx-streaming-zipformer-en-20M (encoder/decoder/joiner + tokens.txt)"
     );
     println!("  models/stt_ta/      -> indicconformer-ta int8 (model.int8.onnx + tokens.txt)");
-    println!("  models/tts/en/      -> en_US-lessac-low-int8 (.onnx + .onnx.json)");
+    println!("  models/tts/en/      -> vits-piper-en_US-lessac-medium (.onnx + .onnx.json)");
     println!("  models/tts/ta/      -> ta_IN-ValluvarNeural-medium (.onnx + .onnx.json)");
+    println!(
+        "  models/embeddings/  -> potion-multilingual-128M-int8 (optional corpus search embeddings)"
+    );
     println!();
     println!("Run: bash scripts/download_fast_models.sh");
     Ok(())
@@ -414,10 +416,145 @@ fn cmd_benchmark(config_path: Option<PathBuf>) -> Result<()> {
 
     benchmark_age_classifier(&cfg.age_ai);
     benchmark_semantic_explainer(&cfg, &workspace_root)?;
+    benchmark_local_llm(&cfg, &workspace_root);
     benchmark_stt_if_present(&cfg, &workspace_root);
     benchmark_tts_if_present(&cfg, &workspace_root);
 
     Ok(())
+}
+
+fn benchmark_local_llm(cfg: &AppConfig, workspace_root: &Path) {
+    let models_dir = resolve_from_root(workspace_root, &cfg.paths.models_dir);
+    let server_bin = discover_llama_server_bin(&models_dir, &cfg.ai);
+    let gguf_model = discover_llm_gguf_model(&models_dir, &cfg.ai);
+
+    println!("Local LLM runtime (bundled llama-server + Qwen3.5-2B-Q4_K_M):");
+    println!(
+        "  llama-server bin : {}",
+        server_bin
+            .as_ref()
+            .map_or_else(|| "absent".to_string(), |p| p.display().to_string())
+    );
+    println!(
+        "  GGUF model       : {}",
+        gguf_model
+            .as_ref()
+            .map_or_else(|| "absent".to_string(), |p| p.display().to_string())
+    );
+
+    if let (Some(_bin), Some(_gguf)) = (&server_bin, &gguf_model)
+        && cfg.ai.llm_auto_spawn
+    {
+        let mut guard = LlamaServerGuard::start_if_configured(&models_dir, &cfg.ai);
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        let client = LocalLlmClient::new(cfg.ai.clone());
+        let cancel = CancellationToken::new();
+        if let Ok(rt) = tokio::runtime::Runtime::new() {
+            match rt.block_on(client.stream_answer(
+                &LlmRequest {
+                    query: "Explain Kural 1 briefly.".to_string(),
+                    lang: Language::English,
+                    age: AgeGroup::Youth,
+                    seed_kural: Some(1),
+                },
+                &cancel,
+                None,
+            )) {
+                Ok(ans) => {
+                    println!(
+                        "  Live Qwen3.5 SSE : ttft_ms={}, first_sentence_ms={}, total_ms={}, tokens={}, tok_s={:.2}\n",
+                        ans.metrics.ttft_ms,
+                        ans.metrics.first_sentence_ms,
+                        ans.metrics.total_ms,
+                        ans.metrics.tokens_generated,
+                        ans.metrics.tokens_per_sec
+                    );
+                    if let Some(ref mut g) = guard {
+                        g.shutdown();
+                    }
+                    return;
+                }
+                Err(err) => {
+                    println!(
+                        "  Live endpoint    : unavailable ({err}); measuring loopback SSE overhead"
+                    );
+                }
+            }
+        }
+        if let Some(ref mut g) = guard {
+            g.shutdown();
+        }
+    }
+
+    // Loopback SSE client overhead baseline when GGUF / llama-server is not yet bundled on host.
+    let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
+        println!("  Loopback SSE     : bind failed\n");
+        return;
+    };
+    let Ok(addr) = listener.local_addr() else {
+        return;
+    };
+    let srv_thread = std::thread::spawn(move || {
+        use std::io::{Read, Write as _};
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf);
+            let mut body = String::from(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            );
+            for tok in [
+                "Virtue ",
+                "is ",
+                "the ",
+                "highest ",
+                "wealth. ",
+                "Kindness ",
+                "guides ",
+                "every ",
+                "noble ",
+                "life.",
+            ] {
+                body.push_str(&format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{tok}\"}}}}]}}\n\n"
+                ));
+            }
+            body.push_str("data: [DONE]\n\n");
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let mut bench_ai = cfg.ai.clone();
+    bench_ai.llm_endpoint = format!("http://{addr}/v1/chat/completions");
+    let client = LocalLlmClient::new(bench_ai);
+    let cancel = CancellationToken::new();
+    if let Ok(rt) = tokio::runtime::Runtime::new() {
+        match rt.block_on(client.stream_answer(
+            &LlmRequest {
+                query: "Explain Kural 1".to_string(),
+                lang: Language::English,
+                age: AgeGroup::Youth,
+                seed_kural: Some(1),
+            },
+            &cancel,
+            None,
+        )) {
+            Ok(ans) => {
+                println!(
+                    "  SSE client bench : ttft_ms={}, first_sentence_ms={}, total_ms={}, tokens={}, client_tok_s={:.1} (mock loopback; awaiting Phase 5/7 GGUF)\n",
+                    ans.metrics.ttft_ms,
+                    ans.metrics.first_sentence_ms,
+                    ans.metrics.total_ms,
+                    ans.metrics.tokens_generated,
+                    ans.metrics.tokens_per_sec
+                );
+            }
+            Err(err) => {
+                println!("  SSE client bench : failed ({err})\n");
+            }
+        }
+    }
+    let _ = srv_thread.join();
 }
 
 fn benchmark_age_classifier(age_cfg: &AgeAiConfig) {

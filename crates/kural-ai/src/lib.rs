@@ -18,6 +18,7 @@ mod age;
 mod error;
 mod eval;
 mod explainer;
+mod llm;
 pub mod reranker;
 mod stt;
 mod telemetry;
@@ -33,6 +34,11 @@ pub use eval::{
     evaluate_golden_dataset, load_eval_cases,
 };
 pub use explainer::SemanticExplainer;
+pub use llm::{
+    LlamaServerGuard, LlmAnswer, LlmRequest, LlmSentenceChunker, LlmStreamMetrics, LocalLlmClient,
+    ThinkTagStripper, build_chat_completion_payload, build_system_prompt,
+    discover_llama_server_bin, discover_llm_gguf_model,
+};
 pub use reranker::{
     RERANKER_FEATURE_DIM, RERANKER_MODEL_REL_PATH, RerankCorpusCache, Stage2Reranker,
     extract_reranker_features, extract_reranker_features_cached, to_phonetic_skeleton,
@@ -43,9 +49,10 @@ pub use telemetry::{
     next_trace_id, parse_trace_span_json, scrub_pii,
 };
 pub use tts::{
-    BilingualRun, COUPLET_PAUSE_MS, CollectedTtsAudio, LINE_PAUSE_MS, SpeechEngine,
-    SttTranscription, TimedTtsCollection, TtsEngine, TtsSynthMetrics,
-    compute_tts_model_fingerprint, detect_text_language, has_piper_vits_model,
+    BilingualRun, CLAUSE_PAUSE_MS, COUPLET_PAUSE_MS, CollectedTtsAudio, LINE_PAUSE_MS,
+    SENTENCE_PAUSE_MS, SpeechEngine, SttTranscription, TimedTtsCollection, TtsEngine,
+    TtsSynthMetrics, VITS_LENGTH_SCALE_ENGLISH, VITS_LENGTH_SCALE_TAMIL, VITS_NOISE_SCALE,
+    VITS_NOISE_W, compute_tts_model_fingerprint, detect_text_language, has_piper_vits_model,
     normalize_spoken_text, parse_wav_pcm_mono_i16, patch_piper_onnx_dir, segment_bilingual_runs,
     split_tts_sentences,
 };

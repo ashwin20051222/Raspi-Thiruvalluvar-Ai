@@ -25,6 +25,7 @@ gpiocdev.workspace = true
 [dev-dependencies]
 kural-db = { path = "../kural-db", default-features = false, features = ["test-fallback"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["net"] }
 
 [lints]
 workspace = true

@@ -18,10 +18,20 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// Silent pause duration inserted between consecutive top-level chunks (e.g., couplet and explanation).
-pub const COUPLET_PAUSE_MS: u32 = 350;
-/// Silent pause duration inserted between consecutive newline-separated lines within a chunk.
-pub const LINE_PAUSE_MS: u32 = 150;
+/// Silent pause duration inserted between Thirukkural Adi 1 and Adi 2 (`220 ms`).
+pub const COUPLET_PAUSE_MS: u32 = 220;
+/// Silent pause duration inserted between newline-separated couplet/prose lines (`220 ms`).
+pub const LINE_PAUSE_MS: u32 = 220;
+/// Silent pause duration inserted at commas, semicolons, and colons (`160 ms`).
+pub const CLAUSE_PAUSE_MS: u32 = 160;
+/// Silent pause duration inserted between sentences and between couplets and explanations (`420 ms`).
+pub const SENTENCE_PAUSE_MS: u32 = 420;
+
+/// Human prosody synthesis parameters for `sherpa-onnx` VITS models.
+pub const VITS_NOISE_SCALE: f32 = 0.667;
+pub const VITS_NOISE_W: f32 = 0.8;
+pub const VITS_LENGTH_SCALE_TAMIL: f32 = 1.06;
+pub const VITS_LENGTH_SCALE_ENGLISH: f32 = 1.00;
 
 const DEFAULT_FALLBACK_SAMPLE_RATE_HZ: u32 = 22_050;
 const BASE_ESPEAK_WPM: f32 = 165.0;
@@ -40,9 +50,10 @@ pub fn normalize_spoken_text(raw: &str, lang: Language) -> String {
     if nfc.is_empty() {
         return String::new();
     }
+    let expanded_scholars = expand_scholar_abbreviations(&nfc, lang);
 
-    let chars: Vec<char> = nfc.chars().collect();
-    let mut pre = String::with_capacity(nfc.len());
+    let chars: Vec<char> = expanded_scholars.chars().collect();
+    let mut pre = String::with_capacity(expanded_scholars.len());
     let mut idx = 0usize;
 
     while idx < chars.len() {
@@ -112,13 +123,227 @@ pub fn normalize_spoken_text(raw: &str, lang: Language) -> String {
         idx += 1;
     }
 
-    let expanded = if lang == Language::Tamil {
-        expand_tamil_numbers(&pre)
-    } else {
-        pre
+    let expanded = match lang {
+        Language::Tamil => expand_tamil_numbers(&pre),
+        Language::English => expand_english_numbers(&pre),
     };
 
     collapse_punctuation_and_whitespace(&expanded)
+}
+
+fn expand_scholar_abbreviations(input: &str, lang: Language) -> String {
+    match lang {
+        Language::Tamil => {
+            let mut s = replace_abbrev_with_space(input, "மு. வ.", "மு வரதராசனார்");
+            s = replace_abbrev_with_space(&s, "மு.வ.", "மு வரதராசனார்");
+            s = replace_abbrev_with_space(&s, "பரிமேல்.", "பரிமேலழகர்");
+            replace_abbrev_with_space(&s, "சாலமன் பா.", "சாலமன் பாப்பையா")
+        }
+        Language::English => {
+            let mut s = replace_abbrev_with_space(input, "Mu. Va.", "Mu Varadarajanar");
+            s = replace_abbrev_with_space(&s, "Mu.Va.", "Mu Varadarajanar");
+            replace_abbrev_with_space(&s, "Dr.", "Doctor")
+        }
+    }
+}
+
+fn replace_abbrev_with_space(input: &str, pattern: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut rest = input;
+    while let Some(pos) = rest.find(pattern) {
+        let before = &rest[..pos];
+        let after = &rest[pos + pattern.len()..];
+        let prev_is_alnum = before
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric);
+        out.push_str(before);
+        if prev_is_alnum {
+            out.push_str(pattern);
+        } else {
+            out.push_str(replacement);
+            if after.chars().next().is_some_and(|c| c.is_alphanumeric()) {
+                out.push(' ');
+            }
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn expand_english_numbers(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        if !chars[i].is_ascii_digit() {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+
+        let prev_ascii_alpha = i > 0 && chars[i - 1].is_ascii_alphabetic();
+        let prev_is_clock_colon = i >= 2 && chars[i - 1] == ':' && chars[i - 2].is_ascii_digit();
+        let start = i;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        let int_str: String = chars[start..i].iter().collect();
+
+        let mut frac_str: Option<String> = None;
+        if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+            let f_start = i + 1;
+            let mut f_end = f_start;
+            while f_end < chars.len() && chars[f_end].is_ascii_digit() {
+                f_end += 1;
+            }
+            frac_str = Some(chars[f_start..f_end].iter().collect());
+            i = f_end;
+        }
+
+        let next_ascii_alpha = i < chars.len() && chars[i].is_ascii_alphabetic();
+        let next_is_clock_colon =
+            i + 1 < chars.len() && chars[i] == ':' && chars[i + 1].is_ascii_digit();
+        if prev_ascii_alpha || next_ascii_alpha || prev_is_clock_colon || next_is_clock_colon {
+            out.push_str(&int_str);
+            if let Some(frac) = frac_str {
+                out.push('.');
+                out.push_str(&frac);
+            }
+            continue;
+        }
+
+        if let Some(prev) = out.chars().last()
+            && !prev.is_whitespace()
+            && !matches!(prev, '.' | ',' | '!' | '?' | ';' | ':' | '\'')
+        {
+            out.push(' ');
+        }
+
+        out.push_str(&digits_to_english_words(&int_str));
+        if let Some(frac) = frac_str {
+            out.push_str(" point ");
+            out.push_str(&digits_each_to_english(&frac));
+        }
+
+        if i < chars.len()
+            && !chars[i].is_whitespace()
+            && !matches!(chars[i], '.' | ',' | '!' | '?' | ';' | ':')
+        {
+            out.push(' ');
+        }
+    }
+
+    out
+}
+
+fn digits_to_english_words(digits: &str) -> String {
+    if digits.len() > 1 && digits.starts_with('0') {
+        return digits_each_to_english(digits);
+    }
+    let Ok(num) = digits.parse::<u64>() else {
+        return digits_each_to_english(digits);
+    };
+    if num > 999_999_999 {
+        return digits_each_to_english(digits);
+    }
+    u64_to_english_words(num)
+}
+
+fn digits_each_to_english(digits: &str) -> String {
+    digits
+        .chars()
+        .filter_map(|ch| match ch {
+            '0' => Some("zero"),
+            '1' => Some("one"),
+            '2' => Some("two"),
+            '3' => Some("three"),
+            '4' => Some("four"),
+            '5' => Some("five"),
+            '6' => Some("six"),
+            '7' => Some("seven"),
+            '8' => Some("eight"),
+            '9' => Some("nine"),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn u64_to_english_words(n: u64) -> String {
+    const ONES: [&str; 20] = [
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+    ];
+    const TENS: [&str; 10] = [
+        "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ];
+
+    if n < 20 {
+        return ONES[n as usize].to_string();
+    }
+    if n < 100 {
+        let t = (n / 10) as usize;
+        let rem = n % 10;
+        return if rem == 0 {
+            TENS[t].to_string()
+        } else {
+            format!("{} {}", TENS[t], ONES[rem as usize])
+        };
+    }
+    if n < 1_000 {
+        let h = n / 100;
+        let rem = n % 100;
+        return if rem == 0 {
+            format!("{} hundred", ONES[h as usize])
+        } else {
+            format!("{} hundred {}", ONES[h as usize], u64_to_english_words(rem))
+        };
+    }
+    if n < 1_000_000 {
+        let k = n / 1_000;
+        let rem = n % 1_000;
+        return if rem == 0 {
+            format!("{} thousand", u64_to_english_words(k))
+        } else {
+            format!(
+                "{} thousand {}",
+                u64_to_english_words(k),
+                u64_to_english_words(rem)
+            )
+        };
+    }
+    let m = n / 1_000_000;
+    let rem = n % 1_000_000;
+    if rem == 0 {
+        format!("{} million", u64_to_english_words(m))
+    } else {
+        format!(
+            "{} million {}",
+            u64_to_english_words(m),
+            u64_to_english_words(rem)
+        )
+    }
 }
 
 fn expand_tamil_numbers(input: &str) -> String {
@@ -1021,6 +1246,135 @@ impl SpeechEngine {
         self.synthesize_streaming_inner(text_chunks, lang, speed, cancel, pcm_tx, true)
     }
 
+    /// Synthesize incoming sentences incrementally from `sentence_rx` (e.g., streamed live from
+    /// the local LLM) into `pcm_tx` with natural inter-sentence (`420 ms`) and clause (`160 ms`)
+    /// pauses, minimizing time-to-first-audio.
+    pub fn synthesize_sentence_stream_collecting_timed(
+        &mut self,
+        sentence_rx: std::sync::mpsc::Receiver<String>,
+        lang: Language,
+        speed: f32,
+        cancel: &CancellationToken,
+        pcm_tx: &mpsc::Sender<PcmChunk>,
+    ) -> Result<TimedTtsCollection, AiError> {
+        let t0 = Instant::now();
+        if cancel.is_cancelled() || pcm_tx.is_closed() {
+            return Err(AiError::Cancelled);
+        }
+
+        let clamped_speed = if speed.is_finite() {
+            speed.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+
+        self.ensure_language(lang)?;
+        if !self.tts_loaded() {
+            return Err(AiError::FallbackTtsUnavailable(
+                "neither Piper TTS model nor espeak-ng binary is available".to_string(),
+            ));
+        }
+
+        let mut last_sample_rate_hz: Option<u32> = None;
+        let mut collected_sample_rate_hz: Option<u32> = None;
+        let mut collected = Vec::<i16>::new();
+        let mut first_chunk_ms: Option<u64> = None;
+        let mut emitted_any_speech = false;
+
+        while let Ok(sentence) = sentence_rx.recv() {
+            if cancel.is_cancelled() || pcm_tx.is_closed() {
+                return Err(AiError::Cancelled);
+            }
+            let plan = build_synthesis_plan(&[sentence.as_str()], lang);
+            if plan.is_empty() {
+                continue;
+            }
+            if emitted_any_speech {
+                let sr = last_sample_rate_hz.unwrap_or_else(|| self.active_sample_rate_hz());
+                let pause_samples =
+                    ((u64::from(sr) * u64::from(SENTENCE_PAUSE_MS)) / 1000) as usize;
+                let pause_chunk = PcmChunk {
+                    samples: vec![0_i16; pause_samples],
+                    sample_rate_hz: sr,
+                    is_final: false,
+                };
+                if !pause_chunk.samples.is_empty() {
+                    let dst_sr = *collected_sample_rate_hz.get_or_insert(sr);
+                    append_resampled_i16(&mut collected, &pause_chunk.samples, sr, dst_sr);
+                    send_chunk_cancellable(pcm_tx, pause_chunk, cancel)?;
+                }
+            }
+
+            for step in plan {
+                if cancel.is_cancelled() || pcm_tx.is_closed() {
+                    return Err(AiError::Cancelled);
+                }
+                let chunk = match step {
+                    SynthStep::PauseMs(pause_ms) => {
+                        let sr =
+                            last_sample_rate_hz.unwrap_or_else(|| self.active_sample_rate_hz());
+                        let zero_samples = ((u64::from(sr) * u64::from(pause_ms)) / 1000) as usize;
+                        PcmChunk {
+                            samples: vec![0_i16; zero_samples],
+                            sample_rate_hz: sr,
+                            is_final: false,
+                        }
+                    }
+                    SynthStep::Speak(runs) => {
+                        let (samples, sr) = self.synthesize_bilingual_runs(&runs, clamped_speed)?;
+                        last_sample_rate_hz = Some(sr);
+                        if !samples.is_empty() {
+                            emitted_any_speech = true;
+                        }
+                        PcmChunk {
+                            samples,
+                            sample_rate_hz: sr,
+                            is_final: false,
+                        }
+                    }
+                };
+                if chunk.samples.is_empty() {
+                    continue;
+                }
+                let copy_samples = chunk.samples.clone();
+                let chunk_sr = chunk.sample_rate_hz;
+                send_chunk_cancellable(pcm_tx, chunk, cancel)?;
+                if first_chunk_ms.is_none() {
+                    first_chunk_ms = Some(t0.elapsed().as_millis() as u64);
+                }
+                let dst_sr = *collected_sample_rate_hz.get_or_insert(chunk_sr);
+                append_resampled_i16(&mut collected, &copy_samples, chunk_sr, dst_sr);
+            }
+        }
+
+        if cancel.is_cancelled() || pcm_tx.is_closed() {
+            return Err(AiError::Cancelled);
+        }
+
+        let term_sr = last_sample_rate_hz.unwrap_or_else(|| self.active_sample_rate_hz());
+        if emitted_any_speech {
+            send_chunk_cancellable(
+                pcm_tx,
+                PcmChunk {
+                    samples: Vec::new(),
+                    sample_rate_hz: term_sr,
+                    is_final: true,
+                },
+                cancel,
+            )?;
+        }
+
+        let total_ms = t0.elapsed().as_millis() as u64;
+        let metrics = TtsSynthMetrics {
+            first_chunk_ms: first_chunk_ms.unwrap_or(total_ms),
+            total_ms,
+        };
+        if collected.is_empty() || cancel.is_cancelled() {
+            return Ok((None, metrics));
+        }
+        Ok((collected_sample_rate_hz.map(|sr| (collected, sr)), metrics))
+    }
+
     fn synthesize_streaming_inner(
         &mut self,
         text_chunks: &[&str],
@@ -1412,44 +1766,154 @@ enum SynthStep {
     PauseMs(u32),
 }
 
+type ClauseRuns = Vec<BilingualRun>;
+type SentenceClauses = Vec<ClauseRuns>;
+type LineSentences = Vec<SentenceClauses>;
+
 fn build_synthesis_plan(text_chunks: &[&str], lang: Language) -> Vec<SynthStep> {
-    let mut grouped_lines: Vec<Vec<Vec<Vec<BilingualRun>>>> = Vec::new();
+    // Structure: chunks -> lines -> sentences -> clauses -> bilingual runs.
+    let mut grouped_lines: Vec<(String, Vec<LineSentences>)> = Vec::new();
     for &raw_chunk in text_chunks {
-        let mut lines_in_chunk = Vec::new();
+        let mut lines_in_chunk: Vec<LineSentences> = Vec::new();
         for raw_line in raw_chunk.lines() {
-            let mut sentences_in_line = Vec::new();
-            for raw_sentence in split_tts_sentences(raw_line) {
-                let runs = normalize_bilingual_sentence(&raw_sentence, lang);
-                if !runs.is_empty() {
-                    sentences_in_line.push(runs);
+            let expanded_line = expand_scholar_abbreviations(raw_line, lang);
+            let sub_lines: Vec<String> = if lang == Language::Tamil {
+                if let Some((adi1, adi2)) = split_thirukkural_couplet_if_single_line(&expanded_line)
+                {
+                    vec![adi1, adi2]
+                } else {
+                    vec![expanded_line]
                 }
-            }
-            if !sentences_in_line.is_empty() {
-                lines_in_chunk.push(sentences_in_line);
+            } else {
+                vec![expanded_line]
+            };
+
+            for sub_line in sub_lines {
+                let mut sentences_in_line = Vec::new();
+                for raw_sentence in split_tts_sentences(&sub_line) {
+                    let mut clauses_in_sentence = Vec::new();
+                    for raw_clause in split_tts_clauses(&raw_sentence) {
+                        let runs = normalize_bilingual_sentence(&raw_clause, lang);
+                        if !runs.is_empty() {
+                            clauses_in_sentence.push(runs);
+                        }
+                    }
+                    if !clauses_in_sentence.is_empty() {
+                        sentences_in_line.push(clauses_in_sentence);
+                    }
+                }
+                if !sentences_in_line.is_empty() {
+                    lines_in_chunk.push(sentences_in_line);
+                }
             }
         }
         if !lines_in_chunk.is_empty() {
-            grouped_lines.push(lines_in_chunk);
+            grouped_lines.push((raw_chunk.trim().to_string(), lines_in_chunk));
         }
     }
 
     let mut plan = Vec::new();
     let group_count = grouped_lines.len();
-    for (group_idx, lines) in grouped_lines.into_iter().enumerate() {
+    for group_idx in 0..group_count {
+        let lines = &grouped_lines[group_idx].1;
         let line_count = lines.len();
-        for (line_idx, sentences) in lines.into_iter().enumerate() {
-            for runs in sentences {
-                plan.push(SynthStep::Speak(runs));
+        for (line_idx, sentences) in lines.iter().enumerate() {
+            let sentence_count = sentences.len();
+            for (sent_idx, clauses) in sentences.iter().enumerate() {
+                let clause_count = clauses.len();
+                for (clause_idx, runs) in clauses.iter().enumerate() {
+                    plan.push(SynthStep::Speak(runs.clone()));
+                    if clause_idx + 1 < clause_count {
+                        plan.push(SynthStep::PauseMs(CLAUSE_PAUSE_MS));
+                    }
+                }
+                if sent_idx + 1 < sentence_count {
+                    plan.push(SynthStep::PauseMs(SENTENCE_PAUSE_MS));
+                }
             }
             if line_idx + 1 < line_count {
                 plan.push(SynthStep::PauseMs(LINE_PAUSE_MS));
             }
         }
         if group_idx + 1 < group_count {
-            plan.push(SynthStep::PauseMs(COUPLET_PAUSE_MS));
+            let pause_ms = if lang == Language::Tamil
+                && is_couplet_adi_pair(&grouped_lines[group_idx].0, &grouped_lines[group_idx + 1].0)
+            {
+                COUPLET_PAUSE_MS
+            } else {
+                SENTENCE_PAUSE_MS
+            };
+            plan.push(SynthStep::PauseMs(pause_ms));
         }
     }
     plan
+}
+
+fn contains_tamil_letter(s: &str) -> bool {
+    s.chars()
+        .any(|c| ('\u{0B80}'..='\u{0BFF}').contains(&c) && !('\u{0BE6}'..='\u{0BEF}').contains(&c))
+}
+
+fn split_thirukkural_couplet_if_single_line(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| matches!(c, '?' | '!' | '।' | '॥')) {
+        return None;
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.len() != 7 || !words.iter().all(|w| contains_tamil_letter(w)) {
+        return None;
+    }
+    // Single-line 7-word Tamil couplets only trigger if there isn't a mid-line period separating
+    // separate sentences before the end.
+    if words[..6].iter().any(|w| w.ends_with('.')) {
+        return None;
+    }
+    Some((words[..4].join(" "), words[4..].join(" ")))
+}
+
+fn is_couplet_adi_pair(left: &str, right: &str) -> bool {
+    let left_words = left.split_whitespace().count();
+    let right_words = right.split_whitespace().count();
+    left_words == 4
+        && right_words == 3
+        && contains_tamil_letter(left)
+        && contains_tamil_letter(right)
+}
+
+fn split_tts_clauses(sentence: &str) -> Vec<String> {
+    let chars: Vec<char> = sentence.chars().collect();
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if matches!(ch, ',' | ';' | ':') {
+            let is_numeric_sep = i > 0
+                && i + 1 < chars.len()
+                && chars[i - 1].is_ascii_digit()
+                && chars[i + 1].is_ascii_digit();
+            if is_numeric_sep {
+                current.push(ch);
+                i += 1;
+                continue;
+            }
+            push_if_speakable(&mut out, &mut current);
+            i += 1;
+            continue;
+        }
+        current.push(ch);
+        i += 1;
+    }
+
+    push_if_speakable(&mut out, &mut current);
+    if out.is_empty() {
+        let fallback = sentence.trim();
+        if fallback.chars().any(char::is_alphanumeric) {
+            out.push(fallback.to_string());
+        }
+    }
+    out
 }
 
 fn normalize_bilingual_sentence(raw_sentence: &str, default_lang: Language) -> Vec<BilingualRun> {
@@ -1869,21 +2333,7 @@ fn load_tts_for_language(
     } else {
         1.0
     };
-    let noise_scale = parsed_meta
-        .as_ref()
-        .and_then(|m| m.noise_scale)
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(0.667);
-    let noise_scale_w = parsed_meta
-        .as_ref()
-        .and_then(|m| m.noise_w)
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(0.8);
-    let base_length_scale = parsed_meta
-        .as_ref()
-        .and_then(|m| m.length_scale)
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(1.0);
+    let (noise_scale, noise_scale_w, base_length_scale) = prosody_params_for_language(lang);
     let effective_length_scale = base_length_scale / clamped_speed;
 
     let onnx_dir = discovery
@@ -2407,6 +2857,14 @@ fn append_onnx_metadata_props(onnx_bytes: &[u8], props: &[(String, String)]) -> 
     out
 }
 
+fn prosody_params_for_language(lang: Language) -> (f32, f32, f32) {
+    let length_scale = match lang {
+        Language::Tamil => VITS_LENGTH_SCALE_TAMIL,
+        Language::English => VITS_LENGTH_SCALE_ENGLISH,
+    };
+    (VITS_NOISE_SCALE, VITS_NOISE_W, length_scale)
+}
+
 fn default_espeak_voice(lang: Language) -> &'static str {
     match lang {
         Language::Tamil => "ta",
@@ -2447,12 +2905,15 @@ fn discover_piper_files(models_dir: &Path, lang: Language) -> Option<PiperDiscov
         }
     }
 
+    let mut candidates: Vec<(u32, PathBuf, PiperDiscovery)> = Vec::new();
+    let mut visited = HashSet::new();
+
     for dir in search_dirs {
         if !dir.is_dir() {
             continue;
         }
-        if let Some(found) = find_piper_in_dir(&dir, lang) {
-            return Some(found);
+        if visited.insert(dir.clone()) {
+            collect_piper_in_dir(&dir, lang, &mut candidates);
         }
         if let Ok(nested) = fs::read_dir(&dir) {
             let mut subdirs: Vec<PathBuf> = nested
@@ -2467,18 +2928,76 @@ fn discover_piper_files(models_dir: &Path, lang: Language) -> Option<PiperDiscov
                 .collect();
             subdirs.sort();
             for sd in subdirs {
-                if let Some(found) = find_piper_in_dir(&sd, lang) {
-                    return Some(found);
+                if visited.insert(sd.clone()) {
+                    collect_piper_in_dir(&sd, lang, &mut candidates);
                 }
             }
         }
     }
-    None
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.into_iter().map(|(_, _, d)| d).next()
 }
 
-fn find_piper_in_dir(dir: &Path, lang: Language) -> Option<PiperDiscovery> {
+fn score_piper_candidate(dir_lower: &str, fname_lower: &str, lang: Language) -> Option<u32> {
+    let combined = format!("{dir_lower}/{fname_lower}");
+    let is_en_marker = fname_lower.starts_with("en_")
+        || fname_lower.starts_with("en-")
+        || combined.contains("lessac");
+    let is_ta_marker = fname_lower.starts_with("ta_")
+        || fname_lower.starts_with("ta-")
+        || combined.contains("valluva")
+        || combined.contains("mms-tam")
+        || combined.contains("mms_tam");
+
+    match lang {
+        Language::Tamil => {
+            let in_ta_dir = dir_lower == "ta"
+                || dir_lower.starts_with("ta_")
+                || dir_lower.starts_with("ta-")
+                || dir_lower.contains("ta_in")
+                || dir_lower.contains("valluva")
+                || dir_lower.contains("mms-tam");
+            if is_en_marker || (!is_ta_marker && !in_ta_dir) {
+                return None;
+            }
+            if (combined.contains("valluvarneural") || combined.contains("valluvaneural"))
+                && combined.contains("medium")
+            {
+                Some(100)
+            } else if combined.contains("valluva") || combined.contains("medium") {
+                Some(85)
+            } else if combined.contains("mms-tam") || combined.contains("mms_tam") {
+                Some(55)
+            } else {
+                Some(25)
+            }
+        }
+        Language::English => {
+            let in_en_dir = dir_lower == "en"
+                || dir_lower.starts_with("en_")
+                || dir_lower.starts_with("en-")
+                || dir_lower.contains("en_us")
+                || dir_lower.contains("lessac");
+            if is_ta_marker || (!is_en_marker && !in_en_dir) {
+                return None;
+            }
+            if combined.contains("lessac-medium") && !combined.contains("low") {
+                Some(100)
+            } else if combined.contains("medium") || combined.contains("high") {
+                Some(80)
+            } else if combined.contains("lessac") && combined.contains("low") {
+                Some(40)
+            } else {
+                Some(20)
+            }
+        }
+    }
+}
+
+fn collect_piper_in_dir(dir: &Path, lang: Language, out: &mut Vec<(u32, PathBuf, PiperDiscovery)>) {
     let Ok(entries) = fs::read_dir(dir) else {
-        return None;
+        return;
     };
     let mut onnx_files: Vec<PathBuf> = entries
         .filter_map(Result::ok)
@@ -2497,82 +3016,62 @@ fn find_piper_in_dir(dir: &Path, lang: Language) -> Option<PiperDiscovery> {
         .and_then(|n| n.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let in_lang_subdir = match lang {
-        Language::English => {
-            dir_name == "en"
-                || dir_name.starts_with("en_")
-                || dir_name.starts_with("en-")
-                || dir_name.contains("en_us")
-        }
-        Language::Tamil => {
-            dir_name == "ta"
-                || dir_name.starts_with("ta_")
-                || dir_name.starts_with("ta-")
-                || dir_name.contains("ta_in")
-        }
-    };
+    let total_onnx_in_dir = onnx_files.len();
 
-    let onnx_path = onnx_files.iter().find(|p| {
-        let fname = p
+    for onnx_path in onnx_files {
+        let fname = onnx_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        match lang {
-            Language::English => {
-                fname.starts_with("en_")
-                    || fname.starts_with("en-")
-                    || fname.contains("lessac")
-                    || in_lang_subdir
-            }
-            Language::Tamil => {
-                fname.starts_with("ta_")
-                    || fname.starts_with("ta-")
-                    || fname.contains("valluva")
-                    || in_lang_subdir
-            }
-        }
-    })?;
+        let Some(score) = score_piper_candidate(&dir_name, &fname, lang) else {
+            continue;
+        };
 
-    let stem = onnx_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("model");
-    let json_onnx = PathBuf::from(format!("{}.json", onnx_path.display()));
-    let json_stem = dir.join(format!("{stem}.json"));
-    let json_path = [json_onnx, json_stem].into_iter().find(|p| p.is_file());
+        let stem = onnx_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model");
+        let json_onnx = PathBuf::from(format!("{}.json", onnx_path.display()));
+        let json_stem = dir.join(format!("{stem}.json"));
+        let json_path = [json_onnx, json_stem].into_iter().find(|p| p.is_file());
 
-    let lang_prefix = match lang {
-        Language::English => "en",
-        Language::Tamil => "ta",
-    };
+        let lang_prefix = match lang {
+            Language::English => "en",
+            Language::Tamil => "ta",
+        };
 
-    let stem_tokens = dir.join(format!("{stem}.tokens.txt"));
-    let lang_tokens = dir.join(format!("{lang_prefix}_tokens.txt"));
-    let shared_tokens = dir.join("tokens.txt");
-    let tokens_path = if stem_tokens.is_file() {
-        Some(stem_tokens)
-    } else if lang_tokens.is_file() {
-        Some(lang_tokens)
-    } else if shared_tokens.is_file() && (json_path.is_none() || onnx_files.len() == 1) {
-        Some(shared_tokens)
-    } else {
-        None
-    };
+        let stem_tokens = dir.join(format!("{stem}.tokens.txt"));
+        let lang_tokens = dir.join(format!("{lang_prefix}_tokens.txt"));
+        let shared_tokens = dir.join("tokens.txt");
+        let tokens_path = if stem_tokens.is_file() {
+            Some(stem_tokens)
+        } else if lang_tokens.is_file() {
+            Some(lang_tokens)
+        } else if shared_tokens.is_file() && (json_path.is_none() || total_onnx_in_dir == 1) {
+            Some(shared_tokens)
+        } else {
+            None
+        };
 
-    let stem_lex = dir.join(format!("{stem}.lexicon.txt"));
-    let lang_lex = dir.join(format!("{lang_prefix}_lexicon.txt"));
-    let shared_lex = dir.join("lexicon.txt");
-    let lexicon_path = [stem_lex, lang_lex, shared_lex]
-        .into_iter()
-        .find(|p| p.is_file());
+        let stem_lex = dir.join(format!("{stem}.lexicon.txt"));
+        let lang_lex = dir.join(format!("{lang_prefix}_lexicon.txt"));
+        let shared_lex = dir.join("lexicon.txt");
+        let lexicon_path = [stem_lex, lang_lex, shared_lex]
+            .into_iter()
+            .find(|p| p.is_file());
 
-    Some(PiperDiscovery {
-        onnx_path: onnx_path.clone(),
-        tokens_path,
-        lexicon_path,
-        json_path,
-    })
+        out.push((
+            score,
+            onnx_path.clone(),
+            PiperDiscovery {
+                onnx_path,
+                tokens_path,
+                lexicon_path,
+                json_path,
+            },
+        ));
+    }
 }
 
 fn build_tokens_txt_body(phoneme_id_map: &HashMap<String, i32>) -> Option<String> {
@@ -2662,9 +3161,6 @@ struct PiperJsonMeta {
     language_code: Option<String>,
     language_name_english: Option<String>,
     phoneme_type: Option<String>,
-    noise_scale: Option<f32>,
-    length_scale: Option<f32>,
-    noise_w: Option<f32>,
     phoneme_id_map: HashMap<String, i32>,
 }
 
@@ -2701,20 +3197,6 @@ fn parse_piper_onnx_json(raw: &str) -> Option<PiperJsonMeta> {
         .and_then(JsonValue::as_str)
         .map(str::to_string);
 
-    let inference = obj.get("inference");
-    let noise_scale = inference
-        .and_then(|v| v.get("noise_scale"))
-        .and_then(JsonValue::as_f64)
-        .map(|v| v as f32);
-    let length_scale = inference
-        .and_then(|v| v.get("length_scale"))
-        .and_then(JsonValue::as_f64)
-        .map(|v| v as f32);
-    let noise_w = inference
-        .and_then(|v| v.get("noise_w"))
-        .and_then(JsonValue::as_f64)
-        .map(|v| v as f32);
-
     let mut phoneme_id_map = HashMap::new();
     if let Some(map_obj) = obj.get("phoneme_id_map").and_then(JsonValue::as_object) {
         for (sym, ids_val) in map_obj {
@@ -2736,9 +3218,6 @@ fn parse_piper_onnx_json(raw: &str) -> Option<PiperJsonMeta> {
         language_code,
         language_name_english,
         phoneme_type,
-        noise_scale,
-        length_scale,
-        noise_w,
         phoneme_id_map,
     })
 }
@@ -2808,14 +3287,27 @@ mod tests {
             "  Kural #481:   Virtue's **power**... [note] 🔥 \n\n  Speak!!  ",
             Language::English,
         );
-        assert_eq!(en, "Kural 481: Virtue's power. note Speak!");
+        assert_eq!(
+            en,
+            "Kural four hundred eighty one: Virtue's power. note Speak!"
+        );
+
+        // English number & scholar abbreviation expansion.
+        assert_eq!(
+            normalize_spoken_text("Dr. Mu.Va. cites Kural 423 and 1330.", Language::English),
+            "Doctor Mu Varadarajanar cites Kural four hundred twenty three and one thousand three hundred thirty."
+        );
 
         // Decomposed Tamil 'கொ' (`க` + `ெ` + `ா`) must normalize to NFC `'கொ'`, preserve vowel signs & pulli,
-        // and expand Tamil numbers naturally.
+        // and expand Tamil numbers & scholar abbreviations naturally.
         let ta_raw = "  குறள் #1: க\u{0BC6}\u{0BBE}டு, ...  உலகு!! **சிறப்பு** 🙏 \n";
         let ta = normalize_spoken_text(ta_raw, Language::Tamil);
         assert!(is_nfc(&ta));
         assert_eq!(ta, "குறள் ஒன்று: கொடு, உலகு! சிறப்பு");
+        assert_eq!(
+            normalize_spoken_text("மு.வ. உரை: குறள் 423", Language::Tamil),
+            "மு வரதராசனார் உரை: குறள் நானூற்று இருபத்து மூன்று"
+        );
 
         // Tamil numeral expansion across key ranges.
         assert_eq!(
@@ -2827,7 +3319,7 @@ mod tests {
             "பூஜ்ஜியம் பத்து பத்தொன்பது இருபத்து ஐந்து நூறு நானூற்று எண்பத்து ஒன்று ஒன்று புள்ளி இரண்டு ஐந்து"
         );
 
-        // Preserve decimal dots and numeric separators in English.
+        // Preserve decimal dots and clock times in English.
         let num = normalize_spoken_text("Speed 1.25x at 10:30.", Language::English);
         assert_eq!(num, "Speed 1.25x at 10:30.");
     }
@@ -3434,13 +3926,132 @@ mod tests {
 
     #[test]
     fn couplet_and_line_pauses_use_expected_durations() {
-        assert_eq!(COUPLET_PAUSE_MS, 350);
-        assert_eq!(LINE_PAUSE_MS, 150);
+        assert_eq!(COUPLET_PAUSE_MS, 220);
+        assert_eq!(LINE_PAUSE_MS, 220);
+        assert_eq!(CLAUSE_PAUSE_MS, 160);
+        assert_eq!(SENTENCE_PAUSE_MS, 420);
+
+        // Two-line chunk + explanation chunk uses LINE_PAUSE_MS (220) and SENTENCE_PAUSE_MS (420).
         let plan =
             build_synthesis_plan(&["அகர முதல\nபகவன் முதற்றே", "பொருள் விளக்கம்"], Language::Tamil);
         assert_eq!(plan.len(), 5);
         assert_eq!(plan[1], SynthStep::PauseMs(LINE_PAUSE_MS));
-        assert_eq!(plan[3], SynthStep::PauseMs(COUPLET_PAUSE_MS));
+        assert_eq!(plan[3], SynthStep::PauseMs(SENTENCE_PAUSE_MS));
+
+        // 4+3 word Adi1 + Adi2 couplet chunks inject COUPLET_PAUSE_MS (220 ms), then 420 ms before explanation.
+        let couplet_plan = build_synthesis_plan(
+            &[
+                "அகர முதல எழுத்தெல்லாம் ஆதி",
+                "பகவன் முதற்றே உலகு",
+                "அறம், பொருள். இன்பம்!",
+            ],
+            Language::Tamil,
+        );
+        assert_eq!(couplet_plan[1], SynthStep::PauseMs(COUPLET_PAUSE_MS));
+        assert_eq!(couplet_plan[3], SynthStep::PauseMs(SENTENCE_PAUSE_MS));
+        assert_eq!(couplet_plan[5], SynthStep::PauseMs(CLAUSE_PAUSE_MS));
+        assert_eq!(couplet_plan[7], SynthStep::PauseMs(SENTENCE_PAUSE_MS));
+
+        // Single-line 7-word couplet automatically splits between Adi 1 (4) and Adi 2 (3).
+        let single_line = build_synthesis_plan(
+            &["அகர முதல எழுத்தெல்லாம் ஆதி பகவன் முதற்றே உலகு"],
+            Language::Tamil,
+        );
+        assert_eq!(single_line.len(), 3);
+        assert_eq!(single_line[1], SynthStep::PauseMs(COUPLET_PAUSE_MS));
+    }
+
+    #[test]
+    fn prosody_tuning_and_vits_model_priority_favor_human_grade_models() {
+        let (ta_ns, ta_nw, ta_len) = prosody_params_for_language(Language::Tamil);
+        assert!((ta_ns - 0.667).abs() < 1e-6);
+        assert!((ta_nw - 0.8).abs() < 1e-6);
+        assert!((ta_len - 1.06).abs() < 1e-6);
+
+        let (en_ns, en_nw, en_len) = prosody_params_for_language(Language::English);
+        assert!((en_ns - 0.667).abs() < 1e-6);
+        assert!((en_nw - 0.8).abs() < 1e-6);
+        assert!((en_len - 1.00).abs() < 1e-6);
+
+        let dir = TempDir::new().expect("tempdir");
+        let en_low = dir.path().join("tts/en/vits-piper-en_US-lessac-low-int8");
+        let en_med = dir.path().join("tts/en/vits-piper-en_US-lessac-medium");
+        let ta_mms = dir.path().join("tts/ta/vits-mms-tam");
+        let ta_val = dir.path().join("tts/ta");
+        fs::create_dir_all(&en_low).unwrap();
+        fs::create_dir_all(&en_med).unwrap();
+        fs::create_dir_all(&ta_mms).unwrap();
+        fs::create_dir_all(&ta_val).unwrap();
+
+        fs::write(en_low.join("en_US-lessac-low.onnx"), b"low").unwrap();
+        fs::write(en_med.join("en_US-lessac-medium.onnx"), b"med").unwrap();
+        fs::write(ta_mms.join("model.onnx"), b"mms").unwrap();
+        fs::write(ta_val.join("ta_IN-ValluvarNeural-medium.onnx"), b"val").unwrap();
+
+        let en_pick = discover_piper_files(dir.path(), Language::English).expect("en pick");
+        assert!(
+            en_pick
+                .onnx_path
+                .to_string_lossy()
+                .contains("lessac-medium")
+        );
+
+        let ta_pick = discover_piper_files(dir.path(), Language::Tamil).expect("ta pick");
+        assert!(
+            ta_pick
+                .onnx_path
+                .to_string_lossy()
+                .contains("ValluvarNeural-medium")
+        );
+    }
+
+    #[test]
+    fn sentence_stream_synthesis_inserts_420ms_between_streamed_sentences() {
+        let Some(espeak) = find_espeak_ng_binary() else {
+            return;
+        };
+        let dir = TempDir::new().expect("tempdir");
+        let mut engine = SpeechEngine::with_espeak_bin(
+            dir.path(),
+            Language::English,
+            &AiConfig::default(),
+            Some(espeak),
+        )
+        .expect("init");
+
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel();
+        sent_tx.send("First virtue.".to_string()).unwrap();
+        sent_tx.send("Second wisdom.".to_string()).unwrap();
+        drop(sent_tx);
+
+        let (pcm_tx, mut pcm_rx) = mpsc::channel(16);
+        let cancel = CancellationToken::new();
+        let (collected, metrics) = engine
+            .synthesize_sentence_stream_collecting_timed(
+                sent_rx,
+                Language::English,
+                1.0,
+                &cancel,
+                &pcm_tx,
+            )
+            .expect("stream synth");
+        drop(pcm_tx);
+
+        let mut chunks = Vec::new();
+        while let Some(c) = pcm_rx.blocking_recv() {
+            chunks.push(c);
+        }
+        assert!(collected.is_some());
+        assert!(metrics.first_chunk_ms <= metrics.total_ms);
+        assert!(chunks.last().is_some_and(|c| c.is_final));
+        let sr = chunks[0].sample_rate_hz;
+        let expected_420 = ((u64::from(sr) * u64::from(SENTENCE_PAUSE_MS)) / 1000) as usize;
+        assert!(
+            chunks
+                .iter()
+                .any(|c| c.samples.len() == expected_420 && c.samples.iter().all(|&s| s == 0)),
+            "expected 420ms pause between streamed LLM sentences"
+        );
     }
 
     #[test]

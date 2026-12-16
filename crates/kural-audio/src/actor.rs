@@ -3,8 +3,8 @@ use crate::devices::{
     find_input_device, find_output_device, is_default_pattern, query_output_device_format,
 };
 use crate::dsp::{
-    AudioConditioner, OutputPcmConditioner, Resampler16k, TARGET_SAMPLE_RATE_HZ, compute_rms,
-    condition_output_pcm,
+    AudioConditioner, OUTPUT_FADE_MS, OutputPcmConditioner, Resampler16k, TARGET_SAMPLE_RATE_HZ,
+    apply_raised_cosine_fade, compute_rms, condition_output_pcm,
 };
 use crate::earcon::{EARCON_SAMPLE_RATE_HZ, EarconBank};
 use crate::error::AudioError;
@@ -15,6 +15,7 @@ use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 use kural_core::{AudioConfig, AudioState, CaptureMode, VoiceReplayMode};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
+use std::collections::VecDeque;
 use std::num::NonZero;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,7 +30,9 @@ const DEFAULT_TTS_CACHE_MAX_ENTRIES: usize = 16;
 const WATCHDOG_TIMEOUT_MS: u64 = 500;
 const REOPEN_BACKOFF_MS: [u64; 3] = [500, 1000, 2000];
 const MAX_TICKS_RING_DRAIN_CHUNKS: usize = 16;
-const STREAM_PREBUFFER_MS: u64 = 150;
+/// Pre-buffer window (`250 ms`) held before starting streaming playback to prevent Pi 4 underruns.
+pub const STREAM_PREBUFFER_MS: u64 = 250;
+const OUTPUT_RING_CAPACITY_SECS: usize = 4;
 const MAX_STREAM_FRAMES_PER_TICK: usize = 768;
 
 /// Sub-phases of the strict half-duplex Echo Guard state machine.
@@ -954,11 +957,175 @@ impl SimulatedOutputHandle {
     }
 }
 
+struct RingBufPlaybackWriter {
+    prod: HeapProd<f32>,
+    pending: VecDeque<f32>,
+    finished: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    #[cfg(test)]
+    underruns: Arc<AtomicU64>,
+}
+
+impl RingBufPlaybackWriter {
+    fn push_interleaved(&mut self, samples: &[f32]) {
+        if samples.is_empty() || self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        self.pending.extend(samples.iter().copied());
+        let _ = self.flush_pending();
+    }
+
+    fn flush_pending(&mut self) -> usize {
+        if self.stopped.load(Ordering::Acquire) {
+            self.pending.clear();
+            return 0;
+        }
+        if self.pending.is_empty() {
+            return 0;
+        }
+        let slice = self.pending.make_contiguous();
+        let pushed = self.prod.push_slice(slice);
+        if pushed > 0 {
+            self.pending.drain(..pushed);
+        }
+        self.pending.len()
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn mark_finished(&mut self) {
+        let _ = self.flush_pending();
+        if self.pending.is_empty() {
+            self.finished.store(true, Ordering::Release);
+        }
+    }
+
+    fn stop(&mut self) {
+        self.pending.clear();
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn underruns(&self) -> u64 {
+        self.underruns.load(Ordering::Acquire)
+    }
+}
+
+struct RingBufPlaybackSource {
+    cons: HeapCons<f32>,
+    sample_rate_hz: rodio::SampleRate,
+    channels: rodio::ChannelCount,
+    prebuffer_samples: usize,
+    prebuffered: bool,
+    finished: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    underruns: Arc<AtomicU64>,
+}
+
+impl Iterator for RingBufPlaybackSource {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        if !self.prebuffered {
+            let ready = self.cons.occupied_len() >= self.prebuffer_samples
+                || self.finished.load(Ordering::Acquire);
+            if !ready {
+                return Some(0.0);
+            }
+            self.prebuffered = true;
+        }
+        if let Some(sample) = self.cons.try_pop() {
+            return Some(sample);
+        }
+        if self.finished.load(Ordering::Acquire) {
+            return None;
+        }
+        self.underruns.fetch_add(1, Ordering::Relaxed);
+        Some(0.0)
+    }
+}
+
+impl rodio::Source for RingBufPlaybackSource {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> rodio::ChannelCount {
+        self.channels
+    }
+
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.sample_rate_hz
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
+fn create_ringbuf_playback_pair(
+    sample_rate_hz: u32,
+    channels: u16,
+    prebuffer_ms: u64,
+) -> Result<(RingBufPlaybackWriter, RingBufPlaybackSource), AudioError> {
+    let Some(sr) = NonZero::new(sample_rate_hz) else {
+        return Err(AudioError::StreamError(
+            "output sample rate must be > 0 Hz".to_string(),
+        ));
+    };
+    let Some(ch) = NonZero::new(channels) else {
+        return Err(AudioError::StreamError(
+            "output channel count must be > 0".to_string(),
+        ));
+    };
+
+    let ch_usize = usize::from(channels);
+    let prebuffer_frames = ((u64::from(sample_rate_hz) * prebuffer_ms) / 1000) as usize;
+    let prebuffer_samples = prebuffer_frames.saturating_mul(ch_usize);
+    let cap = (sample_rate_hz as usize)
+        .saturating_mul(ch_usize)
+        .saturating_mul(OUTPUT_RING_CAPACITY_SECS)
+        .max(prebuffer_samples.saturating_mul(2))
+        .max(4096);
+
+    let rb = HeapRb::<f32>::new(cap);
+    let (prod, cons) = rb.split();
+    let finished = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let underruns = Arc::new(AtomicU64::new(0));
+
+    let writer = RingBufPlaybackWriter {
+        prod,
+        pending: VecDeque::new(),
+        finished: Arc::clone(&finished),
+        stopped: Arc::clone(&stopped),
+        #[cfg(test)]
+        underruns: Arc::clone(&underruns),
+    };
+    let source = RingBufPlaybackSource {
+        cons,
+        sample_rate_hz: sr,
+        channels: ch,
+        prebuffer_samples,
+        prebuffered: prebuffer_samples == 0,
+        finished,
+        stopped,
+        underruns,
+    };
+    Ok((writer, source))
+}
+
 enum OutputSink {
     Unavailable,
     Hardware {
-        _sink: rodio::MixerDeviceSink,
+        _sink: Box<rodio::MixerDeviceSink>,
         player: rodio::Player,
+        ring_writer: Option<Box<RingBufPlaybackWriter>>,
         errored: Arc<AtomicBool>,
         sample_rate_hz: u32,
         channels: u16,
@@ -990,6 +1157,82 @@ impl OutputSink {
                 ..
             } => (*sample_rate_hz, *channels),
             Self::Unavailable => query_output_device_format(None),
+        }
+    }
+
+    fn push_stream_conditioned_f32(
+        &mut self,
+        conditioned_interleaved: Vec<f32>,
+        now: Instant,
+    ) -> Result<(), AudioError> {
+        let _ = now;
+        if conditioned_interleaved.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Unavailable => Err(AudioError::DeviceUnavailable(
+                "audio output device unavailable".to_string(),
+            )),
+            Self::Hardware {
+                player,
+                ring_writer,
+                sample_rate_hz,
+                channels,
+                ..
+            } => {
+                if ring_writer.is_none() {
+                    let (writer, source) = create_ringbuf_playback_pair(
+                        *sample_rate_hz,
+                        *channels,
+                        STREAM_PREBUFFER_MS,
+                    )?;
+                    player.append(source);
+                    player.play();
+                    *ring_writer = Some(Box::new(writer));
+                }
+                if let Some(writer) = ring_writer.as_mut() {
+                    writer.push_interleaved(&conditioned_interleaved);
+                }
+                Ok(())
+            }
+            #[cfg(test)]
+            Self::Simulated {
+                handle,
+                sample_rate_hz,
+                channels,
+            } => {
+                handle.append(
+                    conditioned_interleaved,
+                    *sample_rate_hz,
+                    *channels,
+                    1.0,
+                    now,
+                );
+                Ok(())
+            }
+        }
+    }
+
+    fn flush_stream_writer(&mut self, stream_fully_conditioned: bool) {
+        let Self::Hardware { ring_writer, .. } = self else {
+            return;
+        };
+        let Some(writer) = ring_writer.as_mut() else {
+            return;
+        };
+        let _ = writer.flush_pending();
+        if stream_fully_conditioned && !writer.has_pending() {
+            writer.mark_finished();
+            *ring_writer = None;
+        }
+    }
+
+    fn has_pending_ring(&self) -> bool {
+        match self {
+            Self::Hardware { ring_writer, .. } => ring_writer
+                .as_deref()
+                .is_some_and(RingBufPlaybackWriter::has_pending),
+            _ => false,
         }
     }
 
@@ -1078,8 +1321,11 @@ impl OutputSink {
         match self {
             Self::Unavailable => true,
             Self::Hardware {
-                player, errored, ..
-            } => errored.load(Ordering::Acquire) || player.empty(),
+                player,
+                ring_writer,
+                errored,
+                ..
+            } => errored.load(Ordering::Acquire) || (ring_writer.is_none() && player.empty()),
             #[cfg(test)]
             Self::Simulated { handle, .. } => handle.is_empty(_now),
         }
@@ -1091,9 +1337,13 @@ impl OutputSink {
             Self::Hardware {
                 _sink,
                 player,
+                ring_writer,
                 errored,
                 ..
             } => {
+                if let Some(mut writer) = ring_writer.take() {
+                    writer.stop();
+                }
                 player.pause();
                 if errored.load(Ordering::Acquire) {
                     player.stop();
@@ -1357,6 +1607,9 @@ impl AudioActor {
     }
 
     fn has_pending_stream_work(&self) -> bool {
+        if self.output.has_pending_ring() {
+            return true;
+        }
         let Some(job) = self.active_playback.as_ref() else {
             return false;
         };
@@ -2155,9 +2408,20 @@ impl AudioActor {
     fn poll_active_playback(&mut self, now: Instant) {
         self.drain_pcm_stream_chunks(now);
 
+        let stream_fully_conditioned = self.active_playback.as_ref().is_some_and(|job| {
+            job.stream_finished && job.prebuffer_mono.is_empty() && job.stream_conditioner.is_none()
+        });
+        self.output.flush_stream_writer(stream_fully_conditioned);
+
         let sink_errored = self.output.has_errored();
         let done = match self.active_playback.as_ref() {
-            Some(job) => (job.stream_finished && self.output.is_empty(now)) || sink_errored,
+            Some(job) => {
+                (job.stream_finished
+                    && job.prebuffer_mono.is_empty()
+                    && job.stream_conditioner.is_none()
+                    && self.output.is_empty(now))
+                    || sink_errored
+            }
             None => false,
         };
         if !done {
@@ -2236,8 +2500,19 @@ impl AudioActor {
                                     job.sample_rate_hz = Some(chunk.sample_rate_hz);
                                 }
                                 job.cache_accum.extend_from_slice(&chunk.samples);
-                                job.prebuffer_mono
-                                    .extend(chunk.samples.iter().map(|&s| f32::from(s) / 32_768.0));
+                                let mut mono_f32: Vec<f32> = chunk
+                                    .samples
+                                    .iter()
+                                    .map(|&s| f32::from(s) / 32_768.0)
+                                    .collect();
+                                if chunk.samples.iter().any(|&s| s != 0) {
+                                    apply_raised_cosine_fade(
+                                        &mut mono_f32,
+                                        chunk.sample_rate_hz,
+                                        OUTPUT_FADE_MS,
+                                    );
+                                }
+                                job.prebuffer_mono.extend(mono_f32);
                             }
                             if chunk.is_final {
                                 job.stream_finished = true;
@@ -2268,7 +2543,7 @@ impl AudioActor {
                 ) {
                     Ok((out, _)) => {
                         if !out.is_empty() {
-                            if let Err(err) = self.output.append_conditioned_f32(out, now) {
+                            if let Err(err) = self.output.push_stream_conditioned_f32(out, now) {
                                 fatal_err = Some((err, false));
                             } else {
                                 job.played_any_audio = true;
@@ -2308,7 +2583,8 @@ impl AudioActor {
                         Ok((out, next_cond)) => {
                             job.stream_conditioner = next_cond;
                             if !out.is_empty() {
-                                if let Err(err) = self.output.append_conditioned_f32(out, now) {
+                                if let Err(err) = self.output.push_stream_conditioned_f32(out, now)
+                                {
                                     fatal_err = Some((err, false));
                                 } else {
                                     job.played_any_audio = true;
@@ -2609,8 +2885,9 @@ fn open_hardware_output(pattern: &str, master_volume: f32) -> OutputSink {
     player.set_volume(master_volume);
 
     OutputSink::Hardware {
-        _sink: sink,
+        _sink: Box::new(sink),
         player,
+        ring_writer: None,
         errored,
         sample_rate_hz,
         channels,
@@ -3202,7 +3479,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn actor_stream_prebuffers_150ms_and_conditions_output_to_hardware_format() {
+    async fn actor_stream_prebuffers_250ms_and_conditions_output_to_hardware_format() {
+        assert_eq!(STREAM_PREBUFFER_MS, 250);
         let cfg = AudioConfig {
             echo_cooldown_ms: 40,
             earcon_guard_ms: 20,
@@ -3232,10 +3510,10 @@ mod tests {
                 .await
         });
 
-        // Chunk 1: 100 ms @ 16 kHz (1600 samples < 150 ms threshold) must stay buffered.
+        // Chunk 1: 160 ms @ 16 kHz (2560 samples < 250 ms threshold) must stay buffered.
         pcm_tx
             .send(PcmChunk {
-                samples: vec![2000_i16; 1_600],
+                samples: vec![2000_i16; 2_560],
                 sample_rate_hz: 16_000,
                 is_final: false,
             })
@@ -3245,7 +3523,7 @@ mod tests {
         assert_eq!(
             sim_out.appended_count(),
             0,
-            "100 ms chunk should be held until >= 150 ms is buffered"
+            "160 ms chunk should be held until >= 250 ms is buffered"
         );
         assert_eq!(
             *state_rx.borrow(),
@@ -3253,10 +3531,10 @@ mod tests {
             "Echo Guard must stay in PlayingTts while pre-buffering"
         );
 
-        // Chunk 2: +60 ms @ 16 kHz (total 160 ms >= 150 ms) flushes conditioned 48 kHz stereo at 1.0x.
+        // Chunk 2: +100 ms @ 16 kHz (total 260 ms >= 250 ms) flushes conditioned 48 kHz stereo at 1.0x.
         pcm_tx
             .send(PcmChunk {
-                samples: vec![2000_i16; 960],
+                samples: vec![2000_i16; 1_600],
                 sample_rate_hz: 16_000,
                 is_final: false,
             })
@@ -3290,15 +3568,52 @@ mod tests {
             assert_eq!(speed, 1.0);
         }
 
-        // Wait for Echo Guard cooldown -> Idle, then verify replay uses full 200 ms clip.
+        // Wait for Echo Guard cooldown -> Idle, then verify replay uses full 300 ms clip.
         tokio::time::sleep(Duration::from_millis(70)).await;
         assert_eq!(*state_rx.borrow(), AudioState::Idle);
         handle.replay_last().await.unwrap();
         let last_meta = *sim_out.appended_meta().last().unwrap();
-        // 200 ms @ 16 kHz -> 200 ms @ 48 kHz stereo = 9600 * 2 = 19_200 samples
-        assert_eq!(last_meta, (19_200, 48_000, 1.0));
+        // 300 ms @ 16 kHz -> 300 ms @ 48 kHz stereo = 14_400 * 2 = 28_800 samples
+        assert_eq!(last_meta, (28_800, 48_000, 1.0));
 
         handle.shutdown();
+    }
+
+    #[test]
+    fn ringbuf_playback_source_prebuffers_250ms_at_48khz_and_finishes_cleanly() {
+        use rodio::Source;
+
+        let (mut writer, mut source) =
+            create_ringbuf_playback_pair(48_000, 2, STREAM_PREBUFFER_MS).expect("ring pair");
+        assert_eq!(source.sample_rate().get(), 48_000);
+        assert_eq!(source.channels().get(), 2);
+
+        // 250 ms @ 48 kHz stereo = 24_000 samples. Pushing 12_000 keeps pre-buffer silent with 0 underruns.
+        writer.push_interleaved(&vec![0.25_f32; 12_000]);
+        for _ in 0..8 {
+            assert_eq!(source.next(), Some(0.0));
+        }
+        assert_eq!(writer.underruns(), 0);
+
+        // Crossing 24_000 threshold releases queued samples immediately.
+        writer.push_interleaved(&vec![0.5_f32; 12_000]);
+        let mut played = Vec::new();
+        writer.mark_finished();
+        for s in &mut source {
+            played.push(s);
+        }
+        assert_eq!(played.len(), 24_000);
+        assert!((played[0] - 0.25).abs() < 1e-6);
+        assert!((played[12_000] - 0.5).abs() < 1e-6);
+        assert_eq!(writer.underruns(), 0);
+
+        // Stop immediately halts source iteration.
+        let (mut w2, mut s2) =
+            create_ringbuf_playback_pair(48_000, 2, STREAM_PREBUFFER_MS).expect("ring pair 2");
+        w2.push_interleaved(&vec![0.1_f32; 24_000]);
+        assert!((s2.next().unwrap() - 0.1).abs() < 1e-6);
+        w2.stop();
+        assert_eq!(s2.next(), None);
     }
 
     #[test]

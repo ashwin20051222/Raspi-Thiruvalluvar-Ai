@@ -3335,6 +3335,7 @@ dependencies = [
  "kural-db",
  "kural-voice-cmd",
  "prost",
+ "reqwest",
  "rustfft",
  "serde",
  "serde_json",

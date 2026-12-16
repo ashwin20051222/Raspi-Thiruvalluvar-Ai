@@ -54,6 +54,14 @@ enum WorkerCmd {
         pcm_tx: mpsc::Sender<PcmChunk>,
         reply: oneshot::Sender<Result<SpeakOutput, AiError>>,
     },
+    SpeakStream {
+        sentence_rx: std_mpsc::Receiver<String>,
+        lang: Language,
+        speed: f32,
+        cancel: CancellationToken,
+        pcm_tx: mpsc::Sender<PcmChunk>,
+        reply: oneshot::Sender<Result<SpeakOutput, AiError>>,
+    },
     Shutdown,
 }
 
@@ -173,6 +181,33 @@ impl AiWorkerHandle {
                                     tts_first_chunk_ms = metrics.first_chunk_ms,
                                     tts_total_ms = metrics.total_ms,
                                     "ai_worker TTS synthesis finished"
+                                );
+                                (caps, collected)
+                            });
+                            let _ = reply.send(mapped);
+                        }
+                        WorkerCmd::SpeakStream {
+                            sentence_rx,
+                            lang,
+                            speed,
+                            cancel,
+                            pcm_tx,
+                            reply,
+                        } => {
+                            let synth_res = engine.synthesize_sentence_stream_collecting_timed(
+                                sentence_rx,
+                                lang,
+                                speed,
+                                &cancel,
+                                &pcm_tx,
+                            );
+                            let caps = snapshot_caps(&engine);
+                            let mapped = synth_res.map(|(collected, metrics)| {
+                                tracing::debug!(
+                                    %lang,
+                                    tts_first_chunk_ms = metrics.first_chunk_ms,
+                                    tts_total_ms = metrics.total_ms,
+                                    "ai_worker streamed TTS synthesis finished"
                                 );
                                 (caps, collected)
                             });
@@ -336,6 +371,50 @@ impl AiWorkerHandle {
                 cancel_on_timeout.cancel();
                 Err(AiError::Timeout {
                     operation: "tts_synthesize",
+                    timeout_ms,
+                })
+            }
+        }
+    }
+
+    pub async fn speak_sentence_stream(
+        &self,
+        sentence_rx: std_mpsc::Receiver<String>,
+        lang: Language,
+        speed: f32,
+        cancel: CancellationToken,
+        pcm_tx: mpsc::Sender<PcmChunk>,
+    ) -> Result<SpeakOutput, AiError> {
+        let timeout_ms = self.tts_timeout.as_millis() as u64;
+        let cancel_on_timeout = cancel.clone();
+        let (reply, rx) = oneshot::channel();
+        let tx = self.tx.clone();
+        let fut = async move {
+            let sent = tokio::task::spawn_blocking(move || {
+                tx.send(WorkerCmd::SpeakStream {
+                    sentence_rx,
+                    lang,
+                    speed,
+                    cancel,
+                    pcm_tx,
+                    reply,
+                })
+            })
+            .await;
+            if !matches!(sent, Ok(Ok(()))) {
+                return Err(AiError::Inference(
+                    "kural-ai-worker unavailable".to_string(),
+                ));
+            }
+            rx.await
+                .map_err(|_| AiError::Inference("kural-ai-worker dropped reply".to_string()))?
+        };
+        match tokio::time::timeout(self.tts_timeout, fut).await {
+            Ok(res) => res,
+            Err(_) => {
+                cancel_on_timeout.cancel();
+                Err(AiError::Timeout {
+                    operation: "tts_synthesize_stream",
                     timeout_ms,
                 })
             }

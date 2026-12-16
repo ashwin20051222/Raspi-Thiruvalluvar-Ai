@@ -11,7 +11,7 @@ mod vad;
 
 pub use actor::{
     AudioHandle, CaptureStartAction, EchoGuardPhase, EchoGuardState, GuardTransition,
-    StopPlaybackAction, reopen_backoff_ms,
+    STREAM_PREBUFFER_MS, StopPlaybackAction, reopen_backoff_ms,
 };
 pub use cache::{
     CachedClip, MAX_VOICE_TURN_BYTES, MAX_VOICE_TURNS, TtsPcmCache, VoiceTurnAudio,
@@ -23,8 +23,9 @@ pub use devices::{
 };
 pub use dsp::{
     AudioConditioner, BiquadFilter, DEFAULT_CLIPPING_THRESHOLD, OUTPUT_FADE_MS,
-    OUTPUT_SOFT_LIMIT_CEILING, OutputPcmConditioner, Resampler16k, TARGET_SAMPLE_RATE_HZ,
-    compute_clipping_ratio, compute_rms, compute_snr_db, condition_output_pcm, pcm_i16_to_f32,
+    OUTPUT_SOFT_LIMIT_CEILING, OUTPUT_TARGET_SAMPLE_RATE_HZ, OutputPcmConditioner, Resampler16k,
+    TARGET_SAMPLE_RATE_HZ, apply_raised_cosine_fade, compute_clipping_ratio, compute_rms,
+    compute_snr_db, condition_output_pcm, pcm_i16_to_f32,
 };
 pub use earcon::{EARCON_SAMPLE_RATE_HZ, EarconBank};
 pub use error::AudioError;

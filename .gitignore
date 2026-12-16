@@ -11,4 +11,5 @@ eval_lab/.env
 eval_lab/**/__pycache__/
 eval_lab/.pytest_cache/
 eval_lab/train/artifacts/
+/training_datasets/
 

@@ -148,7 +148,7 @@ fn telemetry_and_governance_defaults_backward_compat_and_validation() {
     assert!(
         defaults
             .resolved_trace_path()
-            .ends_with("thiruvalluvar-ai/rag_traces.jsonl")
+            .ends_with("raspi-thiruvalluvar/rag_traces.jsonl")
     );
 
     let mut bad_bytes = AppConfig::default();

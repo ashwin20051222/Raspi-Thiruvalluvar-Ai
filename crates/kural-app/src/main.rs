@@ -1,4 +1,4 @@
-//! Primary Pure-Rust Dioxus Desktop entrypoint (`thiruvalluvar-ai`).
+//! Primary Pure-Rust Dioxus Desktop entrypoint (`raspi-thiruvalluvar`).
 #![forbid(unsafe_code)]
 
 #[cfg(target_os = "linux")]

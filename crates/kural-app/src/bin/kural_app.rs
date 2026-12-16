@@ -1,4 +1,4 @@
-//! Backwards-compatible `kural-app` alias binary delegating to `thiruvalluvar-ai`.
+//! Backwards-compatible `kural-app` alias binary delegating to `raspi-thiruvalluvar`.
 #![forbid(unsafe_code)]
 
 #[cfg(target_os = "linux")]

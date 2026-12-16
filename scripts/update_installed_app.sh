@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Update the system-installed Thiruvalluvar AI package (Arch / Debian / Ubuntu / Raspberry Pi OS),
+# Update the system-installed Raspi Thiruvalluvar package (Arch / Debian / Ubuntu / Raspberry Pi OS),
 # patch installed Tamil Piper ONNX metadata, re-index embeddings, and run TTS verification.
 set -euo pipefail
 
@@ -7,12 +7,12 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/kural-build}"
 export CARGO_INCREMENTAL=0
 
-INSTALLED_ROOT="/usr/share/thiruvalluvar-ai"
+INSTALLED_ROOT="/usr/share/raspi-thiruvalluvar"
 INSTALLED_MODELS_DIR="${INSTALLED_ROOT}/models"
 INSTALLED_TA_TTS_DIR="${INSTALLED_MODELS_DIR}/tts/ta"
 INSTALLED_EMB_DIR="${INSTALLED_MODELS_DIR}/embeddings"
 INSTALLED_DB="${INSTALLED_ROOT}/data/thirukkural.db"
-INDEX_BIN="/usr/bin/thiruvalluvar-ai-index-embeddings"
+INDEX_BIN="/usr/bin/raspi-thiruvalluvar-index-embeddings"
 
 SKIP_BUILD=0
 
@@ -80,7 +80,7 @@ if [[ ! -d "${PKG_DIR}" ]]; then
 fi
 
 if command -v pacman >/dev/null 2>&1; then
-    PKG="$(ls -1t "${PKG_DIR}"/thiruvalluvar-ai-*.pkg.tar.zst 2>/dev/null | head -n1 || true)"
+    PKG="$(ls -1t "${PKG_DIR}"/raspi-thiruvalluvar-*.pkg.tar.zst 2>/dev/null | head -n1 || true)"
     if [[ -z "${PKG}" ]] || [[ ! -f "${PKG}" ]]; then
         printf 'ERROR: no matching .pkg.tar.zst package found in %s\n' "${PKG_DIR}" >&2
         exit 1
@@ -89,7 +89,7 @@ if command -v pacman >/dev/null 2>&1; then
     sudo pacman -U --noconfirm "${PKG}"
 elif command -v dpkg >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
     DEB_ARCH="$(dpkg --print-architecture)"
-    PKG="$(ls -1t "${PKG_DIR}"/thiruvalluvar-ai_*_"${DEB_ARCH}".deb 2>/dev/null | head -n1 || true)"
+    PKG="$(ls -1t "${PKG_DIR}"/raspi-thiruvalluvar_*_"${DEB_ARCH}".deb 2>/dev/null | head -n1 || true)"
     if [[ -z "${PKG}" ]] || [[ ! -f "${PKG}" ]]; then
         printf 'ERROR: no matching %s .deb package found in %s\n' "${DEB_ARCH}" "${PKG_DIR}" >&2
         exit 1

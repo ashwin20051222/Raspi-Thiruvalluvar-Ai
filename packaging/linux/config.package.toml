@@ -1,7 +1,7 @@
 [paths]
-kural_db = "/usr/share/thiruvalluvar-ai/data/thirukkural.db"
+kural_db = "/usr/share/raspi-thiruvalluvar/data/thirukkural.db"
 user_state_db = "data/user_state.db"
-models_dir = "/usr/share/thiruvalluvar-ai/models"
+models_dir = "/usr/share/raspi-thiruvalluvar/models"
 
 [audio]
 input_device = "default"

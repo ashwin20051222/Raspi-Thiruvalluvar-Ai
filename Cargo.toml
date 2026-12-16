@@ -17,6 +17,7 @@ edition = "2024"
 rust-version = "1.89"
 version = "0.1.0"
 license = "Apache-2.0"
+repository = "https://github.com/ashwin20051222/Raspi-Thiruvalluvar-Ai"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

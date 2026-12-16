@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DIST_DIR="${DIST_DIR:-${ROOT_DIR}/dist/thiruvalluvar-ai-pi}"
+DIST_DIR="${DIST_DIR:-${ROOT_DIR}/dist/raspi-thiruvalluvar-pi}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/kural-build}"
 
 log() {
@@ -58,7 +58,7 @@ done
 cp "${ROOT_DIR}/config.toml" "${DIST_DIR}/config.toml"
 cp "${ROOT_DIR}/data/thirukkural.db" "${DIST_DIR}/data/thirukkural.db"
 cp "${ROOT_DIR}/deploy/launch_kiosk.sh" "${DIST_DIR}/deploy/launch_kiosk.sh"
-cp "${ROOT_DIR}/deploy/thiruvalluvar-ai.service" "${DIST_DIR}/deploy/thiruvalluvar-ai.service"
+cp "${ROOT_DIR}/deploy/raspi-thiruvalluvar.service" "${DIST_DIR}/deploy/raspi-thiruvalluvar.service"
 cp "${ROOT_DIR}/scripts/download_fast_models.sh" "${DIST_DIR}/scripts/download_fast_models.sh"
 cp "${ROOT_DIR}/scripts/setup_pi.sh" "${DIST_DIR}/scripts/setup_pi.sh"
 chmod 0755 "${DIST_DIR}/deploy/launch_kiosk.sh" "${DIST_DIR}/scripts/download_fast_models.sh" "${DIST_DIR}/scripts/setup_pi.sh"
@@ -84,7 +84,7 @@ cat > "${DIST_DIR}/install_to_opt.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 BUNDLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TARGET_DIR="/opt/thiruvalluvar-ai"
+TARGET_DIR="/opt/raspi-thiruvalluvar"
 SERVICE_USER="${KURAL_KIOSK_USER:-pi}"
 
 if [[ "${SERVICE_USER}" == "root" ]]; then
@@ -96,8 +96,8 @@ if ! id "${SERVICE_USER}" >/dev/null 2>&1; then
     exit 1
 fi
 
-if systemctl is-active --quiet thiruvalluvar-ai.service 2>/dev/null; then
-    sudo systemctl stop thiruvalluvar-ai.service
+if systemctl is-active --quiet raspi-thiruvalluvar.service 2>/dev/null; then
+    sudo systemctl stop raspi-thiruvalluvar.service
 fi
 
 sudo mkdir -p "${TARGET_DIR}" "${TARGET_DIR}/data"
@@ -117,12 +117,12 @@ if [[ -n "${PRESERVED_CFG}" ]]; then
 fi
 
 sudo chown -R "${SERVICE_USER}:${SERVICE_USER}" "${TARGET_DIR}"
-sudo sed "s/^User=.*/User=${SERVICE_USER}/" "${TARGET_DIR}/deploy/thiruvalluvar-ai.service" \
-    | sudo tee /etc/systemd/system/thiruvalluvar-ai.service >/dev/null
+sudo sed "s/^User=.*/User=${SERVICE_USER}/" "${TARGET_DIR}/deploy/raspi-thiruvalluvar.service" \
+    | sudo tee /etc/systemd/system/raspi-thiruvalluvar.service >/dev/null
 sudo systemctl daemon-reload
-sudo systemctl enable thiruvalluvar-ai.service
-printf '[install] Installed to %s and enabled thiruvalluvar-ai.service (user: %s).\n' "${TARGET_DIR}" "${SERVICE_USER}"
-printf '[install] Start immediately with: sudo systemctl start thiruvalluvar-ai.service\n'
+sudo systemctl enable raspi-thiruvalluvar.service
+printf '[install] Installed to %s and enabled raspi-thiruvalluvar.service (user: %s).\n' "${TARGET_DIR}" "${SERVICE_USER}"
+printf '[install] Start immediately with: sudo systemctl start raspi-thiruvalluvar.service\n'
 EOF
 chmod 0755 "${DIST_DIR}/install_to_opt.sh"
 

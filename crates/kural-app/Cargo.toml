@@ -4,9 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+description = "Raspi Thiruvalluvar — 100% offline bilingual Tamil & English Thirukkural companion"
 
 [[bin]]
-name = "thiruvalluvar-ai"
+name = "raspi-thiruvalluvar"
 path = "src/main.rs"
 
 [[bin]]

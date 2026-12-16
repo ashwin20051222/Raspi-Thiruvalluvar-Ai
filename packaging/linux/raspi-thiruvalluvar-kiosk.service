@@ -1,6 +1,6 @@
 [Unit]
-Description=Thiruvalluvar AI Pure-Rust Kiosk (Raspberry Pi Wayland Cage)
-Documentation=https://github.com/ashwin20051222/Thiruvaluvar-AI
+Description=Raspi Thiruvalluvar Pure-Rust Kiosk (Raspberry Pi Wayland Cage)
+Documentation=https://github.com/ashwin20051222/Raspi-Thiruvalluvar-Ai
 After=systemd-user-sessions.service sound.target
 Wants=sound.target
 
@@ -17,17 +17,17 @@ StandardError=journal
 UtmpIdentifier=tty1
 UtmpMode=user
 
-WorkingDirectory=/usr/share/thiruvalluvar-ai
+WorkingDirectory=/usr/share/raspi-thiruvalluvar
 Environment=XDG_RUNTIME_DIR=/run/user/1000
 Environment=HOME=/home/pi
 Environment=XDG_DATA_HOME=/home/pi/.local/share
-Environment=KURAL_CONFIG=/usr/share/thiruvalluvar-ai/config.toml
+Environment=KURAL_CONFIG=/usr/share/raspi-thiruvalluvar/config.toml
 Environment=GST_AUDIO_SINK=fakesink
 Environment=WLR_LIBINPUT_NO_DEVICES=1
 Environment=NO_AT_BRIDGE=1
 Environment=WEBKIT_DISABLE_DMABUF_RENDERER=1
 
-ExecStart=/usr/bin/cage -- /usr/bin/thiruvalluvar-ai --kiosk
+ExecStart=/usr/bin/cage -- /usr/bin/raspi-thiruvalluvar --kiosk
 Restart=always
 RestartSec=2
 TimeoutStopSec=5

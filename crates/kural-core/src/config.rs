@@ -4,7 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const APP_DIR_NAME: &str = "thiruvalluvar-ai";
+const APP_DIR_NAME: &str = "raspi-thiruvalluvar";
 
 #[derive(Debug, Clone)]
 struct ConfigEnv {
@@ -36,8 +36,8 @@ impl ConfigEnv {
             xdg_config_home: non_empty_env_path("XDG_CONFIG_HOME"),
             home: non_empty_env_path("HOME"),
             xdg_data_home: non_empty_env_path("XDG_DATA_HOME"),
-            system_share_config: PathBuf::from("/usr/share/thiruvalluvar-ai/config.toml"),
-            opt_config: PathBuf::from("/opt/thiruvalluvar-ai/config.toml"),
+            system_share_config: PathBuf::from("/usr/share/raspi-thiruvalluvar/config.toml"),
+            opt_config: PathBuf::from("/opt/raspi-thiruvalluvar/config.toml"),
             workspace_base,
             exe_dir,
         }
@@ -83,14 +83,14 @@ impl AppConfig {
     /// Load configuration using the precedence order:
     /// 1. Explicit `--config <PATH>` or `KURAL_CONFIG` environment variable
     /// 2. `./config.toml`
-    /// 3. `$XDG_CONFIG_HOME/thiruvalluvar-ai/config.toml` (`~/.config/thiruvalluvar-ai/config.toml`)
-    /// 4. `/usr/share/thiruvalluvar-ai/config.toml`
-    /// 5. `/opt/thiruvalluvar-ai/config.toml`
+    /// 3. `$XDG_CONFIG_HOME/raspi-thiruvalluvar/config.toml` (`~/.config/raspi-thiruvalluvar/config.toml`)
+    /// 4. `/usr/share/raspi-thiruvalluvar/config.toml`
+    /// 5. `/opt/raspi-thiruvalluvar/config.toml`
     /// 6. Workspace dev fallback or compiled defaults.
     ///
     /// When corpus/models reside in a read-only system directory (or `user_state_db`'s
     /// target directory is not writable by the current user), `paths.user_state_db`
-    /// automatically redirects to `$XDG_DATA_HOME/thiruvalluvar-ai/user_state.db`.
+    /// automatically redirects to `$XDG_DATA_HOME/raspi-thiruvalluvar/user_state.db`.
     pub fn load(cli_config: Option<&Path>) -> Result<Self, CoreError> {
         let env = ConfigEnv::from_process();
         Self::load_with_env(cli_config, &env)
@@ -219,7 +219,7 @@ impl AppConfig {
         }
     }
 
-    /// Return the resolved offline JSONL trace file path (`$XDG_DATA_HOME/thiruvalluvar-ai/rag_traces.jsonl` by default).
+    /// Return the resolved offline JSONL trace file path (`$XDG_DATA_HOME/raspi-thiruvalluvar/rag_traces.jsonl` by default).
     pub fn resolved_trace_path(&self) -> PathBuf {
         self.telemetry.trace_file.clone().unwrap_or_else(|| {
             ConfigEnv::from_process()
@@ -595,7 +595,7 @@ impl Default for UiConfig {
     }
 }
 
-/// Offline RAG trace sink configuration (`$XDG_DATA_HOME/thiruvalluvar-ai/rag_traces.jsonl`).
+/// Offline RAG trace sink configuration (`$XDG_DATA_HOME/raspi-thiruvalluvar/rag_traces.jsonl`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TelemetryConfig {
@@ -709,8 +709,8 @@ mod tests {
 
         for d in [
             &cwd_dir,
-            &xdg_cfg.join("thiruvalluvar-ai"),
-            &home.join(".config/thiruvalluvar-ai"),
+            &xdg_cfg.join("raspi-thiruvalluvar"),
+            &home.join(".config/raspi-thiruvalluvar"),
             &usr_dir,
             &opt_dir,
         ] {
@@ -721,9 +721,9 @@ mod tests {
         fs::write(&env_cfg, "[audio]\nmaster_volume = 0.22\n").unwrap();
         let cwd_toml = cwd_dir.join("config.toml");
         fs::write(&cwd_toml, "[audio]\nmaster_volume = 0.33\n").unwrap();
-        let xdg_toml = xdg_cfg.join("thiruvalluvar-ai/config.toml");
+        let xdg_toml = xdg_cfg.join("raspi-thiruvalluvar/config.toml");
         fs::write(&xdg_toml, "[audio]\nmaster_volume = 0.44\n").unwrap();
-        let home_xdg_toml = home.join(".config/thiruvalluvar-ai/config.toml");
+        let home_xdg_toml = home.join(".config/raspi-thiruvalluvar/config.toml");
         fs::write(&home_xdg_toml, "[audio]\nmaster_volume = 0.45\n").unwrap();
         let usr_toml = usr_dir.join("config.toml");
         fs::write(&usr_toml, "[audio]\nmaster_volume = 0.55\n").unwrap();
@@ -756,25 +756,25 @@ mod tests {
         let c3 = AppConfig::load_with_env(None, &e3).unwrap();
         assert!((c3.audio.master_volume - 0.33).abs() < 1e-6);
 
-        // 4. $XDG_CONFIG_HOME/thiruvalluvar-ai/config.toml beats ~/.config and /usr/share
+        // 4. $XDG_CONFIG_HOME/raspi-thiruvalluvar/config.toml beats ~/.config and /usr/share
         let mut e4 = e3.clone();
         e4.cwd_config = root.path().join("missing/config.toml");
         let c4 = AppConfig::load_with_env(None, &e4).unwrap();
         assert!((c4.audio.master_volume - 0.44).abs() < 1e-6);
 
-        // 5. ~/.config/thiruvalluvar-ai/config.toml fallback when XDG_CONFIG_HOME is unset
+        // 5. ~/.config/raspi-thiruvalluvar/config.toml fallback when XDG_CONFIG_HOME is unset
         let mut e5 = e4.clone();
         e5.xdg_config_home = None;
         let c5 = AppConfig::load_with_env(None, &e5).unwrap();
         assert!((c5.audio.master_volume - 0.45).abs() < 1e-6);
 
-        // 6. /usr/share/thiruvalluvar-ai/config.toml beats /opt
+        // 6. /usr/share/raspi-thiruvalluvar/config.toml beats /opt
         let mut e6 = e5.clone();
         fs::remove_file(&home_xdg_toml).unwrap();
         let c6 = AppConfig::load_with_env(None, &e6).unwrap();
         assert!((c6.audio.master_volume - 0.55).abs() < 1e-6);
 
-        // 7. /opt/thiruvalluvar-ai/config.toml fallback when /usr/share missing
+        // 7. /opt/raspi-thiruvalluvar/config.toml fallback when /usr/share missing
         fs::remove_file(&usr_toml).unwrap();
         let c7 = AppConfig::load_with_env(None, &e6).unwrap();
         assert!((c7.audio.master_volume - 0.66).abs() < 1e-6);
@@ -788,13 +788,13 @@ mod tests {
         let fake_home = root.path().join("fake_home");
         fs::create_dir_all(&fake_home).unwrap();
 
-        // Case A: Config pointing to /usr/share/thiruvalluvar-ai/ (like config.package.toml)
+        // Case A: Config pointing to /usr/share/raspi-thiruvalluvar/ (like config.package.toml)
         let pkg_cfg = root.path().join("config.package.toml");
         fs::write(
             &pkg_cfg,
-            "[paths]\nkural_db = \"/usr/share/thiruvalluvar-ai/data/thirukkural.db\"\n\
+            "[paths]\nkural_db = \"/usr/share/raspi-thiruvalluvar/data/thirukkural.db\"\n\
              user_state_db = \"data/user_state.db\"\n\
-             models_dir = \"/usr/share/thiruvalluvar-ai/models\"\n",
+             models_dir = \"/usr/share/raspi-thiruvalluvar/models\"\n",
         )
         .unwrap();
 
@@ -804,14 +804,14 @@ mod tests {
             xdg_config_home: None,
             home: Some(fake_home.clone()),
             xdg_data_home: None,
-            system_share_config: PathBuf::from("/usr/share/thiruvalluvar-ai/config.toml"),
-            opt_config: PathBuf::from("/opt/thiruvalluvar-ai/config.toml"),
+            system_share_config: PathBuf::from("/usr/share/raspi-thiruvalluvar/config.toml"),
+            opt_config: PathBuf::from("/opt/raspi-thiruvalluvar/config.toml"),
             workspace_base: None,
             exe_dir: None,
         };
 
         let loaded = AppConfig::load_with_env(Some(&pkg_cfg), &env).expect("pkg cfg loads");
-        let expected_state = fake_home.join(".local/share/thiruvalluvar-ai/user_state.db");
+        let expected_state = fake_home.join(".local/share/raspi-thiruvalluvar/user_state.db");
         assert_eq!(loaded.paths.user_state_db, expected_state);
         assert!(expected_state.parent().unwrap().is_dir());
 
@@ -836,7 +836,7 @@ mod tests {
             let loaded_ro = AppConfig::load_with_env(Some(&ro_cfg), &env_ro).expect("ro loads");
             assert_eq!(
                 loaded_ro.paths.user_state_db,
-                xdg_data.join("thiruvalluvar-ai/user_state.db")
+                xdg_data.join("raspi-thiruvalluvar/user_state.db")
             );
             // Restore perms so TempDir cleanup succeeds
             fs::set_permissions(&ro_data, fs::Permissions::from_mode(0o755)).unwrap();

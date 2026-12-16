@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified Phase 3 Linux Desktop & Raspberry Pi Package Builder for Thiruvalluvar AI.
+# Unified Linux Desktop & Raspberry Pi Package Builder for Raspi Thiruvalluvar.
 # Pure Rust + POSIX/Linux tooling (zero Python). Builds .deb and (on Arch) .pkg.tar.zst + SHA256SUMS.
 set -euo pipefail
 
@@ -82,7 +82,7 @@ if [[ "${SKIP_BUILD}" -eq 0 ]]; then
             export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=cortex-a72"
         fi
         cargo build --release \
-            --bin thiruvalluvar-ai \
+            --bin raspi-thiruvalluvar \
             --bin audio_test \
             --bin ai_cli \
             --bin kural_cli \
@@ -91,7 +91,7 @@ if [[ "${SKIP_BUILD}" -eq 0 ]]; then
 fi
 
 RELEASE_DIR="${CARGO_TARGET_DIR}/release"
-for bin in thiruvalluvar-ai audio_test ai_cli kural_cli index_embeddings; do
+for bin in raspi-thiruvalluvar audio_test ai_cli kural_cli index_embeddings; do
     if [[ ! -x "${RELEASE_DIR}/${bin}" ]]; then
         printf 'ERROR: missing built binary: %s/%s\n' "${RELEASE_DIR}" "${bin}" >&2
         exit 1
@@ -117,12 +117,12 @@ log "Building ${HOST_DEB_ARCH} .deb package..."
 # 2. Optional arm64 .deb when running on x86_64 and prebuilt arm64 binaries are available
 if [[ "${HOST_DEB_ARCH}" == "amd64" ]]; then
     CANDIDATE_ARM64_DIR="${ARM64_BIN_DIR}"
-    if [[ -z "${CANDIDATE_ARM64_DIR}" ]] && [[ -x "${CARGO_TARGET_DIR}/aarch64-unknown-linux-gnu/release/thiruvalluvar-ai" ]]; then
+    if [[ -z "${CANDIDATE_ARM64_DIR}" ]] && [[ -x "${CARGO_TARGET_DIR}/aarch64-unknown-linux-gnu/release/raspi-thiruvalluvar" ]]; then
         CANDIDATE_ARM64_DIR="${CARGO_TARGET_DIR}/aarch64-unknown-linux-gnu/release"
-    elif [[ -z "${CANDIDATE_ARM64_DIR}" ]] && [[ -x "${ROOT_DIR}/dist/thiruvalluvar-ai-pi/kural-app" ]] \
+    elif [[ -z "${CANDIDATE_ARM64_DIR}" ]] && [[ -x "${ROOT_DIR}/dist/raspi-thiruvalluvar-pi/kural-app" ]] \
         && command -v file >/dev/null 2>&1 \
-        && file -bL "${ROOT_DIR}/dist/thiruvalluvar-ai-pi/kural-app" | grep -qi 'aarch64\|arm64'; then
-        CANDIDATE_ARM64_DIR="${ROOT_DIR}/dist/thiruvalluvar-ai-pi"
+        && file -bL "${ROOT_DIR}/dist/raspi-thiruvalluvar-pi/kural-app" | grep -qi 'aarch64\|arm64'; then
+        CANDIDATE_ARM64_DIR="${ROOT_DIR}/dist/raspi-thiruvalluvar-pi"
     fi
 
     if [[ -n "${CANDIDATE_ARM64_DIR}" ]]; then

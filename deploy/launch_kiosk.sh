@@ -24,10 +24,10 @@ usage() {
     cat <<'EOF'
 Usage: deploy/launch_kiosk.sh [--help]
 
-Launches Thiruvalluvar AI inside the Wayland `cage` single-app kiosk compositor.
+Launches Raspi Thiruvalluvar inside the Wayland `cage` single-app kiosk compositor.
 
 Environment options:
-  APP_DIR=/opt/thiruvalluvar-ai     Application directory (auto-detected by default)
+  APP_DIR=/opt/raspi-thiruvalluvar   Application directory (auto-detected by default)
   KURAL_CONFIG=<path>               Custom config.toml path
   KURAL_DISPLAY_OUTPUT=<connector>  Optional Wayland connector when 3.5" and 7" displays
                                     are both attached (e.g. HDMI-A-1, DSI-1, SPI-1, or "extend").

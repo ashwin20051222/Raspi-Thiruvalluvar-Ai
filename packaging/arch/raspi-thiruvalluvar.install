@@ -5,10 +5,10 @@ post_install() {
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q /usr/share/applications || true
     fi
-    if [ ! -d /usr/share/thiruvalluvar-ai/models/embeddings ]; then
-        echo "Thiruvalluvar AI installed."
+    if [ ! -d /usr/share/raspi-thiruvalluvar/models/embeddings ]; then
+        echo "Raspi Thiruvalluvar installed."
         echo "To download optional offline voice & semantic models (<350 MB), run:"
-        echo "  sudo MODELS_DIR=/usr/share/thiruvalluvar-ai/models /usr/share/thiruvalluvar-ai/scripts/download_fast_models.sh"
+        echo "  sudo MODELS_DIR=/usr/share/raspi-thiruvalluvar/models /usr/share/raspi-thiruvalluvar/scripts/download_fast_models.sh"
     fi
 }
 

@@ -1,4 +1,4 @@
-//! Pure-Rust Dioxus Desktop library & launcher for Thiruvalluvar AI.
+//! Pure-Rust Dioxus Desktop library & launcher for Raspi Thiruvalluvar.
 //! Zero cloud URLs, zero Python, strict `unsafe_code = "forbid"`.
 
 #![forbid(unsafe_code)]
@@ -31,8 +31,13 @@ use std::time::Duration;
 
 const WINDOW_ICON_PNG: &[u8] = include_bytes!("../../../packaging/linux/icons/128x128.png");
 
+/// Human-facing application identity displayed in window chrome and desktop metadata.
+pub const APP_NAME: &str = "Raspi Thiruvalluvar";
+/// Primary shipping executable and XDG identifier.
+pub const APP_BINARY_NAME: &str = "raspi-thiruvalluvar";
+
 const USAGE_TEXT: &str = "\
-Usage: thiruvalluvar-ai [--config PATH] [--pi-preview | --pi7-preview | --pi7-hd-preview | --kiosk] [--verify-layout] [--version] [--help]
+Usage: raspi-thiruvalluvar [--config PATH] [--pi-preview | --pi7-preview | --pi7-hd-preview | --kiosk] [--verify-layout] [--version] [--help]
 
 Options:
   --config PATH     Load configuration from PATH (also via KURAL_CONFIG env var)
@@ -212,7 +217,7 @@ fn effective_viewport_mode(config_mode: &str, cli: &CliOptions) -> &'static str 
 }
 
 fn build_desktop_config(mode: &str, backend: BackendHandle) -> Config {
-    let mut wb = WindowBuilder::new().with_title("Thiruvalluvar AI — திருவள்ளுவர் AI");
+    let mut wb = WindowBuilder::new().with_title(APP_NAME);
     if let Some(icon) = load_window_icon() {
         wb = wb.with_window_icon(Some(icon));
     }
@@ -266,7 +271,7 @@ fn build_desktop_config(mode: &str, backend: BackendHandle) -> Config {
         })
 }
 
-/// Launch the desktop GUI application (shared by `thiruvalluvar-ai` and `kural-app`).
+/// Launch the desktop GUI application (shared by `raspi-thiruvalluvar` and `kural-app`).
 pub fn run_app() {
     kural_backend::init_tracing();
     let cli = match parse_cli_args(std::env::args()) {
@@ -282,7 +287,7 @@ pub fn run_app() {
         return;
     }
     if cli.show_version {
-        println!("thiruvalluvar-ai {}", env!("CARGO_PKG_VERSION"));
+        println!("{APP_BINARY_NAME} {}", env!("CARGO_PKG_VERSION"));
         return;
     }
 
@@ -301,7 +306,7 @@ pub fn run_app() {
     let backend = match BackendHandle::start(config) {
         Ok(b) => b,
         Err(err) => {
-            eprintln!("Failed to start offline Thiruvalluvar AI backend: {err}");
+            eprintln!("Failed to start offline {APP_NAME} backend: {err}");
             std::process::exit(1);
         }
     };
@@ -819,11 +824,18 @@ mod tests {
         assert_eq!(effective_viewport_mode("desktop", &kiosk), "kiosk");
         assert!(parse_cli_args(["kural-app", "--unknown"]).is_err());
 
-        let help = parse_cli_args(["thiruvalluvar-ai", "--help"]).unwrap();
+        let help = parse_cli_args(["raspi-thiruvalluvar", "--help"]).unwrap();
         assert!(help.show_help);
-        let ver = parse_cli_args(["thiruvalluvar-ai", "--version"]).unwrap();
+        let ver = parse_cli_args(["raspi-thiruvalluvar", "--version"]).unwrap();
         assert!(ver.show_version);
         assert!(load_window_icon().is_some());
+    }
+
+    #[test]
+    fn app_identity_metadata_matches_raspi_thiruvalluvar() {
+        assert_eq!(APP_NAME, "Raspi Thiruvalluvar");
+        assert_eq!(APP_BINARY_NAME, "raspi-thiruvalluvar");
+        assert!(USAGE_TEXT.contains("raspi-thiruvalluvar"));
     }
 
     #[test]
@@ -857,14 +869,14 @@ mod tests {
             ConnectedScreenTier::Desktop
         );
 
-        let default_cli = parse_cli_args(["thiruvalluvar-ai"]).unwrap();
+        let default_cli = parse_cli_args(["raspi-thiruvalluvar"]).unwrap();
         assert!(should_auto_adapt_screen("desktop", &default_cli));
         assert!(!should_auto_adapt_screen("kiosk", &default_cli));
 
-        let pi_flag = parse_cli_args(["thiruvalluvar-ai", "--pi7-preview"]).unwrap();
+        let pi_flag = parse_cli_args(["raspi-thiruvalluvar", "--pi7-preview"]).unwrap();
         assert!(!should_auto_adapt_screen("desktop", &pi_flag));
 
-        let verify_flag = parse_cli_args(["thiruvalluvar-ai", "--verify-layout"]).unwrap();
+        let verify_flag = parse_cli_args(["raspi-thiruvalluvar", "--verify-layout"]).unwrap();
         assert!(!should_auto_adapt_screen("desktop", &verify_flag));
     }
 

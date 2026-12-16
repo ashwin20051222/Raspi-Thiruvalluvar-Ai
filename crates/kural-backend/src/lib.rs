@@ -8,7 +8,7 @@ mod error;
 mod gpio_button;
 mod speech_text;
 
-pub use controller::BackendHandle;
+pub use controller::{BackendHandle, synthesize_voice_age_probe_pcm};
 pub use error::BackendError;
 
 use std::sync::Once;

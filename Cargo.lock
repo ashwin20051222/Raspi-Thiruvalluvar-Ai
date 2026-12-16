@@ -3357,6 +3357,7 @@ dependencies = [
  "image",
  "kural-backend",
  "kural-core",
+ "serde_json",
  "tikv-jemallocator",
  "tokio",
  "tokio-util",

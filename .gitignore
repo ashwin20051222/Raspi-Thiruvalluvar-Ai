@@ -22,5 +22,7 @@ eval_lab/train/artifacts/
 training/**/*.gguf
 training/**/*.jsonl
 training/**/*.jsonl.gz
+/.playwright-cli/
+
 
 

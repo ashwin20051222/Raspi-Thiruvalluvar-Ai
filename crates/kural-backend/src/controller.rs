@@ -8,8 +8,8 @@ use kural_ai::{
     next_trace_id,
 };
 use kural_audio::{
-    AudioError, AudioHandle, EarconKind, MAX_VOICE_TURNS, VadBackend, compute_tts_cache_key,
-    hash_tts_content,
+    AudioError, AudioHandle, CapturedAudio, EarconKind, MAX_VOICE_TURNS, VadBackend,
+    compute_tts_cache_key, hash_tts_content,
 };
 use kural_core::{
     AGE_MODE_OPENED_ADULT, AGE_MODE_OPENED_KIDS, AGE_MODE_OPENED_YOUTH, AUTO_SPEAK_OFF_NOTICE,
@@ -45,6 +45,11 @@ const TEXT_SEARCH_LIMIT: usize = 24;
 
 enum ControllerMsg {
     Command(BackendCommand),
+    SimulateStartVoice {
+        pcm_16k: Vec<f32>,
+        primary_transcript: Option<String>,
+        secondary_transcript: Option<String>,
+    },
     AddEventSubscriber(mpsc::Sender<UiTransientEvent>),
     QueryAdhikaramKurals {
         adhikaram_id: u8,
@@ -538,6 +543,31 @@ impl BackendHandle {
         }
     }
 
+    /// Inject a captured 16 kHz voiced PCM buffer and optional transcripts directly into the
+    /// production Start-screen Voice Age + Language detection routing pipeline (for E2E tests).
+    pub fn simulate_start_voice(
+        &self,
+        pcm_16k: Vec<f32>,
+        primary_transcript: Option<String>,
+        secondary_transcript: Option<String>,
+    ) {
+        let msg = ControllerMsg::SimulateStartVoice {
+            pcm_16k,
+            primary_transcript,
+            secondary_transcript,
+        };
+        if let Err(mpsc::error::TrySendError::Full(queued)) = self.inner.cmd_tx.try_send(msg) {
+            let tx = self.inner.cmd_tx.clone();
+            if let Ok(guard) = self.inner.runtime.lock()
+                && let Some(rt) = guard.as_ref()
+            {
+                rt.spawn(async move {
+                    let _ = tx.send(queued).await;
+                });
+            }
+        }
+    }
+
     /// Return the latest immutable UI snapshot synchronously.
     #[must_use]
     pub fn current_snapshot(&self) -> Arc<UiSnapshot> {
@@ -753,6 +783,17 @@ impl BackendController {
                     match maybe_msg {
                         Some(ControllerMsg::Command(cmd)) => {
                             self.handle_command(cmd);
+                        }
+                        Some(ControllerMsg::SimulateStartVoice {
+                            pcm_16k,
+                            primary_transcript,
+                            secondary_transcript,
+                        }) => {
+                            self.handle_simulate_start_voice(
+                                pcm_16k,
+                                primary_transcript,
+                                secondary_transcript,
+                            );
                         }
                         Some(ControllerMsg::AddEventSubscriber(tx)) => {
                             self.event_sinks.push(tx);
@@ -1924,6 +1965,46 @@ impl BackendController {
                     tracing::warn!(%err, %target_lang, "Failed to switch STT/TTS language");
                 }
             }
+        });
+    }
+
+    fn handle_simulate_start_voice(
+        &mut self,
+        pcm_16k: Vec<f32>,
+        primary_transcript: Option<String>,
+        secondary_transcript: Option<String>,
+    ) {
+        let voiced_ms = ((pcm_16k.len() * 1000) / 16_000) as u32;
+        let rms = if pcm_16k.is_empty() {
+            0.0
+        } else {
+            (pcm_16k.iter().map(|&s| s * s).sum::<f32>() / pcm_16k.len() as f32).sqrt()
+        };
+        let captured = CapturedAudio {
+            speech_only_16k: pcm_16k.clone(),
+            samples_16k: pcm_16k,
+            pre_roll_noise_16k: vec![0.0; 3200],
+            voiced_ms,
+            snr_db: 28.0,
+            clipping_ratio: 0.0,
+            rms_level: rms,
+        };
+        let report = self.age_classifier.classify_with_diagnostics(&captured);
+        let resolution = resolve_start_spoken_language(
+            primary_transcript.as_deref(),
+            secondary_transcript.as_deref(),
+            self.state.prefs.lang,
+        );
+        self.handle_start_voice_auto_route_done(StartVoiceAutoRouteData {
+            session_id: self.voice_session_id,
+            nav_epoch: self.nav_epoch,
+            lang: resolution.detected.language,
+            detected_language: Some(resolution.detected),
+            auto_triggered: false,
+            age_timed_out: false,
+            outcome: report.outcome,
+            transcript: resolution.chosen_transcript,
+            caps: None,
         });
     }
 
@@ -3649,6 +3730,80 @@ const fn target_persona_code(screen: AppScreen, target: kural_core::SpeakTarget)
         kural_core::SpeakTarget::AiAnswer => 0,
     };
     base + sub
+}
+
+/// Synthesize a realistic 1.8 s `16 kHz` glottal-plus-formant vowel probe for E2E verification
+/// of the production DSP Voice Age Classifier across `Kids`, `Youth`, and `Adult` speakers.
+#[must_use]
+pub fn synthesize_voice_age_probe_pcm(target: AgeGroup) -> Vec<f32> {
+    let (f0_hz, formants_hz): (f32, [f32; 3]) = match target {
+        AgeGroup::Kids => (285.0, [760.0, 2280.0, 3800.0]),
+        AgeGroup::Youth => (175.0, [640.0, 1920.0, 3200.0]),
+        AgeGroup::Adult => (115.0, [500.0, 1500.0, 2500.0]),
+    };
+
+    let fs = 16_000.0_f64;
+    let total_samples = (1_800_usize * 16_000) / 1000;
+    let bandwidths = [70.0_f64, 100.0_f64, 140.0_f64];
+    let mut r = [0.0_f64; 3];
+    let mut two_r_cos = [0.0_f64; 3];
+    let mut gain = [0.0_f64; 3];
+    for i in 0..3 {
+        let rad = (-std::f64::consts::PI * bandwidths[i] / fs).exp();
+        let theta = 2.0 * std::f64::consts::PI * f64::from(formants_hz[i]) / fs;
+        let a1 = 2.0 * rad * theta.cos();
+        let a2 = rad * rad;
+        r[i] = a2;
+        two_r_cos[i] = a1;
+        gain[i] = 1.0 - a1 + a2;
+    }
+
+    let mut glottal_state = 0.0_f64;
+    let mut res_y1 = [0.0_f64; 3];
+    let mut res_y2 = [0.0_f64; 3];
+    let mut phase = 0.0_f64;
+    let mut rng_state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut out = Vec::with_capacity(total_samples);
+
+    for n in 0..total_samples {
+        let t = (n as f64) / fs;
+        let inst_f0 =
+            f64::from(f0_hz) * (1.0 + 0.012 * (2.0 * std::f64::consts::PI * 4.5 * t).sin());
+        phase += inst_f0 / fs;
+
+        let pulse = if phase >= 1.0 {
+            phase -= 1.0;
+            1.0_f64
+        } else {
+            0.0_f64
+        };
+
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+        let rand_unit = ((rng_state >> 11) as f64) / ((1_u64 << 53) as f64) * 2.0 - 1.0;
+
+        let exc = pulse + 0.01 * rand_unit;
+        glottal_state = 0.95 * glottal_state + 0.05 * exc;
+
+        let mut y = glottal_state;
+        for i in 0..3 {
+            let next = gain[i] * y + two_r_cos[i] * res_y1[i] - r[i] * res_y2[i];
+            res_y2[i] = res_y1[i];
+            res_y1[i] = next;
+            y = next;
+        }
+        out.push(y as f32);
+    }
+
+    let rms = (out.iter().map(|&s| s * s).sum::<f32>() / out.len().max(1) as f32)
+        .sqrt()
+        .max(1e-6);
+    let scale = 0.08 / rms;
+    for s in &mut out {
+        *s *= scale;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -5647,5 +5802,32 @@ mod tests {
         );
 
         handle.shutdown();
+    }
+
+    #[test]
+    fn voice_age_probe_pcm_routes_all_three_age_tiers_through_real_classifier() {
+        let clf = AgeClassifier::new(kural_core::AgeAiConfig::default());
+        for expected in [AgeGroup::Kids, AgeGroup::Youth, AgeGroup::Adult] {
+            let pcm = synthesize_voice_age_probe_pcm(expected);
+            let voiced_ms = ((pcm.len() * 1000) / 16_000) as u32;
+            let rms = (pcm.iter().map(|&s| s * s).sum::<f32>() / pcm.len() as f32).sqrt();
+            let cap = CapturedAudio {
+                speech_only_16k: pcm.clone(),
+                samples_16k: pcm,
+                pre_roll_noise_16k: vec![0.0; 3200],
+                voiced_ms,
+                snr_db: 28.0,
+                clipping_ratio: 0.0,
+                rms_level: rms,
+            };
+            match clf.classify(&cap) {
+                AgeOutcome::Detected(det) => {
+                    assert_eq!(det.age, expected, "unexpected age classification: {det:?}");
+                }
+                AgeOutcome::Retry(reason) => {
+                    panic!("unexpected retry for {expected:?}: {reason:?}")
+                }
+            }
+        }
     }
 }

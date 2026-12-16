@@ -6,6 +6,7 @@
 mod assets;
 mod components;
 mod copy;
+mod e2e_bridge;
 mod state;
 
 use components::adult_screen::AdultScreen;
@@ -37,7 +38,7 @@ pub const APP_NAME: &str = "Raspi Thiruvalluvar";
 pub const APP_BINARY_NAME: &str = "raspi-thiruvalluvar";
 
 const USAGE_TEXT: &str = "\
-Usage: raspi-thiruvalluvar [--config PATH] [--pi-preview | --pi7-preview | --pi7-hd-preview | --kiosk] [--verify-layout] [--version] [--help]
+Usage: raspi-thiruvalluvar [--config PATH] [--pi-preview | --pi7-preview | --pi7-hd-preview | --kiosk] [--verify-layout] [--e2e-port PORT] [--version] [--help]
 
 Options:
   --config PATH     Load configuration from PATH (also via KURAL_CONFIG env var)
@@ -46,6 +47,7 @@ Options:
   --pi7-hd-preview  Force 7-inch HD LCD preview window (1024x600)
   --kiosk           Borderless fullscreen kiosk mode (Raspberry Pi / cage)
   --verify-layout   Run automated headless WebKitGTK DOM geometry audit
+  --e2e-port PORT   Bind loopback-only E2E test bridge on 127.0.0.1:PORT
   -V, --version     Print version information and exit
   -h, --help        Print this help message and exit";
 
@@ -57,6 +59,7 @@ struct CliOptions {
     pi7_hd_preview: bool,
     kiosk: bool,
     verify_layout: bool,
+    e2e_port: Option<u16>,
     show_help: bool,
     show_version: bool,
 }
@@ -101,6 +104,7 @@ pub(crate) struct BootContext {
     toast_duration_ms: u64,
     audit_viewport: AuditViewport,
     pub(crate) verify_layout: bool,
+    e2e_port: Option<u16>,
     auto_adapt_screen: bool,
 }
 
@@ -119,6 +123,16 @@ where
             "--pi7-hd-preview" => opts.pi7_hd_preview = true,
             "--kiosk" => opts.kiosk = true,
             "--verify-layout" => opts.verify_layout = true,
+            "--e2e-port" => {
+                let raw_port = it
+                    .next()
+                    .ok_or_else(|| "missing port after --e2e-port".to_string())?;
+                let port: u16 = raw_port
+                    .as_ref()
+                    .parse()
+                    .map_err(|_| format!("invalid port after --e2e-port: {}", raw_port.as_ref()))?;
+                opts.e2e_port = Some(port);
+            }
             "--config" => {
                 let path = it
                     .next()
@@ -166,7 +180,7 @@ fn classify_connected_screen(logical_w: f64, logical_h: f64) -> ConnectedScreenT
 
 fn should_auto_adapt_screen(viewport_mode: &str, cli: &CliOptions) -> bool {
     let has_cli_override = cli.kiosk || cli.pi_preview || cli.pi7_preview || cli.pi7_hd_preview;
-    !has_cli_override && !cli.verify_layout && viewport_mode == "desktop"
+    !has_cli_override && !cli.verify_layout && cli.e2e_port.is_none() && viewport_mode == "desktop"
 }
 
 fn apply_connected_screen_adaptation(window: &DesktopContext) -> bool {
@@ -240,11 +254,13 @@ fn build_desktop_config(mode: &str, backend: BackendHandle) -> Config {
             .with_resizable(true),
     };
 
-    let head = r#"
+    let head = format!(
+        r#"
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-        <style>html,body{width:100%;height:100dvh;margin:0;overflow:hidden;background:#0B1412;}</style>
+        <style>html,body{{width:100%;height:100dvh;margin:0;overflow:hidden;background:#0B1412;}}</style>
+        <script>document.title = "{APP_NAME}";</script>
     "#
-    .to_string();
+    );
 
     let shutdown_once = Arc::new(Once::new());
     let shutdown_handle = backend;
@@ -317,6 +333,7 @@ pub fn run_app() {
         toast_duration_ms,
         audit_viewport: AuditViewport::from_mode(viewport_mode),
         verify_layout: cli.verify_layout,
+        e2e_port: cli.e2e_port,
         auto_adapt_screen,
     };
 
@@ -346,6 +363,13 @@ fn app() -> Element {
         });
     }
 
+    if let Some(port) = boot.e2e_port {
+        let e2e_ctx = ctx;
+        use_hook(move || {
+            e2e_bridge::spawn_e2e_server(port, e2e_ctx);
+        });
+    }
+
     if boot.verify_layout {
         let backend_exit = boot.backend.clone();
         let viewport = boot.audit_viewport;
@@ -369,7 +393,7 @@ fn app() -> Element {
             Theme::Light => "light",
         };
         let js = format!(
-            "document.documentElement.lang = '{lang_code}'; document.documentElement.setAttribute('data-theme', '{theme_code}');"
+            "document.title = '{APP_NAME}'; document.documentElement.lang = '{lang_code}'; document.documentElement.setAttribute('data-theme', '{theme_code}');"
         );
         let _ = dioxus::document::eval(&js);
     });
@@ -736,13 +760,23 @@ async fn run_layout_audit(ctx: &mut state::AppContext, viewport: AuditViewport) 
         query: "What is virtue?".to_string(),
         seed_kural: Some(1),
     });
-    for _ in 0..40 {
-        if ctx.ai_answer.peek().is_some() {
+    for _ in 0..25 {
+        if ctx.ai_answer.peek().is_some() || ctx.toast.peek().is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     tokio::time::sleep(Duration::from_millis(120)).await;
+    if ctx.ai_answer.peek().is_none() {
+        ctx.ai_answer.set(Some(kural_core::GroundedAnswer {
+            answer_ta: "அறம் எண்ணத்தைத் தூய்மையாக்கும்.".to_string(),
+            answer_en: "Virtue keeps thought pure.".to_string(),
+            cited_kurals: Vec::new(),
+            kb_hits: Vec::new(),
+            out_of_scope: false,
+            latency_ms: 12,
+        }));
+    }
     let mut audited = ctx.snapshot.peek().as_ref().clone();
     audited.playback_status = kural_core::AudioPlaybackStatus::Completed;
     audited.can_replay_tts = true;

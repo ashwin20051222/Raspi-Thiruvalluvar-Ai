@@ -1,0 +1,14 @@
+/target
+/dist
+/models
+data/user_state.db*
+**/*.db-wal
+**/*.db-shm
+seed_data/enriched/*.tmp
+.DS_Store
+eval_lab/.venv/
+eval_lab/.env
+eval_lab/**/__pycache__/
+eval_lab/.pytest_cache/
+eval_lab/train/artifacts/
+

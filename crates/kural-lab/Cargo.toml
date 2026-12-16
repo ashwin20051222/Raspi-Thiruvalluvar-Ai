@@ -1,0 +1,38 @@
+[package]
+name = "kural-lab"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+candle-core.workspace = true
+candle-nn.workspace = true
+clap.workspace = true
+kural-ai = { path = "../kural-ai", default-features = false }
+kural-core = { path = "../kural-core" }
+kural-db = { path = "../kural-db", default-features = false }
+model2vec-rs.workspace = true
+prost.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokenizers.workspace = true
+tract-onnx.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+kural-db = { path = "../kural-db", default-features = false, features = ["test-fallback"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

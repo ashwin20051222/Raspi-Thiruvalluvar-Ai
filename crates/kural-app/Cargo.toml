@@ -1,0 +1,32 @@
+[package]
+name = "kural-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "thiruvalluvar-ai"
+path = "src/main.rs"
+
+[[bin]]
+name = "kural-app"
+path = "src/bin/kural_app.rs"
+
+[[bin]]
+name = "gen-icons"
+path = "src/bin/gen_icons.rs"
+
+[dependencies]
+dioxus.workspace = true
+image.workspace = true
+kural-backend = { path = "../kural-backend" }
+kural-core = { path = "../kural-core" }
+tokio = { workspace = true, features = ["time"] }
+tokio-util.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator.workspace = true
+
+[lints]
+workspace = true

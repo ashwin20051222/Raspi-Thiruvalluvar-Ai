@@ -48,11 +48,20 @@ const PRE_EMPHASIS_COEFF: f32 = 0.97;
 
 const MAX_LPC_ORDER: usize = 14;
 const HIGH_PITCH_LPC_THRESHOLD_HZ: f32 = 240.0;
-const POLE_MIN_HZ: f32 = 250.0;
+const POLE_MIN_HZ: f32 = 280.0;
 const POLE_MAX_HZ: f32 = 4600.0;
 const POLE_BW_SPLIT_HZ: f32 = 2200.0;
 const POLE_MAX_BW_LOW_HZ: f32 = 450.0;
 const POLE_MAX_BW_HIGH_HZ: f32 = 600.0;
+const HIGH_F0_HARMONIC_GUARD_HZ: f32 = 220.0;
+const HIGH_F0_MIN_POLE_RATIO: f32 = 1.15;
+const MIN_POLE_MERGE_HZ: f32 = 220.0;
+const F1_RANGE_HZ: (f32, f32) = (280.0, 1150.0);
+const F2_RANGE_HZ: (f32, f32) = (850.0, 3000.0);
+const F3_RANGE_HZ: (f32, f32) = (1950.0, 4400.0);
+const MIN_F1_F2_GAP_HZ: f32 = 350.0;
+const MIN_F2_F3_GAP_HZ: f32 = 400.0;
+const PHYSIOLOGICAL_VTL_RANGE_CM: (f32, f32) = (9.0, 20.0);
 const MIN_POLES_PER_FRAME: usize = 3;
 const MIN_VALID_FORMANT_FRAMES: usize = 5;
 
@@ -85,80 +94,112 @@ pub struct VocalTractFeatures {
     pub hnr_db: f32,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ClassLinearWeights {
-    vtl: f32,
-    dispersion: f32,
-    f0: f32,
-    centroid: f32,
-    tilt: f32,
-    mfcc1: f32,
-    bias: f32,
+/// Diagnostic result returned by [`AgeClassifier::classify_with_diagnostics`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgeClassificationReport {
+    pub outcome: AgeOutcome,
+    pub features: Option<VocalTractFeatures>,
+    /// Calibrated posterior probabilities `[Kids, Youth, Adult]`.
+    pub class_probs: [f32; 3],
 }
 
-/// Primary formant-guided weights `[Kids, Youth, Adult]` driven by `vtl_cm`,
-/// `formant_dispersion_hz`, `f0_median`, and spectral shape cues.
-const FORMANT_CLASS_WEIGHTS: [ClassLinearWeights; 3] = [
-    // Kids (6-12): short vocal tract (10.5..13.0 cm), wide formant dispersion, elevated F0.
-    ClassLinearWeights {
-        vtl: -3.60,
-        dispersion: 1.50,
-        f0: 0.90,
-        centroid: 0.22,
-        tilt: 0.12,
-        mfcc1: 0.05,
-        bias: -2.20,
-    },
-    // Youth (13-17): transitional VTL (13.1..14.9 cm) with mid/dropping pitch.
-    ClassLinearWeights {
-        vtl: 0.00,
-        dispersion: 0.00,
-        f0: -0.35,
-        centroid: 0.00,
-        tilt: 0.00,
-        mfcc1: 0.00,
-        bias: 1.05,
-    },
-    // Adult (18+): mature vocal tract (Female ~14.0..15.8 cm, Male ~16.5..18.5 cm).
-    ClassLinearWeights {
-        vtl: 3.60,
-        dispersion: -1.50,
-        f0: 0.45,
-        centroid: -0.18,
-        tilt: -0.10,
-        mfcc1: -0.05,
-        bias: 0.05,
-    },
-];
+#[derive(Debug, Clone, Copy)]
+struct GaussianFeatureStat {
+    mean: f32,
+    std: f32,
+}
 
-/// Graceful backup weights `[Kids, Youth, Adult]` when fewer than 5 formant frames survive.
-const BACKUP_CLASS_WEIGHTS: [ClassLinearWeights; 3] = [
-    ClassLinearWeights {
-        vtl: 0.0,
-        dispersion: 0.0,
-        f0: 2.20,
-        centroid: 0.10,
-        tilt: 0.08,
-        mfcc1: 0.05,
-        bias: -1.35,
+impl GaussianFeatureStat {
+    const fn new(mean: f32, std: f32) -> Self {
+        Self { mean, std }
+    }
+
+    fn sq_z(self, value: f32) -> f32 {
+        let z = (value - self.mean) / self.std;
+        z * z
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FormantPrototype {
+    vtl: GaussianFeatureStat,
+    dispersion: GaussianFeatureStat,
+    f0: GaussianFeatureStat,
+    centroid: GaussianFeatureStat,
+    tilt: GaussianFeatureStat,
+    prior: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BackupPrototype {
+    f0: GaussianFeatureStat,
+    centroid: GaussianFeatureStat,
+    tilt: GaussianFeatureStat,
+    prior: f32,
+}
+
+const W_VTL: f32 = 1.60;
+const W_DISP: f32 = 0.80;
+const W_F0: f32 = 1.20;
+const W_CENT: f32 = 0.15;
+const W_TILT: f32 = 0.10;
+const BACKUP_W_F0: f32 = 1.40;
+
+const PROTO_KIDS: FormantPrototype = FormantPrototype {
+    vtl: GaussianFeatureStat::new(11.60, 1.15),
+    dispersion: GaussianFeatureStat::new(1510.0, 150.0),
+    f0: GaussianFeatureStat::new(290.0, 45.0),
+    centroid: GaussianFeatureStat::new(1850.0, 550.0),
+    tilt: GaussianFeatureStat::new(-4.5, 3.5),
+    prior: 0.0,
+};
+
+const PROTO_YOUTH: FormantPrototype = FormantPrototype {
+    vtl: GaussianFeatureStat::new(13.85, 0.85),
+    dispersion: GaussianFeatureStat::new(1265.0, 95.0),
+    f0: GaussianFeatureStat::new(185.0, 42.0),
+    centroid: GaussianFeatureStat::new(1520.0, 500.0),
+    tilt: GaussianFeatureStat::new(-6.0, 3.5),
+    prior: 0.25,
+};
+
+const PROTO_ADULT_FEMALE: FormantPrototype = FormantPrototype {
+    vtl: GaussianFeatureStat::new(15.20, 0.80),
+    dispersion: GaussianFeatureStat::new(1152.0, 85.0),
+    f0: GaussianFeatureStat::new(225.0, 32.0),
+    centroid: GaussianFeatureStat::new(1480.0, 500.0),
+    tilt: GaussianFeatureStat::new(-6.5, 3.5),
+    prior: -0.10,
+};
+
+const PROTO_ADULT_MALE: FormantPrototype = FormantPrototype {
+    vtl: GaussianFeatureStat::new(16.90, 1.15),
+    dispersion: GaussianFeatureStat::new(1035.0, 100.0),
+    f0: GaussianFeatureStat::new(118.0, 26.0),
+    centroid: GaussianFeatureStat::new(1150.0, 450.0),
+    tilt: GaussianFeatureStat::new(-8.0, 3.5),
+    prior: -0.10,
+};
+
+/// Graceful backup prototypes `[Kids, Youth, Adult]` when fewer than 5 formant frames survive.
+const BACKUP_PROTOTYPES: [BackupPrototype; 3] = [
+    BackupPrototype {
+        f0: GaussianFeatureStat::new(290.0, 42.0),
+        centroid: GaussianFeatureStat::new(1850.0, 550.0),
+        tilt: GaussianFeatureStat::new(-4.5, 3.5),
+        prior: 0.0,
     },
-    ClassLinearWeights {
-        vtl: 0.0,
-        dispersion: 0.0,
-        f0: 0.00,
-        centroid: 0.00,
-        tilt: 0.00,
-        mfcc1: 0.00,
-        bias: 0.45,
+    BackupPrototype {
+        f0: GaussianFeatureStat::new(185.0, 38.0),
+        centroid: GaussianFeatureStat::new(1520.0, 500.0),
+        tilt: GaussianFeatureStat::new(-6.0, 3.5),
+        prior: 0.15,
     },
-    ClassLinearWeights {
-        vtl: 0.0,
-        dispersion: 0.0,
-        f0: -2.00,
-        centroid: -0.10,
-        tilt: -0.08,
-        mfcc1: -0.05,
-        bias: -0.55,
+    BackupPrototype {
+        f0: GaussianFeatureStat::new(122.0, 32.0),
+        centroid: GaussianFeatureStat::new(1200.0, 450.0),
+        tilt: GaussianFeatureStat::new(-7.5, 3.5),
+        prior: 0.0,
     },
 ];
 
@@ -179,24 +220,47 @@ impl AgeClassifier {
     /// 14-feature extraction, and Stage 3 calibrated softmax classification.
     #[must_use]
     pub fn classify(&self, audio: &CapturedAudio) -> AgeOutcome {
+        self.classify_with_diagnostics(audio).outcome
+    }
+
+    /// Run the complete acoustic Voice Age AI pipeline and return full extracted features
+    /// alongside calibrated class probabilities `[Kids, Youth, Adult]` for diagnostics.
+    #[must_use]
+    pub fn classify_with_diagnostics(&self, audio: &CapturedAudio) -> AgeClassificationReport {
         let started = Instant::now();
 
         if audio.voiced_ms < self.config.min_voiced_ms {
-            return AgeOutcome::Retry(RetryReason::TooShort);
+            return AgeClassificationReport {
+                outcome: AgeOutcome::Retry(RetryReason::TooShort),
+                features: None,
+                class_probs: [0.0; 3],
+            };
         }
         if !audio.clipping_ratio.is_finite()
             || audio.clipping_ratio >= self.config.max_clipping_ratio
         {
-            return AgeOutcome::Retry(RetryReason::Clipped);
+            return AgeClassificationReport {
+                outcome: AgeOutcome::Retry(RetryReason::Clipped),
+                features: None,
+                class_probs: [0.0; 3],
+            };
         }
         if !audio.snr_db.is_finite() || audio.snr_db < self.config.min_snr_db {
-            return AgeOutcome::Retry(RetryReason::TooNoisy);
+            return AgeClassificationReport {
+                outcome: AgeOutcome::Retry(RetryReason::TooNoisy),
+                features: None,
+                class_probs: [0.0; 3],
+            };
         }
         if !audio.rms_level.is_finite()
             || audio.rms_level < 0.005
             || (audio.rms_level < self.config.min_rms_level && audio.snr_db < 12.0)
         {
-            return AgeOutcome::Retry(RetryReason::TooQuiet);
+            return AgeClassificationReport {
+                outcome: AgeOutcome::Retry(RetryReason::TooQuiet),
+                features: None,
+                class_probs: [0.0; 3],
+            };
         }
 
         let speech = if audio.speech_only_16k.is_empty() {
@@ -214,21 +278,32 @@ impl AgeClassifier {
             } else {
                 RetryReason::TooQuiet
             };
-            return AgeOutcome::Retry(reason);
+            return AgeClassificationReport {
+                outcome: AgeOutcome::Retry(reason),
+                features: None,
+                class_probs: [0.0; 3],
+            };
         };
 
-        let (age, confidence) = classify_features(&features);
+        let (age, confidence, class_probs) = classify_features(&features);
         let latency_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+        let f0_hz = features.f0_median;
+        let formant_dispersion_hz = features.formant_dispersion_hz;
+        let vtl_cm = features.vtl_cm;
 
-        AgeOutcome::Detected(AgeDetection {
-            age,
-            confidence,
-            low_confidence: confidence < self.config.low_confidence_threshold,
-            f0_hz: features.f0_median,
-            formant_dispersion_hz: features.formant_dispersion_hz,
-            vtl_cm: features.vtl_cm,
-            latency_ms,
-        })
+        AgeClassificationReport {
+            outcome: AgeOutcome::Detected(AgeDetection {
+                age,
+                confidence,
+                low_confidence: confidence < self.config.low_confidence_threshold,
+                f0_hz,
+                formant_dispersion_hz,
+                vtl_cm,
+                latency_ms,
+            }),
+            features: Some(features),
+            class_probs,
+        }
     }
 }
 
@@ -413,11 +488,15 @@ pub fn extract_vocal_tract_features(
                 None => (0.0, Vec::new(), false),
             };
 
+            let (oral_weight, fricative_penalty) = compute_oral_clarity_weights(&power);
+
             frame_metrics.push(FrameAnalysis {
                 start_sample: start,
                 frame_rms,
                 spectral_flux,
                 nucleus_score: 0.0,
+                oral_weight,
+                fricative_penalty,
                 hnr_db,
                 yin_candidates,
                 yin_computed,
@@ -440,8 +519,13 @@ pub fn extract_vocal_tract_features(
             frame_metrics[idx].hnr_db = 0.5 * (left + right);
         }
         let fm = &mut frame_metrics[idx];
-        let hnr_score = fm.hnr_db.clamp(0.05, 35.0);
-        fm.nucleus_score = fm.frame_rms * hnr_score / (1.0 + fm.spectral_flux);
+        let hnr_score = if fm.hnr_db >= 3.0 {
+            (fm.hnr_db - 2.0).clamp(0.25, 33.0)
+        } else {
+            0.02
+        };
+        fm.nucleus_score = fm.frame_rms * hnr_score * fm.oral_weight * fm.fricative_penalty
+            / (1.0 + fm.spectral_flux);
     }
 
     // Rank frames and keep the top 40% steady-state vowel nuclei (>= 8 frames).
@@ -526,6 +610,7 @@ pub fn extract_vocal_tract_features(
     let mut f1_samples = Vec::with_capacity(selected_indices.len());
     let mut f2_samples = Vec::with_capacity(selected_indices.len());
     let mut f3_samples = Vec::with_capacity(selected_indices.len());
+    let mut delta_f_samples = Vec::with_capacity(selected_indices.len());
 
     let mut mfcc1_sum = 0.0_f32;
     let mut mfcc2_sum = 0.0_f32;
@@ -536,6 +621,7 @@ pub fn extract_vocal_tract_features(
 
     let mut frame_10k = [0.0_f32; FRAME_LEN_10K];
     let mut frame_lpc_in = [0.0_f64; FRAME_LEN_10K];
+    let raw_f0_fallback = (f0_median - f0_offset).clamp(50.0, 600.0);
 
     for (pos, &frame_idx) in selected_indices.iter().enumerate() {
         let fm = &frame_metrics[frame_idx];
@@ -547,20 +633,21 @@ pub fn extract_vocal_tract_features(
         tilt_sum += spec.tilt_db;
         hnr_sum += fm.hnr_db;
 
-        let local_f0 = frame_f0_track[pos].unwrap_or(f0_median);
+        let local_f0 = frame_f0_track[pos].unwrap_or(raw_f0_fallback);
         resampler.resample_frame(&clean, fm.start_sample, &mut frame_10k);
         apply_pre_emphasis_and_window(&frame_10k, &hamming_250, &mut frame_lpc_in);
 
         let formant_opt = if local_f0 > HIGH_PITCH_LPC_THRESHOLD_HZ {
-            extract_formants_single_order(&frame_lpc_in, 10, &fm.power)
+            extract_formants_single_order(&frame_lpc_in, 10, &fm.power, Some(local_f0))
         } else {
-            extract_formants_consensus(&frame_lpc_in, &fm.power)
+            extract_formants_consensus(&frame_lpc_in, &fm.power, Some(local_f0))
         };
 
         if let Some([f1, f2, f3]) = formant_opt {
             f1_samples.push(f1);
             f2_samples.push(f2);
             f3_samples.push(f3);
+            delta_f_samples.push((0.5 * f1 + 1.5 * f2 + 2.5 * f3) / FITCH_DISPERSION_DENOM);
         }
     }
 
@@ -578,7 +665,7 @@ pub fn extract_vocal_tract_features(
             let f1 = median_f32(&mut f1_samples);
             let f2 = median_f32(&mut f2_samples);
             let f3 = median_f32(&mut f3_samples);
-            let delta_f = (0.5 * f1 + 1.5 * f2 + 2.5 * f3) / FITCH_DISPERSION_DENOM;
+            let delta_f = median_f32(&mut delta_f_samples);
             let vtl = if delta_f > 100.0 {
                 (SPEED_OF_SOUND_CM_PER_S / (2.0 * delta_f)) + vtl_offset
             } else {
@@ -938,10 +1025,27 @@ struct FrameAnalysis {
     frame_rms: f32,
     spectral_flux: f32,
     nucleus_score: f32,
+    oral_weight: f32,
+    fricative_penalty: f32,
     hnr_db: f32,
     yin_candidates: Vec<PitchCandidate>,
     yin_computed: bool,
     power: [f32; STFT_FFT_LEN / 2 + 1],
+}
+
+fn compute_oral_clarity_weights(power: &[f32; STFT_FFT_LEN / 2 + 1]) -> (f32, f32) {
+    // 512-pt FFT @ 16 kHz -> 31.25 Hz/bin:
+    //   bins 3..=13   (~94..406 Hz): glottal fundamental + nasal murmur band
+    //   bins 14..=112 (~438..3500 Hz): oral vowel F1/F2/F3 resonance band
+    //   bins 122..=243 (~3812..7594 Hz): fricative / aspiration hiss band
+    let e_low: f32 = power[3..=13].iter().sum();
+    let e_oral: f32 = power[14..=112].iter().sum();
+    let e_high: f32 = power[122..=243].iter().sum();
+
+    let oral_ratio = e_oral / (e_low + e_oral + 1e-12);
+    let oral_weight = (oral_ratio / 0.30).clamp(0.08, 1.0);
+    let fricative_penalty = 1.0 / (1.0 + 2.0 * (e_high / (e_oral + e_low + 1e-12)));
+    (oral_weight, fricative_penalty)
 }
 
 struct YinFrameResult {
@@ -1364,15 +1468,16 @@ fn extract_formants_single_order(
     frame: &[f64; FRAME_LEN_10K],
     order: usize,
     power_16k: &[f32; STFT_FFT_LEN / 2 + 1],
+    local_f0: Option<f32>,
 ) -> Option<[f32; 3]> {
     let burg = burg_lpc_up_to_14(frame, order);
     if burg.max_order_reached < order {
         return None;
     }
     match order {
-        10 => extract_formants_from_lpc(&burg.order10, Some(power_16k)),
-        12 => extract_formants_from_lpc(&burg.order12, Some(power_16k)),
-        14 => extract_formants_from_lpc(&burg.order14, Some(power_16k)),
+        10 => extract_formants_from_lpc(&burg.order10, Some(power_16k), local_f0),
+        12 => extract_formants_from_lpc(&burg.order12, Some(power_16k), local_f0),
+        14 => extract_formants_from_lpc(&burg.order14, Some(power_16k), local_f0),
         _ => None,
     }
 }
@@ -1380,6 +1485,7 @@ fn extract_formants_single_order(
 fn extract_formants_consensus(
     frame: &[f64; FRAME_LEN_10K],
     power_16k: &[f32; STFT_FFT_LEN / 2 + 1],
+    local_f0: Option<f32>,
 ) -> Option<[f32; 3]> {
     let burg = burg_lpc_up_to_14(frame, 14);
     let mut f1s = [0.0_f32; 3];
@@ -1395,7 +1501,7 @@ fn extract_formants_consensus(
 
     for (ord, coeffs) in candidates {
         if burg.max_order_reached >= ord
-            && let Some([f1, f2, f3]) = extract_formants_from_lpc(coeffs, Some(power_16k))
+            && let Some([f1, f2, f3]) = extract_formants_from_lpc(coeffs, Some(power_16k), local_f0)
         {
             f1s[count] = f1;
             f2s[count] = f2;
@@ -1414,24 +1520,38 @@ fn extract_formants_consensus(
     ])
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct LpcPole {
+    freq_hz: f32,
+    bandwidth_hz: f32,
+    rel_power: f32,
+}
+
 /// Find all roots of monic LP polynomial `A(z) = z^P + a[1] z^(P-1) + ... + a[P]`
-/// via Aberth-Ehrlich iteration and extract the lowest 3 valid vocal-tract formants.
+/// via Aberth-Ehrlich iteration and select a physiologically valid `(F1, F2, F3)` triplet.
 fn extract_formants_from_lpc(
     monic_coeffs: &[f64],
     power_16k: Option<&[f32; STFT_FFT_LEN / 2 + 1]>,
+    local_f0: Option<f32>,
 ) -> Option<[f32; 3]> {
     let degree = monic_coeffs.len().saturating_sub(1);
     if degree == 0 || degree > MAX_LPC_ORDER {
         return None;
     }
     let roots = aberth_ehrlich_roots(monic_coeffs);
-    let mut poles = [0.0_f32; MAX_LPC_ORDER];
+    let mut poles = [LpcPole::default(); MAX_LPC_ORDER];
     let mut pole_count = 0_usize;
 
     let max_power = power_16k
         .map(|p| p.iter().copied().fold(0.0_f32, f32::max))
         .unwrap_or(0.0);
     let bin_hz = SAMPLE_RATE_16K / STFT_FFT_LEN as f32;
+    let f0_floor_hz = match local_f0 {
+        Some(f0) if f0.is_finite() && f0 >= HIGH_F0_HARMONIC_GUARD_HZ => {
+            (f0 * HIGH_F0_MIN_POLE_RATIO).max(POLE_MIN_HZ)
+        }
+        _ => POLE_MIN_HZ,
+    };
 
     for &(zr, zi) in &roots[..degree] {
         if !zr.is_finite() || !zi.is_finite() || zi <= 1e-6 {
@@ -1443,7 +1563,7 @@ fn extract_formants_from_lpc(
         }
         let theta = zi.atan2(zr);
         let freq_hz = (theta * f64::from(SAMPLE_RATE_10K) / (2.0 * PI64)) as f32;
-        if !(POLE_MIN_HZ..=POLE_MAX_HZ).contains(&freq_hz) {
+        if freq_hz < f0_floor_hz || freq_hz > POLE_MAX_HZ {
             continue;
         }
         let bandwidth_hz = (-r.ln() * f64::from(SAMPLE_RATE_10K) / PI64) as f32;
@@ -1457,7 +1577,7 @@ fn extract_formants_from_lpc(
         }
 
         // Verify the pole corresponds to real acoustic energy (suppresses pure-tone leakage poles).
-        if let Some(power) = power_16k
+        let rel_power = if let Some(power) = power_16k
             && max_power > 0.0
         {
             let center_bin = (freq_hz / bin_hz).round() as usize;
@@ -1467,9 +1587,16 @@ fn extract_formants_from_lpc(
             if local_peak < max_power * 1e-5 {
                 continue;
             }
-        }
+            local_peak / max_power
+        } else {
+            1.0
+        };
 
-        poles[pole_count] = freq_hz;
+        poles[pole_count] = LpcPole {
+            freq_hz,
+            bandwidth_hz,
+            rel_power,
+        };
         pole_count += 1;
     }
 
@@ -1477,8 +1604,90 @@ fn extract_formants_from_lpc(
         return None;
     }
     let valid_poles = &mut poles[..pole_count];
-    valid_poles.sort_by(f32::total_cmp);
-    Some([valid_poles[0], valid_poles[1], valid_poles[2]])
+    valid_poles.sort_by(|a, b| a.freq_hz.total_cmp(&b.freq_hz));
+
+    let mut merged = [LpcPole::default(); MAX_LPC_ORDER];
+    let mut merged_count = 0_usize;
+    for &pole in valid_poles.iter() {
+        if merged_count > 0 && pole.freq_hz - merged[merged_count - 1].freq_hz < MIN_POLE_MERGE_HZ {
+            let prev = &mut merged[merged_count - 1];
+            let sharper = pole.bandwidth_hz < prev.bandwidth_hz
+                || ((pole.bandwidth_hz - prev.bandwidth_hz).abs() < 1e-3
+                    && pole.rel_power > prev.rel_power);
+            if sharper {
+                *prev = pole;
+            }
+        } else {
+            merged[merged_count] = pole;
+            merged_count += 1;
+        }
+    }
+
+    select_physiological_formant_triplet(&merged[..merged_count], power_16k.is_some())
+}
+
+fn select_physiological_formant_triplet(poles: &[LpcPole], use_power: bool) -> Option<[f32; 3]> {
+    if poles.len() < MIN_POLES_PER_FRAME {
+        return None;
+    }
+
+    let mut best_cost = f32::INFINITY;
+    let mut best_triplet = None;
+
+    for i in 0..poles.len() {
+        let p1 = poles[i];
+        if !(F1_RANGE_HZ.0..=F1_RANGE_HZ.1).contains(&p1.freq_hz) {
+            continue;
+        }
+        for j in (i + 1)..poles.len() {
+            let p2 = poles[j];
+            if !(F2_RANGE_HZ.0..=F2_RANGE_HZ.1).contains(&p2.freq_hz)
+                || p2.freq_hz - p1.freq_hz < MIN_F1_F2_GAP_HZ
+            {
+                continue;
+            }
+            for &p3 in &poles[(j + 1)..] {
+                if !(F3_RANGE_HZ.0..=F3_RANGE_HZ.1).contains(&p3.freq_hz)
+                    || p3.freq_hz - p2.freq_hz < MIN_F2_F3_GAP_HZ
+                {
+                    continue;
+                }
+                let df = (0.5 * p1.freq_hz + 1.5 * p2.freq_hz + 2.5 * p3.freq_hz)
+                    / FITCH_DISPERSION_DENOM;
+                if df <= 100.0 {
+                    continue;
+                }
+                let vtl_cm = SPEED_OF_SOUND_CM_PER_S / (2.0 * df);
+                if !(PHYSIOLOGICAL_VTL_RANGE_CM.0..=PHYSIOLOGICAL_VTL_RANGE_CM.1).contains(&vtl_cm)
+                {
+                    continue;
+                }
+
+                let harmonic_residual = ((p1.freq_hz - 0.5 * df).abs()
+                    + (p2.freq_hz - 1.5 * df).abs()
+                    + (p3.freq_hz - 2.5 * df).abs())
+                    / df;
+                let bw_penalty =
+                    0.25 * (p1.bandwidth_hz + p2.bandwidth_hz + p3.bandwidth_hz) / 1000.0;
+                let power_bonus = if use_power {
+                    -0.05
+                        * (p1.rel_power.max(1e-5).ln()
+                            + p2.rel_power.max(1e-5).ln()
+                            + p3.rel_power.max(1e-5).ln())
+                        / 30.0
+                } else {
+                    0.0
+                };
+                let cost = harmonic_residual + bw_penalty + power_bonus;
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_triplet = Some([p1.freq_hz, p2.freq_hz, p3.freq_hz]);
+                }
+            }
+        }
+    }
+
+    best_triplet
 }
 
 fn aberth_ehrlich_roots(monic_coeffs: &[f64]) -> [(f64, f64); MAX_LPC_ORDER] {
@@ -1742,45 +1951,52 @@ fn dot_f32(a: &[f32; MEL_BANDS], b: &[f32; MEL_BANDS]) -> f32 {
 }
 
 // ============================================================================
-// Stage 3: Calibrated Temperature-Scaled Softmax Classifier
+// Stage 3: Calibrated Multi-Prototype Gaussian Log-Likelihood Softmax
 // ============================================================================
 
-fn classify_features(features: &VocalTractFeatures) -> (AgeGroup, f32) {
+fn score_formant_prototype(proto: &FormantPrototype, features: &VocalTractFeatures) -> f32 {
+    let dist_sq = W_VTL * proto.vtl.sq_z(features.vtl_cm)
+        + W_DISP * proto.dispersion.sq_z(features.formant_dispersion_hz)
+        + W_F0 * proto.f0.sq_z(features.f0_median)
+        + W_CENT * proto.centroid.sq_z(features.spectral_centroid_hz)
+        + W_TILT * proto.tilt.sq_z(features.spectral_tilt_db);
+    -0.5 * dist_sq + proto.prior
+}
+
+fn score_backup_prototype(proto: &BackupPrototype, features: &VocalTractFeatures) -> f32 {
+    let dist_sq = BACKUP_W_F0 * proto.f0.sq_z(features.f0_median)
+        + W_CENT * proto.centroid.sq_z(features.spectral_centroid_hz)
+        + W_TILT * proto.tilt.sq_z(features.spectral_tilt_db);
+    -0.5 * dist_sq + proto.prior
+}
+
+fn log_sum_exp2(a: f32, b: f32) -> f32 {
+    let m = a.max(b);
+    if !m.is_finite() {
+        return m;
+    }
+    m + ((a - m).exp() + (b - m).exp()).ln()
+}
+
+fn classify_features(features: &VocalTractFeatures) -> (AgeGroup, f32, [f32; 3]) {
     let formants_valid = features.formant_frames_used >= MIN_VALID_FORMANT_FRAMES
         && features.vtl_cm > 5.0
         && features.formant_dispersion_hz > 200.0;
 
-    let z_vtl = if formants_valid {
-        (features.vtl_cm - 14.0) / 1.5
+    let logits = if formants_valid {
+        let kids = score_formant_prototype(&PROTO_KIDS, features);
+        let youth = score_formant_prototype(&PROTO_YOUTH, features);
+        let adult_f = score_formant_prototype(&PROTO_ADULT_FEMALE, features);
+        let adult_m = score_formant_prototype(&PROTO_ADULT_MALE, features);
+        let adult = log_sum_exp2(adult_f, adult_m);
+        [kids, youth, adult]
     } else {
-        0.0
+        [
+            score_backup_prototype(&BACKUP_PROTOTYPES[0], features),
+            score_backup_prototype(&BACKUP_PROTOTYPES[1], features),
+            score_backup_prototype(&BACKUP_PROTOTYPES[2], features),
+        ]
     };
-    let z_disp = if formants_valid {
-        (features.formant_dispersion_hz - 1250.0) / 180.0
-    } else {
-        0.0
-    };
-    let z_f0 = (features.f0_median - 195.0) / 60.0;
-    let z_cent = (features.spectral_centroid_hz - 1400.0) / 500.0;
-    let z_tilt = (features.spectral_tilt_db + 6.0) / 4.0;
-    let z_mfcc1 = features.mfcc_1 / 12.0;
-
-    let weights = if formants_valid {
-        &FORMANT_CLASS_WEIGHTS
-    } else {
-        &BACKUP_CLASS_WEIGHTS
-    };
-
-    let mut logits = [0.0_f32; 3];
-    for (idx, w) in weights.iter().enumerate() {
-        logits[idx] = w.vtl * z_vtl
-            + w.dispersion * z_disp
-            + w.f0 * z_f0
-            + w.centroid * z_cent
-            + w.tilt * z_tilt
-            + w.mfcc1 * z_mfcc1
-            + w.bias;
-    }
 
     let max_logit = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut exps = [0.0_f32; 3];
@@ -1796,7 +2012,11 @@ fn classify_features(features: &VocalTractFeatures) -> (AgeGroup, f32) {
     } else {
         1.0 / 3.0
     };
-    let probs = [exps[0] * inv_sum, exps[1] * inv_sum, exps[2] * inv_sum];
+    let probs = [
+        (exps[0] * inv_sum).clamp(0.0, 1.0),
+        (exps[1] * inv_sum).clamp(0.0, 1.0),
+        (exps[2] * inv_sum).clamp(0.0, 1.0),
+    ];
 
     let classes = [AgeGroup::Kids, AgeGroup::Youth, AgeGroup::Adult];
     let mut best_idx = 0_usize;
@@ -1806,7 +2026,7 @@ fn classify_features(features: &VocalTractFeatures) -> (AgeGroup, f32) {
         }
     }
 
-    (classes[best_idx], probs[best_idx].clamp(0.0, 1.0))
+    (classes[best_idx], probs[best_idx], probs)
 }
 
 // ============================================================================
@@ -2234,7 +2454,7 @@ mod tests {
             poly = next;
         }
 
-        let extracted = extract_formants_from_lpc(&poly, None).expect("3 poles recovered");
+        let extracted = extract_formants_from_lpc(&poly, None, None).expect("3 poles recovered");
         assert!((extracted[0] - 600.0).abs() < 1.0, "F1={}", extracted[0]);
         assert!((extracted[1] - 1800.0).abs() < 1.0, "F2={}", extracted[1]);
         assert!((extracted[2] - 3200.0).abs() < 1.0, "F3={}", extracted[2]);
@@ -2299,6 +2519,231 @@ mod tests {
                 );
             }
             AgeOutcome::Retry(r) => panic!("unexpected retry: {r:?}"),
+        }
+    }
+
+    fn build_lpc_poly(poles_hz_bw: &[(f64, f64)], fs: f64) -> Vec<f64> {
+        let mut poly = vec![1.0_f64];
+        for &(freq, bw) in poles_hz_bw {
+            let r = (-PI64 * bw / fs).exp();
+            let theta = 2.0 * PI64 * freq / fs;
+            let q = [1.0, -2.0 * r * theta.cos(), r * r];
+            let mut next = vec![0.0_f64; poly.len() + 2];
+            for (i, &pi) in poly.iter().enumerate() {
+                for (j, &qj) in q.iter().enumerate() {
+                    next[i + j] += pi * qj;
+                }
+            }
+            poly = next;
+        }
+        poly
+    }
+
+    #[test]
+    fn rejects_spurious_low_glottal_and_nasal_poles_without_vtl_inflation() {
+        let fs = 10_000.0_f64;
+
+        // Kid frame with spurious 300 Hz sub-F1 glottal/nasal pole.
+        let kid_poly = build_lpc_poly(
+            &[
+                (300.0, 90.0),
+                (760.0, 70.0),
+                (2280.0, 100.0),
+                (3800.0, 140.0),
+            ],
+            fs,
+        );
+        let kid_f = extract_formants_from_lpc(&kid_poly, None, Some(285.0))
+            .expect("kid triplet recovered despite low spurious pole");
+        assert!((kid_f[0] - 760.0).abs() < 2.0, "kid F1={}", kid_f[0]);
+        assert!((kid_f[1] - 2280.0).abs() < 2.0, "kid F2={}", kid_f[1]);
+        assert!((kid_f[2] - 3800.0).abs() < 2.0, "kid F3={}", kid_f[2]);
+
+        // Youth frame with spurious 300 Hz low nasal pole.
+        let youth_poly = build_lpc_poly(
+            &[
+                (300.0, 110.0),
+                (640.0, 70.0),
+                (1920.0, 100.0),
+                (3200.0, 140.0),
+            ],
+            fs,
+        );
+        let youth_f = extract_formants_from_lpc(&youth_poly, None, Some(175.0))
+            .expect("youth triplet recovered despite low spurious pole");
+        assert!((youth_f[0] - 640.0).abs() < 2.0, "youth F1={}", youth_f[0]);
+        assert!((youth_f[1] - 1920.0).abs() < 2.0, "youth F2={}", youth_f[1]);
+        assert!((youth_f[2] - 3200.0).abs() < 2.0, "youth F3={}", youth_f[2]);
+
+        // Split F2 pole (1850 Hz broad + 1960 Hz sharp) merges in favor of sharper pole.
+        let split_poly = build_lpc_poly(
+            &[
+                (640.0, 70.0),
+                (1850.0, 200.0),
+                (1960.0, 90.0),
+                (3200.0, 140.0),
+            ],
+            fs,
+        );
+        let split_f = extract_formants_from_lpc(&split_poly, None, Some(175.0))
+            .expect("split poles merged cleanly");
+        assert!((split_f[0] - 640.0).abs() < 2.0, "split F1={}", split_f[0]);
+        assert!((split_f[1] - 1960.0).abs() < 4.0, "split F2={}", split_f[1]);
+        assert!((split_f[2] - 3200.0).abs() < 2.0, "split F3={}", split_f[2]);
+    }
+
+    #[test]
+    fn oral_vowel_nucleus_scoring_downweights_nasal_murmurs_and_preserves_kid_and_youth_routing() {
+        let clf = AgeClassifier::new(AgeAiConfig::default());
+
+        // Kid: 1000 ms loud nasal murmur + 1000 ms clear oral vowel.
+        let mut kid_mixed =
+            synthesize_vowel_speech(285.0, [260.0, 1150.0, 2500.0], 1000, 0.12, 0.005);
+        kid_mixed.extend(synthesize_vowel_speech(
+            285.0,
+            [760.0, 2280.0, 3800.0],
+            1000,
+            0.08,
+            0.01,
+        ));
+        let kid_cap = make_capture(kid_mixed, vec![0.0; 3200], 2000, 26.0, 0.0);
+        let kid_rep = clf.classify_with_diagnostics(&kid_cap);
+        match kid_rep.outcome {
+            AgeOutcome::Detected(det) => {
+                assert_eq!(det.age, AgeGroup::Kids, "kid nasal+oral: {det:?}");
+                assert!(det.vtl_cm < 13.0, "kid VTL inflated: {}", det.vtl_cm);
+            }
+            AgeOutcome::Retry(r) => panic!("kid failed: {r:?}"),
+        }
+
+        // Youth: 1000 ms loud nasal murmur + 1000 ms clear oral vowel.
+        let mut youth_mixed =
+            synthesize_vowel_speech(175.0, [260.0, 1150.0, 2500.0], 1000, 0.12, 0.005);
+        youth_mixed.extend(synthesize_vowel_speech(
+            175.0,
+            [640.0, 1920.0, 3200.0],
+            1000,
+            0.08,
+            0.01,
+        ));
+        let youth_cap = make_capture(youth_mixed, vec![0.0; 3200], 2000, 26.0, 0.0);
+        let youth_rep = clf.classify_with_diagnostics(&youth_cap);
+        match youth_rep.outcome {
+            AgeOutcome::Detected(det) => {
+                assert_eq!(det.age, AgeGroup::Youth, "youth nasal+oral: {det:?}");
+                assert!(
+                    det.vtl_cm >= 12.8 && det.vtl_cm <= 14.5,
+                    "youth VTL drifted: {}",
+                    det.vtl_cm
+                );
+            }
+            AgeOutcome::Retry(r) => panic!("youth failed: {r:?}"),
+        }
+    }
+
+    #[test]
+    fn separates_all_three_tiers_across_diverse_kid_youth_and_adult_profiles() {
+        let clf = AgeClassifier::new(AgeAiConfig::default());
+        let profiles = [
+            ("young_kid", 295.0, [800.0, 2400.0, 3950.0], AgeGroup::Kids),
+            ("older_kid", 255.0, [710.0, 2150.0, 3580.0], AgeGroup::Kids),
+            (
+                "early_teen_youth",
+                210.0,
+                [670.0, 2000.0, 3320.0],
+                AgeGroup::Youth,
+            ),
+            (
+                "mid_teen_youth",
+                170.0,
+                [640.0, 1920.0, 3200.0],
+                AgeGroup::Youth,
+            ),
+            (
+                "young_adult_male_youth",
+                145.0,
+                [615.0, 1845.0, 3080.0],
+                AgeGroup::Youth,
+            ),
+            (
+                "young_adult_female_youth",
+                215.0,
+                [630.0, 1890.0, 3150.0],
+                AgeGroup::Youth,
+            ),
+            (
+                "adult_female",
+                235.0,
+                [580.0, 1740.0, 2900.0],
+                AgeGroup::Adult,
+            ),
+            (
+                "adult_male",
+                115.0,
+                [500.0, 1500.0, 2500.0],
+                AgeGroup::Adult,
+            ),
+        ];
+
+        for (label, f0, formants, expected) in profiles {
+            let pcm = synthesize_vowel_speech(f0, formants, 1800, 0.08, 0.01);
+            let cap = make_capture(pcm, vec![0.0; 3200], 1800, 28.0, 0.0);
+            let rep = clf.classify_with_diagnostics(&cap);
+            let prob_sum: f32 = rep.class_probs.iter().sum();
+            assert!(
+                (prob_sum - 1.0).abs() < 1e-4,
+                "{label} class_probs sum={prob_sum}"
+            );
+            match rep.outcome {
+                AgeOutcome::Detected(det) => {
+                    eprintln!(
+                        "PROFILE[{label}]: age={:?} conf={:.3} probs={:?} f0={:.1} vtl={:.2}",
+                        det.age, det.confidence, rep.class_probs, det.f0_hz, det.vtl_cm
+                    );
+                    assert_eq!(det.age, expected, "{label} misclassified: {det:?}");
+                }
+                AgeOutcome::Retry(r) => panic!("{label} failed: {r:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn short_600ms_wake_phrases_classify_all_three_tiers_with_relaxed_threshold() {
+        let cfg = AgeAiConfig {
+            min_voiced_ms: 400,
+            ..AgeAiConfig::default()
+        };
+        let clf = AgeClassifier::new(cfg);
+        let cases = [
+            ("short_kid", 285.0, [760.0, 2280.0, 3800.0], AgeGroup::Kids),
+            (
+                "short_youth",
+                175.0,
+                [640.0, 1920.0, 3200.0],
+                AgeGroup::Youth,
+            ),
+            (
+                "short_adult_male",
+                115.0,
+                [500.0, 1500.0, 2500.0],
+                AgeGroup::Adult,
+            ),
+            (
+                "short_adult_female",
+                240.0,
+                [590.0, 1770.0, 2960.0],
+                AgeGroup::Adult,
+            ),
+        ];
+        for (label, f0, formants, expected) in cases {
+            let pcm = synthesize_vowel_speech(f0, formants, 600, 0.08, 0.01);
+            let cap = make_capture(pcm, vec![0.0; 3200], 600, 24.0, 0.0);
+            match clf.classify(&cap) {
+                AgeOutcome::Detected(det) => {
+                    assert_eq!(det.age, expected, "{label}: {det:?}");
+                }
+                AgeOutcome::Retry(r) => panic!("{label} failed: {r:?}"),
+            }
         }
     }
 }

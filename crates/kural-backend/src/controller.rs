@@ -1680,8 +1680,8 @@ impl BackendController {
             let (outcome, samples_16k) = match tokio::time::timeout(
                 inference_timeout,
                 tokio::task::spawn_blocking(move || {
-                    let mut outcome = clf.classify(&captured);
-                    if matches!(outcome, AgeOutcome::Retry(RetryReason::TooShort))
+                    let mut report = clf.classify_with_diagnostics(&captured);
+                    if matches!(report.outcome, AgeOutcome::Retry(RetryReason::TooShort))
                         && captured.voiced_ms >= 400
                         && captured.snr_db.is_finite()
                         && captured.snr_db >= age_ai_cfg.min_snr_db
@@ -1692,9 +1692,52 @@ impl BackendController {
                     {
                         let mut relaxed_cfg = age_ai_cfg;
                         relaxed_cfg.min_voiced_ms = 400;
-                        outcome = AgeClassifier::new(relaxed_cfg).classify(&captured);
+                        report =
+                            AgeClassifier::new(relaxed_cfg).classify_with_diagnostics(&captured);
                     }
-                    (outcome, captured.samples_16k)
+                    let (
+                        f0_hz,
+                        f1_hz,
+                        f2_hz,
+                        f3_hz,
+                        vtl_cm,
+                        formant_dispersion_hz,
+                        formant_frames_used,
+                    ) = match report.features.as_ref() {
+                        Some(f) => (
+                            f.f0_median,
+                            f.f1_hz,
+                            f.f2_hz,
+                            f.f3_hz,
+                            f.vtl_cm,
+                            f.formant_dispersion_hz,
+                            f.formant_frames_used,
+                        ),
+                        None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0),
+                    };
+                    let predicted_tier = match &report.outcome {
+                        AgeOutcome::Detected(det) => Some(det.age),
+                        AgeOutcome::Retry(_) => None,
+                    };
+                    tracing::info!(
+                        voiced_ms = captured.voiced_ms,
+                        snr_db = captured.snr_db,
+                        rms_level = captured.rms_level,
+                        f0_hz,
+                        f1_hz,
+                        f2_hz,
+                        f3_hz,
+                        vtl_cm,
+                        formant_dispersion_hz,
+                        formant_frames_used,
+                        prob_kids = report.class_probs[0],
+                        prob_youth = report.class_probs[1],
+                        prob_adult = report.class_probs[2],
+                        ?predicted_tier,
+                        outcome = ?report.outcome,
+                        "Start-screen acoustic age classification completed"
+                    );
+                    (report.outcome, captured.samples_16k)
                 }),
             )
             .await

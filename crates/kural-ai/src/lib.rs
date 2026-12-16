@@ -4,7 +4,7 @@
 //!
 //! | Module | Public export | Latency |
 //! |--------|---------------|---------|
-//! | [`age`] | [`AgeClassifier`], [`VocalTractFeatures`], [`extract_vocal_tract_features`] | `< 30 ms` |
+//! | [`age`] | [`AgeClassifier`], [`AgeClassificationReport`], [`VocalTractFeatures`], [`extract_vocal_tract_features`] | `< 30 ms` |
 //! | [`explainer`] | [`SemanticExplainer`] | `< 15 ms` |
 //! | [`vad`] | [`SherpaSileroVad`] | streaming |
 //! | [`stt`] | [`EnSttFiles`], [`TaSttFiles`], file discovery helpers | offline |
@@ -24,7 +24,9 @@ mod telemetry;
 mod tts;
 mod vad;
 
-pub use age::{AgeClassifier, VocalTractFeatures, extract_vocal_tract_features};
+pub use age::{
+    AgeClassificationReport, AgeClassifier, VocalTractFeatures, extract_vocal_tract_features,
+};
 pub use error::AiError;
 pub use eval::{
     EvalCase, EvalCaseResult, EvalSlice, EvalSummary, SliceSummary, compute_eval_summary,

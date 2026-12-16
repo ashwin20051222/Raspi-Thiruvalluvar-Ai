@@ -1,0 +1,12 @@
+# Google Colab dependencies (Phase 5 choice 1A: L4 bf16 primary / T4 fp16 4-bit fallback)
+# Notebook installs matching PyTorch/CUDA wheel first when needed.
+unsloth>=2025.3.18
+trl>=0.15.2
+peft>=0.14.0
+accelerate>=1.4.0
+bitsandbytes>=0.45.2
+datasets>=3.3.0
+sentencepiece>=0.2.0
+protobuf>=4.25.0
+gguf>=0.14.0
+huggingface_hub>=0.29.0

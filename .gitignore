@@ -13,3 +13,14 @@ eval_lab/.pytest_cache/
 eval_lab/train/artifacts/
 /training_datasets/
 
+# Isolated Phase 5 fine-tuning artifacts (never commit generated JSONL, checkpoints, or GGUFs)
+/training/output/
+/training/work/
+/training/.venv/
+/training/**/__pycache__/
+/training/.pytest_cache/
+training/**/*.gguf
+training/**/*.jsonl
+training/**/*.jsonl.gz
+
+

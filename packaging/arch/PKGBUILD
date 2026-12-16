@@ -101,5 +101,13 @@ package() {
         find "${pkgdir}/usr/share/raspi-thiruvalluvar/models" -type d -exec chmod 0755 {} +
         find "${pkgdir}/usr/share/raspi-thiruvalluvar/models" -type f -exec chmod 0644 {} +
     fi
+
+    # Defensive Phase 5 isolation guard: shipping packages must remain 100% Pure Rust
+    if [[ -e "${pkgdir}/usr/share/raspi-thiruvalluvar/training" ]] \
+        || [[ -e "${pkgdir}/usr/share/raspi-thiruvalluvar/training_datasets" ]] \
+        || [[ -n "$(find "${pkgdir}" -type f \( -name '*.py' -o -name '*.ipynb' \) -print -quit 2>/dev/null)" ]]; then
+        echo "ERROR: training/ or Python artifacts detected in package staging directory!" >&2
+        return 1
+    fi
 }
 

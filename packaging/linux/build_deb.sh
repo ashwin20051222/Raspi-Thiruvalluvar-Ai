@@ -270,6 +270,14 @@ if [[ "${WITH_MODELS}" -eq 1 ]] && [[ -d "${ROOT_DIR}/models" ]] \
     log "Bundled offline models into package."
 fi
 
+# Defensive Phase 5 isolation guard: shipping packages must remain 100% Pure Rust
+if [[ -e "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/training" ]] \
+    || [[ -e "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/training_datasets" ]] \
+    || [[ -n "$(find "${STAGE_DIR}" -type f \( -name '*.py' -o -name '*.ipynb' \) -print -quit 2>/dev/null)" ]]; then
+    printf 'ERROR: training/ or Python artifacts detected in .deb staging directory!\n' >&2
+    exit 1
+fi
+
 INSTALLED_KB="$(du -sk --exclude="${STAGE_DIR}/DEBIAN" "${STAGE_DIR}" | awk '{print $1}')"
 
 cat > "${STAGE_DIR}/DEBIAN/control" <<EOF

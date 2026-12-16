@@ -1,0 +1,14 @@
+# Secondary local Arch Linux RTX 2050 (4 GB VRAM, 24 GB RAM) smoke-test dependencies.
+# Install inside an isolated venv (`python3 -m venv training/.venv`) — NEVER inside Rust crates.
+torch>=2.5.1
+transformers>=4.49.0
+peft>=0.14.0
+trl>=0.15.2
+accelerate>=1.4.0
+bitsandbytes>=0.45.2
+datasets>=3.3.0
+sentencepiece>=0.2.0
+protobuf>=4.25.0
+# Optional for local GGUF export (Colab handles primary Q4_K_M export):
+# unsloth>=2025.3.18
+# gguf>=0.14.0

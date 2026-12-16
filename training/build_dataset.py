@@ -1,0 +1,878 @@
+#!/usr/bin/env python3
+"""Modular bilingual dataset builder for Raspi Thiruvalluvar (Phase 5).
+
+Ingests:
+  1. All *.json / *.jsonl files in training_datasets/ (including
+     thirukkural_kids_teens_adults_qa_{en,ta}.json with Kids/Youth/Adult mapping,
+     thirukkural_qa_dataset_{english,tamil}.json, and any newly dropped files)
+  2. Any extra JSON/JSONL files supplied via repeatable --extra-qa-json
+  3. Read-only data/thirukkural.db (1,330 Kurals x Kids/Youth/Adult x TA/EN)
+  4. seed_data/knowledge_base.json (45 bilingual Thirukkural/Tamil heritage entries)
+  5. Curated bilingual boundary & out-of-scope grounding examples (3A)
+
+Outputs Qwen3.5 ChatML-ready train.jsonl, val.jsonl, and dataset_stats.json
+without modifying data/, seed_data/, training_datasets/, or shipping crates.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+import hashlib
+import json
+from pathlib import Path
+import random
+import re
+import sqlite3
+import sys
+from typing import Any
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from training.boundary_examples import generate_boundary_examples
+from training.prompts import (
+    AGE_ADULT,
+    AGE_KIDS,
+    AGE_YOUTH,
+    LANG_ENGLISH,
+    LANG_TAMIL,
+    build_system_prompt,
+    infer_age_group,
+    normalize_age_group,
+    normalize_language,
+)
+from training.text_clean import (
+    clean_spoken_text,
+    ensure_terminal_punctuation,
+    weave_practical_note,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_DATASETS_DIR = REPO_ROOT / "training_datasets"
+DEFAULT_DB_PATH = REPO_ROOT / "data" / "thirukkural.db"
+DEFAULT_KB_PATH = REPO_ROOT / "seed_data" / "knowledge_base.json"
+DEFAULT_OUT_DIR = REPO_ROOT / "training" / "output" / "full"
+
+_SKIP_STATUSES = {"needs_verification", "rejected", "invalid", "unverified", "draft"}
+_PARIMEL_TRUNC_MARKER = "பரிமேலழகர் உரை நுட்பம்:"
+_WS_NORM_RE = re.compile(r"\s+")
+
+
+def _make_record(
+    *,
+    lang: str,
+    age: str,
+    question: str,
+    answer: str,
+    source: str,
+    seed_kural: int | None = None,
+    status: str = "verified",
+    intent: str = "",
+) -> dict[str, Any]:
+    return {
+        "messages": [
+            {"role": "system", "content": build_system_prompt(lang, age, seed_kural)},
+            {"role": "user", "content": question},
+            {"role": "assistant", "content": answer},
+        ],
+        "meta": {
+            "source": source,
+            "language": lang,
+            "age_group": age,
+            "seed_kural": seed_kural,
+            "status": status,
+            "intent": intent,
+        },
+    }
+
+
+def _dedup_key(rec: dict[str, Any]) -> str:
+    msgs = rec["messages"]
+    meta = rec["meta"]
+    norm_u = _WS_NORM_RE.sub(" ", msgs[1]["content"].strip().casefold())
+    norm_a = _WS_NORM_RE.sub(" ", msgs[2]["content"].strip().casefold())
+    payload = f"{meta['language']}|{meta['age_group']}|{norm_u}|{norm_a}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _load_json_or_jsonl(path: Path) -> list[dict[str, Any]]:
+    if path.suffix.casefold() == ".jsonl":
+        items: list[dict[str, Any]] = []
+        with path.open("r", encoding="utf-8") as fh:
+            for line_no, raw in enumerate(fh, start=1):
+                raw = raw.strip()
+                if not raw:
+                    continue
+                obj = json.loads(raw)
+                if not isinstance(obj, dict):
+                    raise ValueError(f"{path}:{line_no}: expected JSON object, got {type(obj).__name__}")
+                items.append(obj)
+        return items
+
+    with path.open("r", encoding="utf-8") as fh:
+        data = json.load(fh)
+
+    if isinstance(data, list):
+        return [r for r in data if isinstance(r, dict)]
+    if isinstance(data, dict):
+        for key in ("data", "records", "items", "examples", "rows"):
+            val = data.get(key)
+            if isinstance(val, list):
+                return [r for r in val if isinstance(r, dict)]
+        return [data]
+    raise ValueError(f"{path}: unsupported top-level JSON type {type(data).__name__}")
+
+
+def _stratified_subsample(
+    rows: list[dict[str, Any]],
+    limit: int,
+    seed: int,
+) -> list[dict[str, Any]]:
+    if limit <= 0 or len(rows) <= limit:
+        return list(rows)
+
+    buckets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        age = str(r.get("age_group") or "auto")
+        status = str(r.get("verification_status") or "verified")
+        buckets[(age, status)].append(r)
+
+    rng = random.Random(seed)
+    total = len(rows)
+    picked: list[dict[str, Any]] = []
+    remainder_pool: list[dict[str, Any]] = []
+
+    for key in sorted(buckets.keys()):
+        bucket = list(buckets[key])
+        rng.shuffle(bucket)
+        quota = max(1, int(limit * (len(bucket) / total))) if len(bucket) > 0 else 0
+        quota = min(quota, len(bucket))
+        picked.extend(bucket[:quota])
+        remainder_pool.extend(bucket[quota:])
+
+    if len(picked) > limit:
+        rng.shuffle(picked)
+        return picked[:limit]
+
+    if len(picked) < limit and remainder_pool:
+        rng.shuffle(remainder_pool)
+        picked.extend(remainder_pool[: limit - len(picked)])
+
+    return picked
+
+
+def _parse_qa_row(
+    row: dict[str, Any],
+    source_name: str,
+    stats: Counter[str],
+) -> list[dict[str, Any]]:
+    status = str(row.get("verification_status") or "verified").strip().casefold()
+    if status in _SKIP_STATUSES:
+        stats[f"skipped:{source_name}:{status}"] += 1
+        return []
+
+    # Case 1: Pre-formatted messages list
+    if isinstance(row.get("messages"), list):
+        msgs = row["messages"]
+        sys_msg = ""
+        user_msg = ""
+        asst_msg = ""
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role", "")).strip()
+            content = str(m.get("content", "")).strip()
+            if role == "system":
+                sys_msg = content
+            elif role == "user":
+                user_msg = content
+            elif role == "assistant":
+                asst_msg = content
+        if not user_msg or not asst_msg:
+            stats[f"skipped:{source_name}:empty_messages"] += 1
+            return []
+        meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+        lang = normalize_language(meta.get("language") or row.get("language"), f"{user_msg} {asst_msg}")
+        age = normalize_age_group(meta.get("age_group") or row.get("age_group")) or AGE_YOUTH
+        q_clean = clean_spoken_text(user_msg, lang=lang, preserve_couplets=False)
+        a_clean = ensure_terminal_punctuation(clean_spoken_text(asst_msg, lang=lang, preserve_couplets=True))
+        if not q_clean or not a_clean:
+            stats[f"skipped:{source_name}:empty_after_clean"] += 1
+            return []
+        seed_kural = meta.get("seed_kural")
+        if seed_kural is not None:
+            seed_kural = int(seed_kural)
+        return [
+            _make_record(
+                lang=lang,
+                age=age,
+                question=q_clean,
+                answer=a_clean,
+                source=source_name,
+                seed_kural=seed_kural,
+                status=status,
+                intent=str(meta.get("intent") or row.get("intent") or ""),
+            )
+        ]
+
+    # Case 2: Bilingual pair schema (question_ta/answer_ta + question_en/answer_en)
+    if ("question_ta" in row and "answer_ta" in row) or ("question_en" in row and "answer_en" in row):
+        out: list[dict[str, Any]] = []
+        raw_age = normalize_age_group(row.get("age_group") or row.get("age_tier"))
+        cat = str(row.get("category") or "")
+        intent = str(row.get("intent") or "")
+        for lang_code, q_key, a_key in (
+            (LANG_TAMIL, "question_ta", "answer_ta"),
+            (LANG_ENGLISH, "question_en", "answer_en"),
+        ):
+            q_raw = str(row.get(q_key) or "").strip()
+            a_raw = str(row.get(a_key) or "").strip()
+            if not q_raw or not a_raw:
+                continue
+            age = raw_age or infer_age_group(cat, intent, q_raw)
+            q_clean = clean_spoken_text(q_raw, lang=lang_code, preserve_couplets=False)
+            a_clean = ensure_terminal_punctuation(
+                clean_spoken_text(a_raw, lang=lang_code, preserve_couplets=True)
+            )
+            if q_clean and a_clean:
+                out.append(
+                    _make_record(
+                        lang=lang_code,
+                        age=age,
+                        question=q_clean,
+                        answer=a_clean,
+                        source=source_name,
+                        status=status,
+                        intent=intent,
+                    )
+                )
+        if not out:
+            stats[f"skipped:{source_name}:empty_bilingual"] += 1
+        return out
+
+    # Case 3: Standard single-language QA (Kids/Teens/Adults JSON, 50K Q&A JSON, instruction/output, prompt/response)
+    q_raw = str(
+        row.get("question") or row.get("instruction") or row.get("prompt") or ""
+    ).strip()
+    a_raw = str(
+        row.get("answer") or row.get("output") or row.get("response") or ""
+    ).strip()
+    if not q_raw or not a_raw:
+        stats[f"skipped:{source_name}:missing_qa"] += 1
+        return []
+
+    inp = str(row.get("input") or "").strip()
+    if inp:
+        q_raw = f"{q_raw}\n{inp}"
+
+    lang = normalize_language(row.get("language") or row.get("lang"), f"{q_raw} {a_raw}")
+    raw_age = row.get("age_group") or row.get("age_tier") or row.get("audience")
+    age = normalize_age_group(str(raw_age) if raw_age is not None else None)
+    if raw_age is not None and str(raw_age).strip() and age is None:
+        raise ValueError(f"{source_name}: unrecognized age_group {raw_age!r}")
+    if age is None:
+        age = infer_age_group(
+            str(row.get("category") or ""),
+            str(row.get("intent") or ""),
+            q_raw,
+        )
+
+    note = row.get("practical_takeaway") or row.get("practical_example")
+    note_str = str(note).strip() if note is not None else None
+
+    q_clean = clean_spoken_text(q_raw, lang=lang, preserve_couplets=False)
+    a_clean = ensure_terminal_punctuation(weave_practical_note(a_raw, note_str, lang))
+    if not q_clean or not a_clean:
+        stats[f"skipped:{source_name}:empty_after_clean"] += 1
+        return []
+
+    return [
+        _make_record(
+            lang=lang,
+            age=age,
+            question=q_clean,
+            answer=a_clean,
+            source=source_name,
+            seed_kural=None,
+            status=status,
+            intent=str(row.get("intent") or ""),
+        )
+    ]
+
+
+def load_json_datasets(
+    dataset_files: list[Path],
+    *,
+    max_per_json: int | None,
+    seed: int,
+    stats: Counter[str],
+) -> list[dict[str, Any]]:
+    """Load, stratify (if capped), map ages, and normalize prose from all JSON files."""
+    collected: list[dict[str, Any]] = []
+    for idx, path in enumerate(dataset_files):
+        raw_rows = _load_json_or_jsonl(path)
+        stats[f"raw:{path.name}"] = len(raw_rows)
+        if max_per_json is not None and max_per_json > 0:
+            raw_rows = _stratified_subsample(raw_rows, max_per_json, seed + idx * 97)
+        for row in raw_rows:
+            parsed = _parse_qa_row(row, path.name, stats)
+            collected.extend(parsed)
+            stats[f"accepted:{path.name}"] += len(parsed)
+    return collected
+
+
+def _clean_adult_reflection_ta(reflection_ta: str, meaning_solomon: str) -> str:
+    """Drop the truncated Parimelazhagar excerpt and replace with clean complete commentary."""
+    s = reflection_ta or ""
+    if _PARIMEL_TRUNC_MARKER in s:
+        head = s.split(_PARIMEL_TRUNC_MARKER, 1)[0].strip()
+        if head and head.endswith("..."):
+            head = head[:-3].strip()
+        sol = clean_spoken_text(meaning_solomon or "", lang=LANG_TAMIL, preserve_couplets=False)
+        if sol:
+            sol = ensure_terminal_punctuation(sol)
+            head = ensure_terminal_punctuation(head) if head else ""
+            return f"{head} சாலமன் பாப்பையா விளக்கம்: {sol}".strip()
+        return ensure_terminal_punctuation(head)
+    if s.rstrip().endswith("..."):
+        trimmed = s.rstrip()[:-3].rstrip()
+        last_period = trimmed.rfind(".")
+        if last_period > 30:
+            return trimmed[: last_period + 1]
+    return ensure_terminal_punctuation(s)
+
+
+def _first_sentences(text: str, max_sentences: int = 2) -> str:
+    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", text.strip()) if p.strip()]
+    if not parts:
+        return text.strip()
+    return " ".join(parts[:max_sentences])
+
+
+def load_sqlite_kural_records(db_path: Path, stats: Counter[str]) -> list[dict[str, Any]]:
+    """Generate Kids/Youth/Adult Tamil & English training rows from read-only thirukkural.db."""
+    if not db_path.exists():
+        raise FileNotFoundError(f"SQLite corpus not found: {db_path}")
+
+    uri = f"file:{db_path.resolve()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        rows = conn.execute(
+            """
+            SELECT
+                k.number,
+                k.line1_ta,
+                k.line2_ta,
+                k.meaning_mu_va,
+                k.meaning_solomon,
+                k.translation_en,
+                k.explanation_en,
+                COALESCE(a.name_ta, '') AS adhikaram_ta,
+                COALESCE(a.name_en, '') AS adhikaram_en,
+                COALESCE(c.simple_meaning_ta, '') AS simple_meaning_ta,
+                COALESCE(c.simple_meaning_en, '') AS simple_meaning_en,
+                COALESCE(c.kutty_story_ta, '') AS kutty_story_ta,
+                COALESCE(c.kutty_story_en, '') AS kutty_story_en,
+                COALESCE(c.moral_ta, '') AS moral_ta,
+                COALESCE(c.moral_en, '') AS moral_en,
+                COALESCE(y.analysis_ta, '') AS analysis_ta,
+                COALESCE(y.analysis_en, '') AS analysis_en,
+                COALESCE(y.action_tip_ta, '') AS action_tip_ta,
+                COALESCE(y.action_tip_en, '') AS action_tip_en,
+                COALESCE(ad.reflection_ta, '') AS reflection_ta,
+                COALESCE(ad.reflection_en, '') AS reflection_en
+            FROM kurals k
+            LEFT JOIN adhikarams a ON a.id = k.adhikaram_id
+            LEFT JOIN kural_child c ON c.kural_number = k.number
+            LEFT JOIN kural_youth y ON y.kural_number = k.number
+            LEFT JOIN kural_adult ad ON ad.kural_number = k.number
+            ORDER BY k.number ASC
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+
+    q_templates_ta_kids = (
+        "குறள் {n} பற்றி சிறுவர்களுக்கான கதையுடன் சொல்லு.",
+        "திருக்குறள் {n}-ஐ எளிய கதையாக விளக்கு.",
+        "'{adh_ta}' அதிகாரத்தில் வரும் குறள் {n} என்ன சொல்கிறது?",
+    )
+    q_templates_en_kids = (
+        "Tell me Kural {n} with a simple story for kids.",
+        "Explain Thirukkural {n} in an easy story.",
+        "What lesson does Kural {n} from {adh_en} teach children?",
+    )
+    q_templates_ta_youth = (
+        "மாணவர்களுக்கும் இளைஞர்களுக்கும் குறள் {n} தரும் வாழ்க்கைப் பாடம் என்ன?",
+        "திருக்குறள் {n} மற்றும் அதன் நடைமுறைப் பொருளைக் கூறுங்கள்.",
+        "'{adh_ta}' குறள் {n}-ஐ இன்று எப்படிப் பின்பற்றலாம்?",
+    )
+    q_templates_en_youth = (
+        "What does Kural {n} teach students and young adults?",
+        "Explain Thirukkural {n} and how to apply it daily.",
+        "How is Kural {n} from {adh_en} useful for youth today?",
+    )
+    q_templates_ta_adult = (
+        "திருக்குறள் {n}-இன் ஆழமான பொருளும் தத்துவமும் என்ன?",
+        "'{adh_ta}' அதிகாரம் குறள் {n} உரையுடன் விளக்குங்கள்.",
+        "குறள் {n} கூறும் அறநெறிச் சிந்தனையைத் தெளிவுபடுத்துக.",
+    )
+    q_templates_en_adult = (
+        "Explain the deeper philosophy of Thirukkural {n}.",
+        "Share Kural {n} from {adh_en} with its ethical reflection.",
+        "What timeless insight does Kural {n} offer adult readers?",
+    )
+
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        (
+            num,
+            line1_ta,
+            line2_ta,
+            meaning_mu_va,
+            meaning_solomon,
+            translation_en,
+            explanation_en,
+            adh_ta,
+            adh_en,
+            simple_ta,
+            simple_en,
+            story_ta,
+            story_en,
+            moral_ta,
+            moral_en,
+            analysis_ta,
+            analysis_en,
+            action_ta,
+            action_en,
+            reflection_ta,
+            reflection_en,
+        ) = row
+
+        n = int(num)
+        couplet_ta = ensure_terminal_punctuation(f"{line1_ta.strip()}\n{line2_ta.strip()}")
+
+        # Tamil Kids
+        q_tk = q_templates_ta_kids[n % 3].format(n=n, adh_ta=adh_ta)
+        story_ta_short = _first_sentences(clean_spoken_text(story_ta, lang=LANG_TAMIL, preserve_couplets=False), 2)
+        moral_ta_clean = clean_spoken_text(moral_ta, lang=LANG_TAMIL, preserve_couplets=False)
+        simple_ta_clean = clean_spoken_text(simple_ta, lang=LANG_TAMIL, preserve_couplets=False)
+        a_tk = (
+            f"குறள் {n}:\n{couplet_ta}\n"
+            f"{ensure_terminal_punctuation(simple_ta_clean)} "
+            f"{ensure_terminal_punctuation(story_ta_short)} "
+            f"{ensure_terminal_punctuation(moral_ta_clean)}"
+        ).strip()
+        out.append(
+            _make_record(
+                lang=LANG_TAMIL,
+                age=AGE_KIDS,
+                question=q_tk,
+                answer=a_tk,
+                source="sqlite_db",
+                seed_kural=n,
+                intent="db_kural_story",
+            )
+        )
+
+        # English Kids
+        q_ek = q_templates_en_kids[n % 3].format(n=n, adh_en=adh_en)
+        story_en_short = _first_sentences(clean_spoken_text(story_en, lang=LANG_ENGLISH, preserve_couplets=False), 2)
+        moral_en_clean = clean_spoken_text(moral_en, lang=LANG_ENGLISH, preserve_couplets=False)
+        simple_en_clean = clean_spoken_text(simple_en, lang=LANG_ENGLISH, preserve_couplets=False)
+        a_ek = (
+            f"Kural {n} from {adh_en} teaches: {ensure_terminal_punctuation(simple_en_clean)} "
+            f"{ensure_terminal_punctuation(story_en_short)} "
+            f"{ensure_terminal_punctuation(moral_en_clean)}"
+        ).strip()
+        out.append(
+            _make_record(
+                lang=LANG_ENGLISH,
+                age=AGE_KIDS,
+                question=q_ek,
+                answer=a_ek,
+                source="sqlite_db",
+                seed_kural=n,
+                intent="db_kural_story",
+            )
+        )
+
+        # Tamil Youth
+        q_ty = q_templates_ta_youth[n % 3].format(n=n, adh_ta=adh_ta)
+        mu_va_clean = clean_spoken_text(meaning_mu_va, lang=LANG_TAMIL, preserve_couplets=False)
+        action_ta_clean = clean_spoken_text(action_ta, lang=LANG_TAMIL, preserve_couplets=False)
+        analysis_ta_short = _first_sentences(clean_spoken_text(analysis_ta, lang=LANG_TAMIL, preserve_couplets=False), 2)
+        a_ty = (
+            f"குறள் {n}:\n{couplet_ta}\n"
+            f"பொருள்: {ensure_terminal_punctuation(mu_va_clean)} "
+            f"{ensure_terminal_punctuation(analysis_ta_short)} "
+            f"{ensure_terminal_punctuation(action_ta_clean)}"
+        ).strip()
+        out.append(
+            _make_record(
+                lang=LANG_TAMIL,
+                age=AGE_YOUTH,
+                question=q_ty,
+                answer=a_ty,
+                source="sqlite_db",
+                seed_kural=n,
+                intent="db_kural_youth",
+            )
+        )
+
+        # English Youth
+        q_ey = q_templates_en_youth[n % 3].format(n=n, adh_en=adh_en)
+        trans_en_clean = clean_spoken_text(translation_en, lang=LANG_ENGLISH, preserve_couplets=False)
+        analysis_en_short = _first_sentences(clean_spoken_text(analysis_en, lang=LANG_ENGLISH, preserve_couplets=False), 2)
+        action_en_clean = clean_spoken_text(action_en, lang=LANG_ENGLISH, preserve_couplets=False)
+        a_ey = (
+            f"Kural {n} translates as: {ensure_terminal_punctuation(trans_en_clean)} "
+            f"{ensure_terminal_punctuation(analysis_en_short)} "
+            f"{ensure_terminal_punctuation(action_en_clean)}"
+        ).strip()
+        out.append(
+            _make_record(
+                lang=LANG_ENGLISH,
+                age=AGE_YOUTH,
+                question=q_ey,
+                answer=a_ey,
+                source="sqlite_db",
+                seed_kural=n,
+                intent="db_kural_youth",
+            )
+        )
+
+        # Tamil Adult (uses cleaned non-truncated commentary)
+        q_ta = q_templates_ta_adult[n % 3].format(n=n, adh_ta=adh_ta)
+        refl_ta_clean = clean_spoken_text(
+            _clean_adult_reflection_ta(reflection_ta, meaning_solomon),
+            lang=LANG_TAMIL,
+            preserve_couplets=False,
+        )
+        a_ta = (
+            f"குறள் {n}:\n{couplet_ta}\n"
+            f"{ensure_terminal_punctuation(refl_ta_clean)}"
+        ).strip()
+        out.append(
+            _make_record(
+                lang=LANG_TAMIL,
+                age=AGE_ADULT,
+                question=q_ta,
+                answer=a_ta,
+                source="sqlite_db",
+                seed_kural=n,
+                intent="db_kural_adult",
+            )
+        )
+
+        # English Adult
+        q_ea = q_templates_en_adult[n % 3].format(n=n, adh_en=adh_en)
+        expl_en_clean = clean_spoken_text(explanation_en, lang=LANG_ENGLISH, preserve_couplets=False)
+        refl_en_clean = clean_spoken_text(reflection_en, lang=LANG_ENGLISH, preserve_couplets=False)
+        a_ea = (
+            f"{ensure_terminal_punctuation(refl_en_clean)} "
+            f"In summary: {ensure_terminal_punctuation(expl_en_clean)}"
+        ).strip()
+        out.append(
+            _make_record(
+                lang=LANG_ENGLISH,
+                age=AGE_ADULT,
+                question=q_ea,
+                answer=a_ea,
+                source="sqlite_db",
+                seed_kural=n,
+                intent="db_kural_adult",
+            )
+        )
+
+    stats["accepted:sqlite_db"] = len(out)
+    return out
+
+
+def load_knowledge_base_records(kb_path: Path, stats: Counter[str]) -> list[dict[str, Any]]:
+    """Load bilingual Thirukkural heritage & biography facts from seed_data/knowledge_base.json."""
+    if not kb_path.exists():
+        raise FileNotFoundError(f"knowledge_base.json not found: {kb_path}")
+
+    entries = _load_json_or_jsonl(kb_path)
+    out: list[dict[str, Any]] = []
+    for idx, entry in enumerate(entries):
+        cat = str(entry.get("category") or "knowledge_base")
+        ages = (AGE_KIDS, AGE_YOUTH, AGE_ADULT) if cat == "biography" else (AGE_YOUTH if idx % 2 == 0 else AGE_ADULT,)
+        for age in ages:
+            for lang_code, qk, ak in (
+                (LANG_TAMIL, "question_ta", "answer_ta"),
+                (LANG_ENGLISH, "question_en", "answer_en"),
+            ):
+                q = clean_spoken_text(str(entry.get(qk) or ""), lang=lang_code, preserve_couplets=False)
+                a = ensure_terminal_punctuation(
+                    clean_spoken_text(str(entry.get(ak) or ""), lang=lang_code, preserve_couplets=True)
+                )
+                if q and a:
+                    out.append(
+                        _make_record(
+                            lang=lang_code,
+                            age=age,
+                            question=q,
+                            answer=a,
+                            source="knowledge_base",
+                            seed_kural=None,
+                            intent=cat,
+                        )
+                    )
+    stats["accepted:knowledge_base"] = len(out)
+    return out
+
+
+def build_unified_dataset(
+    *,
+    datasets_dir: Path | None,
+    extra_qa_json: list[Path],
+    db_path: Path | None,
+    kb_path: Path | None,
+    out_dir: Path,
+    max_per_json: int | None = None,
+    db_upsample: int = 2,
+    kb_upsample: int = 3,
+    val_ratio: float = 0.02,
+    seed: int = 42,
+    include_boundary: bool = True,
+) -> dict[str, Any]:
+    """Build deduplicated, leak-free train.jsonl, val.jsonl, and dataset_stats.json."""
+    stats: Counter[str] = Counter()
+    all_records: list[dict[str, Any]] = []
+
+    dataset_files: list[Path] = []
+    if datasets_dir is not None and datasets_dir.exists():
+        discovered = sorted(
+            [
+                p
+                for p in datasets_dir.iterdir()
+                if p.is_file() and p.suffix.casefold() in (".json", ".jsonl")
+            ],
+            key=lambda p: p.name,
+        )
+        dataset_files.extend(discovered)
+
+    seen_paths = {p.resolve() for p in dataset_files}
+    for extra in extra_qa_json:
+        resolved = extra.resolve()
+        if not resolved.exists():
+            raise FileNotFoundError(f"--extra-qa-json file not found: {extra}")
+        if resolved not in seen_paths:
+            dataset_files.append(extra)
+            seen_paths.add(resolved)
+
+    if dataset_files:
+        all_records.extend(
+            load_json_datasets(
+                dataset_files,
+                max_per_json=max_per_json,
+                seed=seed,
+                stats=stats,
+            )
+        )
+
+    if db_path is not None:
+        all_records.extend(load_sqlite_kural_records(db_path, stats))
+
+    if kb_path is not None:
+        all_records.extend(load_knowledge_base_records(kb_path, stats))
+
+    if include_boundary:
+        b_rows = generate_boundary_examples()
+        stats["accepted:curated_boundary"] = len(b_rows)
+        all_records.extend(b_rows)
+
+    # Global deduplication before train/val split guarantees 0% cross-split leakage
+    unique_records: list[dict[str, Any]] = []
+    seen_hashes: set[str] = set()
+    dup_count = 0
+    for rec in all_records:
+        key = _dedup_key(rec)
+        if key in seen_hashes:
+            dup_count += 1
+            continue
+        seen_hashes.add(key)
+        unique_records.append(rec)
+
+    # Stratified split across (source, language, age_group)
+    buckets: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for rec in unique_records:
+        m = rec["meta"]
+        src_bucket = "sqlite_db" if m["source"] == "sqlite_db" else (
+            "knowledge_base" if m["source"] == "knowledge_base" else "qa"
+        )
+        buckets[(src_bucket, m["language"], m["age_group"])].append(rec)
+
+    rng = random.Random(seed)
+    train_base: list[dict[str, Any]] = []
+    val_rows: list[dict[str, Any]] = []
+
+    for bkey in sorted(buckets.keys()):
+        bucket = buckets[bkey]
+        rng.shuffle(bucket)
+        if val_ratio <= 0.0 or len(bucket) < 2:
+            val_n = 0
+        else:
+            val_n = int(round(len(bucket) * val_ratio))
+            if val_n == 0 and len(bucket) >= 10:
+                val_n = 1
+            val_n = min(val_n, len(bucket) - 1)
+        val_rows.extend(bucket[:val_n])
+        train_base.extend(bucket[val_n:])
+
+    # Upsample ONLY train_base (never val_rows!) so Kids/DB/KB remain strong against 100K+ QA
+    train_rows: list[dict[str, Any]] = []
+    for rec in train_base:
+        src = rec["meta"]["source"]
+        if src == "sqlite_db":
+            copies = max(1, db_upsample)
+        elif src == "knowledge_base":
+            copies = max(1, kb_upsample)
+        else:
+            copies = 1
+        train_rows.extend([rec] * copies)
+
+    rng.shuffle(train_rows)
+    rng.shuffle(val_rows)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    train_path = out_dir / "train.jsonl"
+    val_path = out_dir / "val.jsonl"
+    stats_path = out_dir / "dataset_stats.json"
+
+    with train_path.open("w", encoding="utf-8") as tf:
+        for r in train_rows:
+            tf.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    with val_path.open("w", encoding="utf-8") as vf:
+        for r in val_rows:
+            vf.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    by_lang = Counter(r["meta"]["language"] for r in train_rows)
+    by_age = Counter(r["meta"]["age_group"] for r in train_rows)
+    by_source = Counter(r["meta"]["source"] for r in train_rows)
+    by_status = Counter(r["meta"]["status"] for r in train_rows)
+
+    val_by_lang = Counter(r["meta"]["language"] for r in val_rows)
+    val_by_age = Counter(r["meta"]["age_group"] for r in val_rows)
+
+    summary = {
+        "input_files": [str(p) for p in dataset_files],
+        "db_path": str(db_path) if db_path else None,
+        "kb_path": str(kb_path) if kb_path else None,
+        "max_per_json": max_per_json,
+        "db_upsample_train": db_upsample,
+        "kb_upsample_train": kb_upsample,
+        "val_ratio": val_ratio,
+        "seed": seed,
+        "total_collected_before_dedup": len(all_records),
+        "duplicates_removed": dup_count,
+        "unique_records": len(unique_records),
+        "train_base_unique": len(train_base),
+        "train_rows_final": len(train_rows),
+        "val_rows_final": len(val_rows),
+        "recommended_epochs": 1 if len(train_rows) >= 50_000 else 2,
+        "train_by_language": dict(sorted(by_lang.items())),
+        "train_by_age_group": dict(sorted(by_age.items())),
+        "train_by_source": dict(sorted(by_source.items())),
+        "train_by_status": dict(sorted(by_status.items())),
+        "val_by_language": dict(sorted(val_by_lang.items())),
+        "val_by_age_group": dict(sorted(val_by_age.items())),
+        "ingestion_counters": dict(sorted(stats.items())),
+    }
+
+    with stats_path.open("w", encoding="utf-8") as sf:
+        json.dump(summary, sf, indent=2, ensure_ascii=False)
+
+    return summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Build unified bilingual Qwen3.5 fine-tuning JSONL for Raspi Thiruvalluvar."
+    )
+    parser.add_argument(
+        "--datasets-dir",
+        type=Path,
+        default=DEFAULT_DATASETS_DIR,
+        help="Directory containing training *.json / *.jsonl files (default: training_datasets/)",
+    )
+    parser.add_argument(
+        "--extra-qa-json",
+        action="append",
+        type=Path,
+        default=[],
+        help="Additional QA JSON/JSONL file(s) to merge (repeatable)",
+    )
+    parser.add_argument(
+        "--db-path",
+        type=Path,
+        default=DEFAULT_DB_PATH,
+        help="Read-only Thirukkural SQLite corpus (default: data/thirukkural.db)",
+    )
+    parser.add_argument(
+        "--kb-path",
+        type=Path,
+        default=DEFAULT_KB_PATH,
+        help="Knowledge base JSON file (default: seed_data/knowledge_base.json)",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=DEFAULT_OUT_DIR,
+        help="Output directory for train.jsonl, val.jsonl, dataset_stats.json",
+    )
+    mode_grp = parser.add_mutually_exclusive_group()
+    mode_grp.add_argument(
+        "--full",
+        action="store_true",
+        help="Ingest 100%% of rows from all discovered JSON files (default)",
+    )
+    mode_grp.add_argument(
+        "--max-per-json",
+        type=int,
+        default=None,
+        help="Stratified cap per JSON file for fast smoke runs (e.g. 500)",
+    )
+    parser.add_argument("--db-upsample", type=int, default=2, help="Train upsample factor for sqlite_db rows")
+    parser.add_argument("--kb-upsample", type=int, default=3, help="Train upsample factor for knowledge_base rows")
+    parser.add_argument("--val-ratio", type=float, default=0.02, help="Validation split fraction (default: 0.02)")
+    parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed")
+    parser.add_argument("--skip-db", action="store_true", help="Skip data/thirukkural.db ingestion")
+    parser.add_argument("--skip-kb", action="store_true", help="Skip seed_data/knowledge_base.json ingestion")
+    parser.add_argument("--no-boundary", action="store_true", help="Skip curated boundary examples")
+
+    args = parser.parse_args(argv)
+    max_per = None if args.full else args.max_per_json
+
+    summary = build_unified_dataset(
+        datasets_dir=args.datasets_dir,
+        extra_qa_json=args.extra_qa_json,
+        db_path=None if args.skip_db else args.db_path,
+        kb_path=None if args.skip_kb else args.kb_path,
+        out_dir=args.out_dir,
+        max_per_json=max_per,
+        db_upsample=args.db_upsample,
+        kb_upsample=args.kb_upsample,
+        val_ratio=args.val_ratio,
+        seed=args.seed,
+        include_boundary=not args.no_boundary,
+    )
+
+    print(
+        f"[build_dataset] train={summary['train_rows_final']} "
+        f"val={summary['val_rows_final']} "
+        f"(unique={summary['unique_records']}, dups_removed={summary['duplicates_removed']}, "
+        f"recommended_epochs={summary['recommended_epochs']})"
+    )
+    print(f"[build_dataset] train_by_language={summary['train_by_language']}")
+    print(f"[build_dataset] train_by_age_group={summary['train_by_age_group']}")
+    print(f"[build_dataset] wrote {args.out_dir / 'train.jsonl'} & {args.out_dir / 'val.jsonl'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

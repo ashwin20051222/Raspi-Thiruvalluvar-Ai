@@ -51,9 +51,14 @@ pub fn normalize_spoken_text(raw: &str, lang: Language) -> String {
         return String::new();
     }
     let expanded_scholars = expand_scholar_abbreviations(&nfc, lang);
+    let expanded_terms = if lang == Language::Tamil {
+        transliterate_tamil_acronyms_and_terms(&expanded_scholars)
+    } else {
+        expanded_scholars
+    };
 
-    let chars: Vec<char> = expanded_scholars.chars().collect();
-    let mut pre = String::with_capacity(expanded_scholars.len());
+    let chars: Vec<char> = expanded_terms.chars().collect();
+    let mut pre = String::with_capacity(expanded_terms.len());
     let mut idx = 0usize;
 
     while idx < chars.len() {
@@ -145,6 +150,74 @@ fn expand_scholar_abbreviations(input: &str, lang: Language) -> String {
             replace_abbrev_with_space(&s, "Dr.", "Doctor")
         }
     }
+}
+
+fn transliterate_tamil_acronyms_and_terms(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 32);
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() {
+            let mut end = i + 1;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphabetic()
+                    || (bytes[end] == b'-'
+                        && end + 1 < bytes.len()
+                        && bytes[end + 1].is_ascii_alphabetic()))
+            {
+                end += 1;
+            }
+            let word = &input[i..end];
+            let lower = word.to_ascii_lowercase();
+
+            if lower == "raspberry" {
+                let mut ws_end = end;
+                while ws_end < bytes.len() && bytes[ws_end].is_ascii_whitespace() {
+                    ws_end += 1;
+                }
+                if ws_end + 2 <= bytes.len()
+                    && input[ws_end..ws_end + 2].eq_ignore_ascii_case("pi")
+                    && (ws_end + 2 == bytes.len() || !bytes[ws_end + 2].is_ascii_alphanumeric())
+                {
+                    out.push_str("ராஸ்பெர்ரி பை");
+                    i = ws_end + 2;
+                    continue;
+                }
+            }
+
+            let repl = match lower.as_str() {
+                "ai" => Some("ஏஐ"),
+                "ui" => Some("யூஐ"),
+                "tts" => Some("டிடிஎஸ்"),
+                "stt" => Some("எஸ்டிடி"),
+                "llm" => Some("எல்எல்எம்"),
+                "wi-fi" | "wifi" => Some("வைஃபை"),
+                "pdf" => Some("பிடிஎஃப்"),
+                "usb" => Some("யூஎஸ்பி"),
+                "gpio" => Some("ஜிபிஐஓ"),
+                "led" => Some("எல்இடி"),
+                "raspi" => Some("ராஸ்பி"),
+                "thiruvalluvar" => Some("திருவள்ளுவர்"),
+                "thirukkural" | "thirukural" => Some("திருக்குறள்"),
+                "kural" => Some("குறள்"),
+                _ => None,
+            };
+            if let Some(ta) = repl {
+                out.push_str(ta);
+            } else {
+                out.push_str(word);
+            }
+            i = end;
+        } else {
+            let Some(ch) = input[i..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 fn replace_abbrev_with_space(input: &str, pattern: &str, replacement: &str) -> String {
@@ -2034,12 +2107,57 @@ fn try_synthesize_piper(
 }
 
 /// Filter and normalize text for direct character-level VITS models (such as `vits-mms-tam`).
+///
+/// - Preserves Aytham `'ஃ'` natively when supported in `valid_chars`, or expands it to the
+///   clear fricative transition `'ஹ்'` when `'ஃ'` is absent from `tokens.txt`.
+/// - Expands `'ஔ'` to `'ஒள'` when `'ஔ'` is absent.
+/// - Drops unsupported ASCII alphabetic runs cleanly as whole words so an English word like
+///   `"app"` never degrades into a stray `'a'` artifact when only `'a'` exists in `tokens.txt`.
 fn prepare_direct_vits_text(sentence: &str, valid_chars: &HashSet<char>) -> String {
     let nfc = normalize_nfc_trimmed(sentence);
+    let chars: Vec<char> = nfc.chars().collect();
     let mut out = String::with_capacity(nfc.len());
     let mut prev_space = true;
+    let mut i = 0usize;
 
-    for ch in nfc.chars() {
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_ascii_alphabetic() {
+            let mut end = i + 1;
+            while end < chars.len() && chars[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+            if !valid_chars.is_empty() {
+                let all_supported = chars[i..end].iter().all(|&c| {
+                    valid_chars.contains(&c) || valid_chars.contains(&c.to_ascii_lowercase())
+                });
+                if !all_supported {
+                    i = end;
+                    continue;
+                }
+            }
+            for &c in &chars[i..end] {
+                let mapped = if !valid_chars.is_empty() && !valid_chars.contains(&c) {
+                    c.to_ascii_lowercase()
+                } else {
+                    c
+                };
+                out.push(mapped);
+                prev_space = false;
+            }
+            i = end;
+            continue;
+        }
+        if ch == 'ஃ' && !valid_chars.is_empty() && !valid_chars.contains(&'ஃ') {
+            for repl in ['ஹ', '்'] {
+                if valid_chars.contains(&repl) {
+                    out.push(repl);
+                    prev_space = false;
+                }
+            }
+            i += 1;
+            continue;
+        }
         if ch == 'ஔ' && !valid_chars.is_empty() && !valid_chars.contains(&'ஔ') {
             for repl in ['ஒ', 'ள'] {
                 if valid_chars.contains(&repl) {
@@ -2047,6 +2165,7 @@ fn prepare_direct_vits_text(sentence: &str, valid_chars: &HashSet<char>) -> Stri
                     prev_space = false;
                 }
             }
+            i += 1;
             continue;
         }
         if ch.is_whitespace() {
@@ -2054,20 +2173,14 @@ fn prepare_direct_vits_text(sentence: &str, valid_chars: &HashSet<char>) -> Stri
                 out.push(' ');
                 prev_space = true;
             }
+            i += 1;
             continue;
         }
-        let mapped = if !valid_chars.is_empty() && !valid_chars.contains(&ch) {
-            let lower = ch.to_ascii_lowercase();
-            if lower != ch && valid_chars.contains(&lower) {
-                lower
-            } else {
-                continue;
-            }
-        } else {
-            ch
-        };
-        out.push(mapped);
-        prev_space = false;
+        if valid_chars.is_empty() || valid_chars.contains(&ch) {
+            out.push(ch);
+            prev_space = false;
+        }
+        i += 1;
     }
 
     out.trim().to_string()
@@ -4213,5 +4326,25 @@ mod tests {
         assert_eq!(norm, "குறள் நானூற்று இருபத்து மூன்று: கொடு!");
         let sentences = split_tts_sentences("முதல் வாக்கியம்.\nஇரண்டாம் வாக்கியம்!");
         assert_eq!(sentences, vec!["முதல் வாக்கியம்.", "இரண்டாம் வாக்கியம்!"]);
+
+        // Aytham ('ஃ') expands phonetically to 'ஹ்' when absent from tokens.txt, stays native when present,
+        // acronyms/terms transliterate in Tamil mode, and unsupported Latin words never leave stray 'a'.
+        let mms_valid: HashSet<char> = ['அ', 'த', 'ு', 'இ', 'எ', 'க', 'ஹ', '்', 'ப', '்', ' ', 'a']
+            .into_iter()
+            .collect();
+        assert_eq!(
+            prepare_direct_vits_text("அஃது இஃது எஃகு app.", &mms_valid),
+            "அஹ்து இஹ்து எஹ்கு"
+        );
+        let native_valid: HashSet<char> = ['அ', 'ஃ', 'த', 'ு', ' '].into_iter().collect();
+        assert_eq!(prepare_direct_vits_text("அஃது", &native_valid), "அஃது");
+
+        let mixed = normalize_spoken_text(
+            "திருவள்ளுவர் AI மற்றும் Wi-Fi வழியாக UI தருகிறது.",
+            Language::Tamil,
+        );
+        assert!(mixed.contains("ஏஐ"));
+        assert!(mixed.contains("வைஃபை"));
+        assert!(mixed.contains("யூஐ"));
     }
 }

@@ -53,14 +53,14 @@ llm_model_name = "Qwen3.5-2B-Q4_K_M"
 llm_auto_spawn = true
 llm_threads = 4
 llm_ctx_size = 2048
-llm_max_tokens = 256
+llm_max_tokens = 384
 llm_temperature = 0.4
 llm_timeout_ms = 30000
 llm_first_token_timeout_ms = 12000
 
 [ui]
 viewport_mode = "desktop"
-toast_duration_ms = 1800
+toast_duration_ms = 4500
 
 [telemetry]
 trace_enabled = true

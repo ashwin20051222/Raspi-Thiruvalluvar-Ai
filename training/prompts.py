@@ -60,7 +60,10 @@ _AGE_ALIASES: dict[str, str] = {
     "பெரியவர்கள்": AGE_ADULT,
     "பெரியோர்": AGE_ADULT,
     "வயது வந்தோர்": AGE_ADULT,
+    "மூத்தோர்": AGE_ADULT,
 }
+
+_UNSPECIFIED_AGE_LABELS = frozenset({"everyone", "all", "general", "any", "அனைவரும்"})
 
 _YOUTH_KEYWORDS = (
     "student",
@@ -120,11 +123,11 @@ def build_system_prompt(lang: str, age: str, seed_kural: int | None = None) -> s
     """Return the exact system prompt used by `crates/kural-ai/src/llm.rs`."""
     if lang == LANG_TAMIL:
         if age == AGE_KIDS:
-            audience = "சிறுவருக்கு எளிய, இனிய கதை நடையில்"
+            audience = "சிறுவருக்கு எளிய, இனிய கொடுந்தமிழ் கதை நடையில்"
         elif age == AGE_YOUTH:
-            audience = "மாணவர் மற்றும் இளைஞருக்கு நடைமுறை வாழ்க்கை உதாரணத்துடன்"
+            audience = "மாணவர் மற்றும் இளைஞருக்கு நடைமுறை வாழ்க்கை உதாரணத்துடன் எளிய கொடுந்தமிழில்"
         elif age == AGE_ADULT:
-            audience = "பெரியோருக்கும் அறிஞருக்கும் ஆழமான திருக்குறள் பொருளுடன்"
+            audience = "பெரியோருக்கும் அறிஞருக்கும் ஆழமான, தெளிவான கொடுந்தமிழ் விளக்கத்துடன்"
         else:
             raise ValueError(f"Unsupported age group: {age!r}")
 
@@ -155,11 +158,21 @@ def build_system_prompt(lang: str, age: str, seed_kural: int | None = None) -> s
     raise ValueError(f"Unsupported language: {lang!r}")
 
 
+def is_unspecified_age_label(raw: str | None) -> bool:
+    """Return True when an age label means general audience ('Everyone' / 'அனைவரும்')."""
+    if not raw:
+        return True
+    cleaned = re.sub(r"\s+", " ", raw.strip()).casefold()
+    return not cleaned or cleaned in _UNSPECIFIED_AGE_LABELS
+
+
 def normalize_age_group(raw: str | None) -> str | None:
     """Map English or Tamil age labels (Kids / Teenagers / Adults) to Kids | Youth | Adult."""
     if not raw:
         return None
     cleaned = re.sub(r"\s+", " ", raw.strip()).casefold()
+    if cleaned in _UNSPECIFIED_AGE_LABELS:
+        return None
     if cleaned in _AGE_ALIASES:
         return _AGE_ALIASES[cleaned]
     if "kid" in cleaned or "child" in cleaned or "குழந்தை" in cleaned or "சிறுவ" in cleaned:

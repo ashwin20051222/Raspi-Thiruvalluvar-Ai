@@ -38,7 +38,7 @@ pub const APP_NAME: &str = "Raspi Thiruvalluvar";
 pub const APP_BINARY_NAME: &str = "raspi-thiruvalluvar";
 
 const USAGE_TEXT: &str = "\
-Usage: raspi-thiruvalluvar [--config PATH] [--pi-preview | --pi7-preview | --pi7-hd-preview | --kiosk] [--verify-layout] [--e2e-port PORT] [--version] [--help]
+Usage: raspi-thiruvalluvar [--config PATH] [--pi-preview | --pi7-preview | --pi7-hd-preview | --kiosk] [--verify-layout] [--e2e-port PORT] [--calibrate-age [OPTIONS]] [--version] [--help]
 
 Options:
   --config PATH     Load configuration from PATH (also via KURAL_CONFIG env var)
@@ -48,6 +48,9 @@ Options:
   --kiosk           Borderless fullscreen kiosk mode (Raspberry Pi / cage)
   --verify-layout   Run automated headless WebKitGTK DOM geometry audit
   --e2e-port PORT   Bind loopback-only E2E test bridge on 127.0.0.1:PORT
+  --calibrate-age   Record live mic utterances (or --wav files) and print f0/F1-F3/VTL/tier
+                    probabilities, then exit (no UI). Options: --count N --expect kids|youth|adult
+                    --wav PATH --json PATH --max-secs N
   -V, --version     Print version information and exit
   -h, --help        Print this help message and exit";
 
@@ -60,6 +63,8 @@ struct CliOptions {
     kiosk: bool,
     verify_layout: bool,
     e2e_port: Option<u16>,
+    calibrate_age: bool,
+    calibrate_args: Vec<String>,
     show_help: bool,
     show_version: bool,
 }
@@ -117,7 +122,12 @@ where
     let mut it = args.into_iter();
     let _bin = it.next();
     while let Some(raw) = it.next() {
+        if opts.calibrate_age && !matches!(raw.as_ref(), "--config" | "--help" | "-h") {
+            opts.calibrate_args.push(raw.as_ref().to_string());
+            continue;
+        }
         match raw.as_ref() {
+            "--calibrate-age" => opts.calibrate_age = true,
             "--pi-preview" => opts.pi_preview = true,
             "--pi7-preview" => opts.pi7_preview = true,
             "--pi7-hd-preview" => opts.pi7_hd_preview = true,
@@ -305,6 +315,24 @@ pub fn run_app() {
     if cli.show_version {
         println!("{APP_BINARY_NAME} {}", env!("CARGO_PKG_VERSION"));
         return;
+    }
+
+    if cli.calibrate_age {
+        let opts = match kural_backend::parse_calibration_args(&cli.calibrate_args) {
+            Ok(o) => o,
+            Err(msg) => {
+                eprintln!("{msg}\n{}", kural_backend::CALIBRATION_USAGE);
+                std::process::exit(2);
+            }
+        };
+        let config = match AppConfig::load(cli.config.as_deref()) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("Failed to load configuration: {err}");
+                std::process::exit(1);
+            }
+        };
+        std::process::exit(kural_backend::execute_calibration_cli(&config, &opts));
     }
 
     let config = match AppConfig::load(cli.config.as_deref()) {
@@ -842,6 +870,26 @@ mod tests {
 
         let pi7 = parse_cli_args(["kural-app", "--pi7-preview"]).unwrap();
         assert_eq!(effective_viewport_mode("desktop", &pi7), "pi7_preview");
+
+        let calib = parse_cli_args([
+            "raspi-thiruvalluvar",
+            "--config",
+            "c.toml",
+            "--calibrate-age",
+            "--count",
+            "5",
+            "--expect",
+            "adult",
+        ])
+        .unwrap();
+        assert!(calib.calibrate_age);
+        assert_eq!(calib.config.as_deref(), Some(Path::new("c.toml")));
+        assert_eq!(calib.calibrate_args, ["--count", "5", "--expect", "adult"]);
+        assert!(
+            !parse_cli_args(["raspi-thiruvalluvar"])
+                .unwrap()
+                .calibrate_age
+        );
         assert_eq!(AuditViewport::from_mode("pi7_preview"), AuditViewport::Pi7);
 
         let pi7_hd = parse_cli_args(["kural-app", "--pi7-hd-preview"]).unwrap();

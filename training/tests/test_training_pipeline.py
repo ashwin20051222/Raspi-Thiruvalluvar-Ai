@@ -24,6 +24,7 @@ from training.prompts import (
     LANG_TAMIL,
     build_system_prompt,
     infer_age_group,
+    is_unspecified_age_label,
     normalize_age_group,
     normalize_language,
 )
@@ -41,9 +42,9 @@ def test_system_prompt_matches_rust_llm_rs_exactly() -> None:
 
     # Verify the core literal strings inside Rust source match Python outputs
     expected_snippets = [
-        "சிறுவருக்கு எளிய, இனிய கதை நடையில்",
-        "மாணவர் மற்றும் இளைஞருக்கு நடைமுறை வாழ்க்கை உதாரணத்துடன்",
-        "பெரியோருக்கும் அறிஞருக்கும் ஆழமான திருக்குறள் பொருளுடன்",
+        "சிறுவருக்கு எளிய, இனிய கொடுந்தமிழ் கதை நடையில்",
+        "மாணவர் மற்றும் இளைஞருக்கு நடைமுறை வாழ்க்கை உதாரணத்துடன் எளிய கொடுந்தமிழில்",
+        "பெரியோருக்கும் அறிஞருக்கும் ஆழமான, தெளிவான கொடுந்தமிழ் விளக்கத்துடன்",
         "2 முதல் 4 தெளிவான தமிழ் வாக்கியங்களில் பதில் கூறுங்கள். புள்ளிகள், நட்சத்திரங்கள், ஈமோஜி தவிர்த்து இயல்பான பேச்சு நடையில் எழுதுங்கள்.",
         "a child using simple, warm storytelling",
         "a student or young adult with practical clarity",
@@ -57,14 +58,14 @@ def test_system_prompt_matches_rust_llm_rs_exactly() -> None:
     # Verify exact prompt formatting across all combinations
     ta_kids = build_system_prompt(LANG_TAMIL, AGE_KIDS, None)
     assert ta_kids == (
-        "நீங்கள் திருவள்ளுவர் AI. சிறுவருக்கு எளிய, இனிய கதை நடையில் 2 முதல் 4 தெளிவான தமிழ் "
+        "நீங்கள் திருவள்ளுவர் AI. சிறுவருக்கு எளிய, இனிய கொடுந்தமிழ் கதை நடையில் 2 முதல் 4 தெளிவான தமிழ் "
         "வாக்கியங்களில் பதில் கூறுங்கள். புள்ளிகள், நட்சத்திரங்கள், ஈமோஜி தவிர்த்து "
         "இயல்பான பேச்சு நடையில் எழுதுங்கள்."
     )
     ta_adult_391 = build_system_prompt(LANG_TAMIL, AGE_ADULT, 391)
     assert ta_adult_391 == (
-        "நீங்கள் திருவள்ளுவர் AI. குறள் 391 குறித்து பெரியோருக்கும் அறிஞருக்கும் ஆழமான திருக்குறள் "
-        "பொருளுடன் 2 முதல் 4 தெளிவான தமிழ் வாக்கியங்களில் பதில் கூறுங்கள். புள்ளிகள், நட்சத்திரங்கள், "
+        "நீங்கள் திருவள்ளுவர் AI. குறள் 391 குறித்து பெரியோருக்கும் அறிஞருக்கும் ஆழமான, தெளிவான கொடுந்தமிழ் "
+        "விளக்கத்துடன் 2 முதல் 4 தெளிவான தமிழ் வாக்கியங்களில் பதில் கூறுங்கள். புள்ளிகள், நட்சத்திரங்கள், "
         "ஈமோஜி தவிர்த்து இயல்பான பேச்சு நடையில் எழுதுங்கள்."
     )
     en_youth = build_system_prompt(LANG_ENGLISH, AGE_YOUTH, None)
@@ -93,6 +94,12 @@ def test_age_group_and_language_mapping() -> None:
     assert normalize_age_group("பதின்ம வயதினர்") == AGE_YOUTH
     assert normalize_age_group("இளைஞர்கள்") == AGE_YOUTH
     assert normalize_age_group("பெரியவர்கள்") == AGE_ADULT
+    assert normalize_age_group("மூத்தோர்") == AGE_ADULT
+    assert normalize_age_group("Everyone") is None
+    assert normalize_age_group("அனைவரும்") is None
+    assert is_unspecified_age_label("Everyone") is True
+    assert is_unspecified_age_label("அனைவரும்") is True
+    assert is_unspecified_age_label("Kids") is False
     assert normalize_age_group("") is None
 
     assert infer_age_group("Education", "student_study", "How to focus?") == AGE_YOUTH
@@ -272,8 +279,172 @@ def test_colab_notebook_valid_ast_and_locked_flags() -> None:
         "drive.mount",
         "resume_from_checkpoint",
         "HF_PUSH_ENABLED = False",
+        'RUN_VERSION = "v2"',
+        "dataset_bundle*.zip",
+        "strip_think_tags",
+        'getattr(tokenizer, "tokenizer", tokenizer)',
+        "gguf_staging_gguf",
+        "mmproj",
+        "SHA256SUMS",
     ):
         assert required in full_code, f"Missing required token in Colab notebook: {required}"
+
+
+def test_v2_nested_and_multiturn_ingestion_filters_rejected_and_tanglish(tmp_path: Path) -> None:
+    import zipfile
+
+    ds_dir = tmp_path / "datasets"
+    ds_dir.mkdir()
+
+    # General audience ("Everyone" / "அனைவரும்") + "மூத்தோர்"
+    (ds_dir / "new_like.json").write_text(
+        json.dumps(
+            [
+                {
+                    "age_group": "Everyone",
+                    "category": "Education",
+                    "intent": "student_study",
+                    "question": "How does Kural 391 help students?",
+                    "answer": "Learn without flaws and live by what you learned.",
+                    "language": "en",
+                    "verification_status": "verified",
+                },
+                {
+                    "age_group": "மூத்தோர்",
+                    "question": "முதுமையில் அமைதி தரும் குறள் கருத்து என்ன?",
+                    "answer": "இன்சொல் பேசுவது மன அமைதியைத் தரும்.",
+                    "language": "ta",
+                    "verification_status": "verified",
+                },
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # Approved vs rejected inside thiruvalluvar_conversational_qa_v1/
+    conv_dir = ds_dir / "thiruvalluvar_conversational_qa_v1"
+    conv_dir.mkdir()
+    (conv_dir / "standalone_qa.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "record_id": "TAQA-1",
+                        "primary_intent": "kural_meaning",
+                        "question": {"text": "குறள் 1 பொருள் என்ன?", "language": "ta"},
+                        "answer": {"text": "எழுத்துகளுக்கு அகரம் போல உலகிற்கு இறைவன் முதல்.", "language": "ta"},
+                        "quality": {"status": "accepted"},
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {
+                        "record_id": "TAQA-2",
+                        "primary_intent": "kural_meaning",
+                        "question": {"text": "Bad rejected question?", "language": "en"},
+                        "answer": {"text": "Rejected answer.", "language": "en"},
+                        "quality": {"status": "rejected"},
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {
+                        "record_id": "TAQA-3",
+                        "primary_intent": "kural_meaning",
+                        "question": {"text": "Kural 2 meaning enna?", "language": "ta_latn"},
+                        "answer": {"text": "Thooya arivu vadivaaga...", "language": "ta_latn"},
+                        "quality": {"status": "accepted"},
+                    },
+                    ensure_ascii=False,
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (conv_dir / "conversations.jsonl").write_text(
+        json.dumps(
+            {
+                "conversation_id": "TACV-1",
+                "scenario_type": "pronoun_resolution",
+                "turns": [
+                    {
+                        "turn_index": 1,
+                        "speaker": "user",
+                        "message": "வாய்மை என்றால் என்ன?",
+                        "language": "ta",
+                        "expected_response": {"text": "தீமை இல்லாத சொற்களைப் பேசுவதே வாய்மையாகும்.", "language": "ta"},
+                    },
+                    {
+                        "turn_index": 2,
+                        "speaker": "user",
+                        "message": "இதற்குக் குறள் சொல்லுங்கள்?",
+                        "language": "ta",
+                        "expected_response": {"text": "வாய்மை எனப்படுவ தியாதெனின்.", "language": "ta"},
+                    },
+                ],
+                "quality": {"status": "accepted"},
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Zip source with multi-turn + duplicate of TAQA-1
+    with zipfile.ZipFile(ds_dir / "thiruvalluvar_ai.zip", "w") as zf:
+        zf.writestr(
+            "thiruvalluvar_ai/01_supervised_finetuning/combined/train.jsonl",
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "record_id": "TVAI-1",
+                            "language": "ta",
+                            "category": "kural_meaning",
+                            "messages": [
+                                {"role": "user", "content": "குறள் 1 பொருள் என்ன?"},
+                                {"role": "assistant", "content": "எழுத்துகளுக்கு அகரம் போல உலகிற்கு இறைவன் முதல்."},
+                            ],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        {
+                            "record_id": "TVAI-2",
+                            "language": "en",
+                            "category": "theme_reasoning",
+                            "messages": [
+                                {"role": "user", "content": "Why does Thirukkural value gratitude?"},
+                                {"role": "assistant", "content": "Gratitude preserves moral bonds across life."},
+                                {"role": "user", "content": "Give one more example?"},
+                                {"role": "assistant", "content": "Remembering help in adversity."},
+                            ],
+                        },
+                        ensure_ascii=False,
+                    ),
+                ]
+            )
+            + "\n",
+        )
+
+    out_dir = tmp_path / "out_v2"
+    summary = build_unified_dataset(
+        datasets_dir=ds_dir,
+        extra_qa_json=[],
+        db_path=None,
+        kb_path=None,
+        out_dir=out_dir,
+        val_ratio=0.0,
+        seed=7,
+        include_boundary=False,
+        include_v2_sources=True,
+    )
+    assert summary["ingestion_counters"]["skipped:thiruvalluvar_conversational_qa_v1/standalone_qa.jsonl:quality_rejected"] == 1
+    assert summary["ingestion_counters"]["skipped:thiruvalluvar_conversational_qa_v1/standalone_qa.jsonl:tanglish_output"] == 1
+    assert summary["duplicates_removed"] == 1
+    assert summary["unique_records"] == 5
 
 
 def test_rtx2050_dry_run_smoke_script(tmp_path: Path) -> None:

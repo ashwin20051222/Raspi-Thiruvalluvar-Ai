@@ -25,7 +25,9 @@ import random
 import re
 import sqlite3
 import sys
+import tempfile
 from typing import Any
+import zipfile
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -39,6 +41,7 @@ from training.prompts import (
     LANG_TAMIL,
     build_system_prompt,
     infer_age_group,
+    is_unspecified_age_label,
     normalize_age_group,
     normalize_language,
 )
@@ -55,6 +58,8 @@ DEFAULT_KB_PATH = REPO_ROOT / "seed_data" / "knowledge_base.json"
 DEFAULT_OUT_DIR = REPO_ROOT / "training" / "output" / "full"
 
 _SKIP_STATUSES = {"needs_verification", "rejected", "invalid", "unverified", "draft"}
+_APPROVED_QUALITY_STATUSES = {"accepted", "verified", "approved"}
+_TAMIL_SCRIPT_RE = re.compile(r"[\u0B80-\u0BFF]")
 _PARIMEL_TRUNC_MARKER = "பரிமேலழகர் உரை நுட்பம்:"
 _WS_NORM_RE = re.compile(r"\s+")
 
@@ -69,6 +74,7 @@ def _make_record(
     seed_kural: int | None = None,
     status: str = "verified",
     intent: str = "",
+    explicit_age: bool = True,
 ) -> dict[str, Any]:
     return {
         "messages": [
@@ -83,17 +89,22 @@ def _make_record(
             "seed_kural": seed_kural,
             "status": status,
             "intent": intent,
+            "_explicit_age": explicit_age,
         },
     }
 
 
-def _dedup_key(rec: dict[str, Any]) -> str:
+def _exact_and_content_keys(rec: dict[str, Any]) -> tuple[str, str]:
     msgs = rec["messages"]
     meta = rec["meta"]
     norm_u = _WS_NORM_RE.sub(" ", msgs[1]["content"].strip().casefold())
     norm_a = _WS_NORM_RE.sub(" ", msgs[2]["content"].strip().casefold())
-    payload = f"{meta['language']}|{meta['age_group']}|{norm_u}|{norm_a}"
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    exact_payload = f"{meta['language']}|{meta['age_group']}|{norm_u}|{norm_a}"
+    content_payload = f"{meta['language']}|{norm_u}|{norm_a}"
+    return (
+        hashlib.sha256(exact_payload.encode("utf-8")).hexdigest(),
+        hashlib.sha256(content_payload.encode("utf-8")).hexdigest(),
+    )
 
 
 def _load_json_or_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -162,6 +173,29 @@ def _stratified_subsample(
     return picked
 
 
+def _is_tanglish_only_output(raw_lang: str | None, answer_text: str) -> bool:
+    """Return True when a record explicitly outputs romanized Tanglish without Tamil script."""
+    if not raw_lang:
+        return False
+    val = raw_lang.strip().casefold()
+    if val in ("ta_latn", "en->ta_latn", "ta->ta_latn"):
+        return len(_TAMIL_SCRIPT_RE.findall(answer_text)) < 3
+    return False
+
+
+def _resolve_bilingual_lang(raw_lang: str | None, user_text: str, answer_text: str) -> str:
+    """Map dataset language tags (including code-mixed/Tanglish->Tamil) to 'ta' or 'en'."""
+    if raw_lang:
+        val = raw_lang.strip().casefold()
+        if val in ("ta", "tam", "tamil", "ta-in", "தமிழ்"):
+            return LANG_TAMIL
+        if val in ("en", "eng", "english", "en-us", "en-in", "en-gb"):
+            return LANG_ENGLISH
+        if val in ("ta_latn->ta", "ta_en->ta", "ta_en"):
+            return LANG_TAMIL if len(_TAMIL_SCRIPT_RE.findall(answer_text)) >= 3 else LANG_ENGLISH
+    return normalize_language(None, f"{answer_text} {user_text}")
+
+
 def _parse_qa_row(
     row: dict[str, Any],
     source_name: str,
@@ -172,10 +206,16 @@ def _parse_qa_row(
         stats[f"skipped:{source_name}:{status}"] += 1
         return []
 
-    # Case 1: Pre-formatted messages list
+    quality = row.get("quality")
+    if isinstance(quality, dict):
+        q_status = str(quality.get("status") or "accepted").strip().casefold()
+        if q_status in _SKIP_STATUSES or q_status not in _APPROVED_QUALITY_STATUSES:
+            stats[f"skipped:{source_name}:quality_{q_status}"] += 1
+            return []
+
+    # Case 1: Pre-formatted messages list (2-turn, 3-turn with system, or multi-turn -> Turn 1)
     if isinstance(row.get("messages"), list):
         msgs = row["messages"]
-        sys_msg = ""
         user_msg = ""
         asst_msg = ""
         for m in msgs:
@@ -183,23 +223,36 @@ def _parse_qa_row(
                 continue
             role = str(m.get("role", "")).strip()
             content = str(m.get("content", "")).strip()
-            if role == "system":
-                sys_msg = content
-            elif role == "user":
+            if role == "user" and not user_msg:
                 user_msg = content
-            elif role == "assistant":
+            elif role == "assistant" and user_msg and not asst_msg:
                 asst_msg = content
+                break
         if not user_msg or not asst_msg:
             stats[f"skipped:{source_name}:empty_messages"] += 1
             return []
+
         meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
-        lang = normalize_language(meta.get("language") or row.get("language"), f"{user_msg} {asst_msg}")
-        age = normalize_age_group(meta.get("age_group") or row.get("age_group")) or AGE_YOUTH
+        raw_lang = meta.get("language") or row.get("language")
+        if _is_tanglish_only_output(str(raw_lang) if raw_lang else None, asst_msg):
+            stats[f"skipped:{source_name}:tanglish_output"] += 1
+            return []
+
+        lang = _resolve_bilingual_lang(str(raw_lang) if raw_lang else None, user_msg, asst_msg)
+        raw_age = meta.get("age_group") or row.get("age_group")
+        age = normalize_age_group(str(raw_age) if raw_age is not None else None)
         q_clean = clean_spoken_text(user_msg, lang=lang, preserve_couplets=False)
         a_clean = ensure_terminal_punctuation(clean_spoken_text(asst_msg, lang=lang, preserve_couplets=True))
         if not q_clean or not a_clean:
             stats[f"skipped:{source_name}:empty_after_clean"] += 1
             return []
+        has_explicit_age = age is not None
+        if age is None:
+            age = infer_age_group(
+                str(row.get("category") or ""),
+                str(meta.get("intent") or row.get("intent") or ""),
+                q_clean,
+            )
         seed_kural = meta.get("seed_kural")
         if seed_kural is not None:
             seed_kural = int(seed_kural)
@@ -212,7 +265,81 @@ def _parse_qa_row(
                 source=source_name,
                 seed_kural=seed_kural,
                 status=status,
-                intent=str(meta.get("intent") or row.get("intent") or ""),
+                intent=str(meta.get("intent") or row.get("intent") or row.get("category") or ""),
+                explicit_age=has_explicit_age,
+            )
+        ]
+
+    # Case 1b: Structured standalone_qa.jsonl schema (nested question/answer dicts)
+    if isinstance(row.get("question"), dict) and isinstance(row.get("answer"), dict):
+        q_obj = row["question"]
+        a_obj = row["answer"]
+        q_raw = str(q_obj.get("text") or "").strip()
+        a_raw = str(a_obj.get("text") or "").strip()
+        if not q_raw or not a_raw:
+            stats[f"skipped:{source_name}:empty_nested_qa"] += 1
+            return []
+        a_lang_raw = str(a_obj.get("language") or q_obj.get("language") or "")
+        if _is_tanglish_only_output(a_lang_raw, a_raw):
+            stats[f"skipped:{source_name}:tanglish_output"] += 1
+            return []
+        lang = _resolve_bilingual_lang(a_lang_raw, q_raw, a_raw)
+        q_clean = clean_spoken_text(q_raw, lang=lang, preserve_couplets=False)
+        a_clean = ensure_terminal_punctuation(clean_spoken_text(a_raw, lang=lang, preserve_couplets=True))
+        if not q_clean or not a_clean:
+            stats[f"skipped:{source_name}:empty_after_clean"] += 1
+            return []
+        intent = str(row.get("primary_intent") or "")
+        age = infer_age_group(intent, "", q_clean)
+        return [
+            _make_record(
+                lang=lang,
+                age=age,
+                question=q_clean,
+                answer=a_clean,
+                source=source_name,
+                seed_kural=None,
+                status=status,
+                intent=intent,
+                explicit_age=False,
+            )
+        ]
+
+    # Case 1c: Structured multi-turn conversations.jsonl schema (extract clean self-contained Turn 1)
+    if isinstance(row.get("turns"), list) and row["turns"]:
+        first_turn = row["turns"][0]
+        if not isinstance(first_turn, dict):
+            stats[f"skipped:{source_name}:invalid_turn"] += 1
+            return []
+        q_raw = str(first_turn.get("message") or "").strip()
+        resp = first_turn.get("expected_response")
+        a_raw = str(resp.get("text") if isinstance(resp, dict) else "").strip()
+        if not q_raw or not a_raw:
+            stats[f"skipped:{source_name}:empty_turn1"] += 1
+            return []
+        a_lang_raw = str((resp.get("language") if isinstance(resp, dict) else None) or first_turn.get("language") or "")
+        if _is_tanglish_only_output(a_lang_raw, a_raw):
+            stats[f"skipped:{source_name}:tanglish_output"] += 1
+            return []
+        lang = _resolve_bilingual_lang(a_lang_raw, q_raw, a_raw)
+        q_clean = clean_spoken_text(q_raw, lang=lang, preserve_couplets=False)
+        a_clean = ensure_terminal_punctuation(clean_spoken_text(a_raw, lang=lang, preserve_couplets=True))
+        if not q_clean or not a_clean:
+            stats[f"skipped:{source_name}:empty_after_clean"] += 1
+            return []
+        scenario = str(row.get("scenario_type") or "")
+        age = infer_age_group(scenario, "", q_clean)
+        return [
+            _make_record(
+                lang=lang,
+                age=age,
+                question=q_clean,
+                answer=a_clean,
+                source=source_name,
+                seed_kural=None,
+                status=status,
+                intent=scenario,
+                explicit_age=False,
             )
         ]
 
@@ -268,9 +395,11 @@ def _parse_qa_row(
 
     lang = normalize_language(row.get("language") or row.get("lang"), f"{q_raw} {a_raw}")
     raw_age = row.get("age_group") or row.get("age_tier") or row.get("audience")
-    age = normalize_age_group(str(raw_age) if raw_age is not None else None)
-    if raw_age is not None and str(raw_age).strip() and age is None:
+    raw_age_str = str(raw_age) if raw_age is not None else None
+    age = normalize_age_group(raw_age_str)
+    if raw_age_str is not None and not is_unspecified_age_label(raw_age_str) and age is None:
         raise ValueError(f"{source_name}: unrecognized age_group {raw_age!r}")
+    has_explicit_age = age is not None
     if age is None:
         age = infer_age_group(
             str(row.get("category") or ""),
@@ -297,6 +426,7 @@ def _parse_qa_row(
             seed_kural=None,
             status=status,
             intent=str(row.get("intent") or ""),
+            explicit_age=has_explicit_age,
         )
     ]
 
@@ -625,6 +755,43 @@ def load_knowledge_base_records(kb_path: Path, stats: Counter[str]) -> list[dict
     return out
 
 
+def _collect_v2_subsources(
+    datasets_dir: Path,
+    tmp_extract_dir: Path,
+) -> list[tuple[Path, str]]:
+    """Discover clean Q&A sources inside thiruvalluvar_ai.zip and approved conversational/RAG folders.
+
+    Explicitly skips:
+      - duplicate zips (thiruvalluvar_conversational_qa_v1.zip, Thiruvalluvar_Rag_v1.zip, enriched.zip)
+      - audio zips (Correct_answer_audio_files.zip, wrong_answer_audio_files.zip)
+      - rejected records, duplicate_clusters.jsonl, metadata/report files, scripts, and markdown docs.
+    """
+    extra: list[tuple[Path, str]] = []
+
+    tai_zip = datasets_dir / "thiruvalluvar_ai.zip"
+    if tai_zip.is_file():
+        with zipfile.ZipFile(tai_zip, "r") as zf:
+            for member in zf.namelist():
+                if member.startswith("thiruvalluvar_ai/01_supervised_finetuning/combined/") and member.endswith(".jsonl"):
+                    zf.extract(member, tmp_extract_dir)
+                    extracted = tmp_extract_dir / member
+                    extra.append((extracted, f"thiruvalluvar_ai.zip:{extracted.name}"))
+
+    conv_dir = datasets_dir / "thiruvalluvar_conversational_qa_v1"
+    for fname in ("standalone_qa.jsonl", "conversations.jsonl"):
+        fp = conv_dir / fname
+        if fp.is_file():
+            extra.append((fp, f"thiruvalluvar_conversational_qa_v1/{fname}"))
+
+    rag_shards_dir = datasets_dir / "Thiruvalluvar_Rag_v1" / "dataset_workbench" / "shards"
+    for fname in ("pilot_standalone_qa.jsonl", "pilot_conversations.jsonl"):
+        fp = rag_shards_dir / fname
+        if fp.is_file():
+            extra.append((fp, f"Thiruvalluvar_Rag_v1/{fname}"))
+
+    return extra
+
+
 def build_unified_dataset(
     *,
     datasets_dir: Path | None,
@@ -638,6 +805,7 @@ def build_unified_dataset(
     val_ratio: float = 0.02,
     seed: int = 42,
     include_boundary: bool = True,
+    include_v2_sources: bool = False,
 ) -> dict[str, Any]:
     """Build deduplicated, leak-free train.jsonl, val.jsonl, and dataset_stats.json."""
     stats: Counter[str] = Counter()
@@ -674,6 +842,21 @@ def build_unified_dataset(
             )
         )
 
+    v2_sources_logged: list[str] = []
+    if include_v2_sources and datasets_dir is not None and datasets_dir.exists():
+        with tempfile.TemporaryDirectory(prefix="kural_v2_extract_") as tmp_dir_str:
+            v2_items = _collect_v2_subsources(datasets_dir, Path(tmp_dir_str))
+            for idx, (src_path, label) in enumerate(v2_items):
+                v2_sources_logged.append(label)
+                raw_rows = _load_json_or_jsonl(src_path)
+                stats[f"raw:{label}"] = len(raw_rows)
+                if max_per_json is not None and max_per_json > 0:
+                    raw_rows = _stratified_subsample(raw_rows, max_per_json, seed + 500 + idx * 97)
+                for row in raw_rows:
+                    parsed = _parse_qa_row(row, label, stats)
+                    all_records.extend(parsed)
+                    stats[f"accepted:{label}"] += len(parsed)
+
     if db_path is not None:
         all_records.extend(load_sqlite_kural_records(db_path, stats))
 
@@ -685,17 +868,51 @@ def build_unified_dataset(
         stats["accepted:curated_boundary"] = len(b_rows)
         all_records.extend(b_rows)
 
-    # Global deduplication before train/val split guarantees 0% cross-split leakage
+    # Global deduplication before train/val split guarantees 0% cross-split leakage;
+    # prefer sqlite_db / knowledge_base / explicit-age records over inferred-age records.
     unique_records: list[dict[str, Any]] = []
-    seen_hashes: set[str] = set()
+    seen_exact: dict[str, int] = {}
+    seen_content: dict[str, int] = {}
     dup_count = 0
     for rec in all_records:
-        key = _dedup_key(rec)
-        if key in seen_hashes:
+        is_explicit = bool(rec["meta"].pop("_explicit_age", True))
+        src = rec["meta"].get("source")
+        is_canonical_src = src in ("sqlite_db", "knowledge_base")
+        exact_k, content_k = _exact_and_content_keys(rec)
+
+        if exact_k in seen_exact:
             dup_count += 1
+            prev_i = seen_exact[exact_k]
+            prev_rec = unique_records[prev_i]
+            if is_canonical_src and prev_rec["meta"].get("source") not in ("sqlite_db", "knowledge_base"):
+                rec["meta"]["_was_explicit"] = True
+                unique_records[prev_i] = rec
             continue
-        seen_hashes.add(key)
+
+        if not is_canonical_src and content_k in seen_content:
+            dup_count += 1
+            prev_i = seen_content[content_k]
+            prev_rec = unique_records[prev_i]
+            if (
+                prev_rec["meta"].get("source") not in ("sqlite_db", "knowledge_base")
+                and is_explicit
+                and not prev_rec["meta"].get("_was_explicit", True)
+            ):
+                old_exact_k, _ = _exact_and_content_keys(prev_rec)
+                seen_exact.pop(old_exact_k, None)
+                rec["meta"]["_was_explicit"] = True
+                unique_records[prev_i] = rec
+                seen_exact[exact_k] = prev_i
+            continue
+
+        rec["meta"]["_was_explicit"] = is_explicit
+        idx = len(unique_records)
         unique_records.append(rec)
+        seen_exact[exact_k] = idx
+        seen_content.setdefault(content_k, idx)
+
+    for rec in unique_records:
+        rec["meta"].pop("_was_explicit", None)
 
     # Stratified split across (source, language, age_group)
     buckets: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
@@ -760,7 +977,7 @@ def build_unified_dataset(
     val_by_age = Counter(r["meta"]["age_group"] for r in val_rows)
 
     summary = {
-        "input_files": [str(p) for p in dataset_files],
+        "input_files": [str(p) for p in dataset_files] + v2_sources_logged,
         "db_path": str(db_path) if db_path else None,
         "kb_path": str(kb_path) if kb_path else None,
         "max_per_json": max_per_json,
@@ -844,6 +1061,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-db", action="store_true", help="Skip data/thirukkural.db ingestion")
     parser.add_argument("--skip-kb", action="store_true", help="Skip seed_data/knowledge_base.json ingestion")
     parser.add_argument("--no-boundary", action="store_true", help="Skip curated boundary examples")
+    parser.add_argument(
+        "--v2",
+        action="store_true",
+        help="Also extract clean Q&A from thiruvalluvar_ai.zip and approved conversational/RAG folders",
+    )
 
     args = parser.parse_args(argv)
     max_per = None if args.full else args.max_per_json
@@ -860,6 +1082,7 @@ def main(argv: list[str] | None = None) -> int:
         val_ratio=args.val_ratio,
         seed=args.seed,
         include_boundary=not args.no_boundary,
+        include_v2_sources=args.v2,
     )
 
     print(

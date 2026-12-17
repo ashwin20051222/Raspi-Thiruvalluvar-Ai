@@ -511,7 +511,7 @@ fn AiChatModal(seed_kural: Option<u16>) -> Element {
             .ai_answer
             .read()
             .as_ref()
-            .map(|a| a.answer_ta.len())
+            .map(|a| a.answer_ta.len() + a.answer_en.len())
             .unwrap_or(0);
         if *last_ans_len.peek() != len {
             last_ans_len.set(len);
@@ -641,7 +641,7 @@ fn AiChatModal(seed_kural: Option<u16>) -> Element {
 
             if let Some(ans) = answer {
                 {
-                    let body = tr(lang, &ans.answer_ta, &ans.answer_en);
+                    let body = crate::state::resolve_visible_answer_body(lang, &ans);
                     let pages = paginate_sentences(body, 90);
                     let safe = (*ans_page.read()).min(pages.len().saturating_sub(1));
                     let speak_body = body.trim().to_string();

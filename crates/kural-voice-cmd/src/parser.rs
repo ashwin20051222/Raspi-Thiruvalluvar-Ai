@@ -1199,6 +1199,16 @@ pub fn extract_anchored_number(raw: &str) -> Option<AnchoredNumber> {
     let has_hash_prefix = nfc
         .split_whitespace()
         .any(|w| w.starts_with('#') && w.len() > 1);
+    for w in nfc.split_whitespace() {
+        let trimmed_w =
+            w.trim_matches(|c: char| !c.is_alphanumeric() && c != '#' && !is_tamil_char(c));
+        if let Some(after_hash) = trimmed_w.strip_prefix('#')
+            && !after_hash.is_empty()
+            && let Some(n) = parse_digit_token(after_hash)
+        {
+            return Some(AnchoredNumber::Kural(n));
+        }
+    }
     let norm = normalize_for_matching(&nfc);
     let tokens: Vec<&str> = norm.split_whitespace().collect();
     if tokens.is_empty() {
@@ -1241,19 +1251,50 @@ pub fn extract_anchored_number(raw: &str) -> Option<AnchoredNumber> {
             {
                 return Some(AnchoredNumber::Kural(n));
             }
-            // Pre-nominal ordinal/number: "481st kural", "முதல் குறள்", "42 வது குறள் படி"
-            let tail_ok = tokens[i + 1..]
-                .iter()
-                .all(|t| is_polite_or_connector(t) || is_nav_number_anchor(t));
+            // Pre-nominal ordinal/number: "481st kural", "முதல் குறள்", "42 வது குறள் படி", "50th kural meaning"
+            let singular_anchor = tokens[i] != "kurals";
+            let is_explain_connector = |t: &str| {
+                matches!(
+                    t,
+                    "explain"
+                        | "meaning"
+                        | "explanation"
+                        | "describe"
+                        | "about"
+                        | "what"
+                        | "is"
+                        | "of"
+                        | "tell"
+                        | "the"
+                        | "விளக்கம்"
+                        | "பொருள்"
+                        | "பற்றி"
+                        | "குறித்து"
+                        | "விளக்கு"
+                        | "விளக்குங்கள்"
+                )
+            };
+            let tail_ok = tokens[i + 1..].iter().all(|t| {
+                is_polite_or_connector(t)
+                    || is_nav_number_anchor(t)
+                    || (singular_anchor && is_explain_connector(t))
+            });
             if tail_ok {
-                for start in 0..i {
+                let mut adj_end = i;
+                if adj_end > 0 && matches!(tokens[adj_end - 1], "வது" | "ஆவது" | "ஆம்")
+                {
+                    adj_end -= 1;
+                }
+                for start in 0..adj_end {
                     if let Some((n, consumed)) =
-                        parse_number_span_with_opts(&tokens[start..i], true)
-                        && start + consumed == i
+                        parse_number_span_with_opts(&tokens[start..adj_end], true)
+                        && start + consumed == adj_end
                     {
-                        let prefix_ok = tokens[..start]
-                            .iter()
-                            .all(|t| is_polite_or_connector(t) || is_nav_number_anchor(t));
+                        let prefix_ok = tokens[..start].iter().all(|t| {
+                            is_polite_or_connector(t)
+                                || is_nav_number_anchor(t)
+                                || (singular_anchor && is_explain_connector(t))
+                        });
                         if prefix_ok {
                             return Some(AnchoredNumber::Kural(n));
                         }
@@ -1312,6 +1353,37 @@ pub fn parse_spoken_kural_number(raw: &str) -> Option<u32> {
         Some(AnchoredNumber::Kural(n) | AnchoredNumber::Bare(n)) => Some(n),
         Some(AnchoredNumber::Adhikaram(_)) | None => None,
     }
+}
+
+/// Return `true` only when the user explicitly refers deictically to the currently displayed Kural
+/// (e.g. `"this kural"`, `"இந்தக் குறள்"`, `"இதன் பொருள்"`). Prevents stale screen-Kural leakage.
+pub fn references_active_kural(raw: &str) -> bool {
+    let nfc = normalize_nfc_trimmed(raw);
+    if nfc.is_empty() {
+        return false;
+    }
+    let lower: String = nfc.chars().flat_map(char::to_lowercase).collect();
+    let collapsed = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    const DEICTIC_PHRASES: &[&str] = &[
+        "this kural",
+        "this one",
+        "this couplet",
+        "this verse",
+        "current kural",
+        "above kural",
+        "இந்தக் குறள்",
+        "இந்த குறள்",
+        "இக்குறள்",
+        "இதன் பொருள்",
+        "இதன் விளக்கம்",
+        "இதை விளக்கு",
+        "இதைப் பற்றி",
+        "இதை பற்றி",
+        "இந்த குறளின்",
+        "இந்தக் குறளின்",
+        "இக்குறளின்",
+    ];
+    DEICTIC_PHRASES.iter().any(|p| collapsed.contains(p))
 }
 
 #[cfg(test)]

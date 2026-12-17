@@ -6,10 +6,14 @@
 use crate::AiError;
 use kural_core::{AgeGroup, AiConfig, Language};
 use serde_json::{Value as JsonValue, json};
+use std::collections::VecDeque;
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -17,6 +21,22 @@ use tokio_util::sync::CancellationToken;
 const CLAUSE_SPLIT_MIN_CHARS: usize = 60;
 const CLAUSE_SPLIT_MIN_WORDS: usize = 6;
 const TCP_PROBE_TIMEOUT_MS: u64 = 120;
+const STARTUP_HEALTH_MAX_WAIT_MS: u64 = 3_000;
+const HEALTH_POLL_INTERVAL_MS: u64 = 150;
+const STDERR_RING_CAP: usize = 32;
+
+/// Verified Kural couplet and official meaning injected from `data/thirukkural.db`
+/// so local 2B inference explains the real verse without guessing numbers or wording.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroundedKuralContext {
+    pub number: u16,
+    pub line1_ta: String,
+    pub line2_ta: String,
+    pub meaning_ta: String,
+    pub meaning_en: String,
+    pub adhikaram_ta: String,
+    pub adhikaram_en: String,
+}
 
 /// Request parameters for a streamed bilingual local LLM response.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +45,7 @@ pub struct LlmRequest {
     pub lang: Language,
     pub age: AgeGroup,
     pub seed_kural: Option<u16>,
+    pub grounded_kurals: Vec<GroundedKuralContext>,
 }
 
 /// Measured streaming latency and throughput metrics from a local LLM turn.
@@ -229,6 +250,76 @@ fn probe_loopback_listening(host: &str, port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(TCP_PROBE_TIMEOUT_MS)).is_ok()
 }
 
+/// Derive the loopback `/health` URL from a `/v1/chat/completions` URL.
+#[must_use]
+pub fn health_endpoint_for(chat_endpoint: &str) -> Option<String> {
+    let (host, port) = parse_loopback_host_port(chat_endpoint)?;
+    if host.contains(':') {
+        Some(format!("http://[{host}]:{port}/health"))
+    } else {
+        Some(format!("http://{host}:{port}/health"))
+    }
+}
+
+fn probe_health_ready_sync(host: &str, port: u16) -> bool {
+    let addr_str = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let Ok(addr) = addr_str.parse::<SocketAddr>() else {
+        return false;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(120)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let req = format!("GET /health HTTP/1.1\r\nHost: {addr_str}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    let Ok(n) = stream.read(&mut buf) else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+}
+
+fn spawn_stderr_drain(stderr: ChildStderr, ring: Arc<Mutex<VecDeque<String>>>) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("llama-stderr-reader".to_string())
+        .spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line_res in reader.lines() {
+                let Ok(line) = line_res else {
+                    break;
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.contains("error")
+                    || lower.contains("warn")
+                    || lower.contains("fail")
+                    || lower.contains("listening")
+                    || lower.contains("load")
+                {
+                    tracing::warn!(target: "llama_server", line = %trimmed, "llama-server stderr");
+                }
+                if let Ok(mut guard) = ring.lock() {
+                    if guard.len() >= STDERR_RING_CAP {
+                        guard.pop_front();
+                    }
+                    guard.push_back(trimmed.to_string());
+                }
+            }
+        })
+        .unwrap_or_else(|_| std::thread::spawn(|| {}))
+}
+
 /// Process guard owning an auto-spawned bundled `llama-server` subprocess.
 ///
 /// Terminates the child server cleanly on [`Self::shutdown`] or [`Drop`].
@@ -237,6 +328,8 @@ pub struct LlamaServerGuard {
     endpoint: String,
     server_bin: PathBuf,
     model_path: PathBuf,
+    stderr_ring: Arc<Mutex<VecDeque<String>>>,
+    stderr_thread: Option<JoinHandle<()>>,
 }
 
 impl LlamaServerGuard {
@@ -291,15 +384,37 @@ impl LlamaServerGuard {
             }
         };
 
-        // Quick non-blocking sanity check in case dynamic library loading failed immediately.
-        std::thread::sleep(Duration::from_millis(25));
-        if let Ok(Some(status)) = child.try_wait() {
-            tracing::warn!(
-                bin = %server_bin.display(),
-                %status,
-                "Bundled llama-server exited immediately after launch"
-            );
-            return None;
+        let stderr_ring = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_RING_CAP)));
+        let stderr_thread = child
+            .stderr
+            .take()
+            .map(|se| spawn_stderr_drain(se, Arc::clone(&stderr_ring)));
+
+        // Poll `/health` cleanly instead of a fixed 25 ms sleep while catching early exit.
+        let deadline = Instant::now() + Duration::from_millis(STARTUP_HEALTH_MAX_WAIT_MS);
+        let mut health_ready = false;
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = child.try_wait() {
+                if let Some(handle) = stderr_thread {
+                    let _ = handle.join();
+                }
+                let recent: Vec<String> = stderr_ring
+                    .lock()
+                    .map(|g| g.iter().cloned().collect())
+                    .unwrap_or_default();
+                tracing::warn!(
+                    bin = %server_bin.display(),
+                    %status,
+                    stderr = ?recent,
+                    "Bundled llama-server exited during startup"
+                );
+                return None;
+            }
+            if probe_health_ready_sync(&host, port) {
+                health_ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(HEALTH_POLL_INTERVAL_MS));
         }
 
         tracing::info!(
@@ -309,6 +424,7 @@ impl LlamaServerGuard {
             threads = ai_cfg.llm_threads,
             ctx_size = ai_cfg.llm_ctx_size,
             port,
+            health_ready,
             "Spawned bundled offline llama-server"
         );
 
@@ -317,7 +433,18 @@ impl LlamaServerGuard {
             endpoint: ai_cfg.llm_endpoint.clone(),
             server_bin,
             model_path,
+            stderr_ring,
+            stderr_thread,
         })
+    }
+
+    /// Snapshot recent bounded stderr diagnostic lines captured from `llama-server`.
+    #[must_use]
+    pub fn recent_stderr(&self) -> Vec<String> {
+        self.stderr_ring
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Configured endpoint URL served by this guarded process.
@@ -344,6 +471,9 @@ impl LlamaServerGuard {
             let pid = child.id();
             let _ = child.kill();
             let _ = child.wait();
+            if let Some(handle) = self.stderr_thread.take() {
+                let _ = handle.join();
+            }
             tracing::info!(pid, "Stopped bundled llama-server");
         }
     }
@@ -385,7 +515,7 @@ pub fn build_llama_server_command(
     ])
     .stdin(Stdio::null())
     .stdout(Stdio::null())
-    .stderr(Stdio::null());
+    .stderr(Stdio::piped());
 
     if let Some(bin_dir) = server_bin.parent().filter(|p| !p.as_os_str().is_empty()) {
         let mut paths = vec![bin_dir.to_path_buf()];
@@ -399,22 +529,65 @@ pub fn build_llama_server_command(
     cmd
 }
 
-/// Build a compact (< 90 tokens) bilingual, age-tier-aware Thiruvalluvar system prompt.
+/// Build a compact bilingual, age-tier-aware Thiruvalluvar system prompt grounded in
+/// verified `data/thirukkural.db` couplets whenever matching records exist.
 #[must_use]
-pub fn build_system_prompt(lang: Language, age: AgeGroup, seed_kural: Option<u16>) -> String {
+pub fn build_system_prompt(
+    lang: Language,
+    age: AgeGroup,
+    seed_kural: Option<u16>,
+    grounded_kurals: &[GroundedKuralContext],
+) -> String {
+    let grounding_block = if grounded_kurals.is_empty() {
+        String::new()
+    } else {
+        let mut s = String::new();
+        for g in grounded_kurals.iter().take(2) {
+            match lang {
+                Language::Tamil => {
+                    s.push_str(&format!(
+                        "\n[சரிபார்க்கப்பட்ட குறள் #{} ({})] \"{}\" / \"{}\" | பொருள்: {}",
+                        g.number,
+                        g.adhikaram_ta.trim(),
+                        g.line1_ta.trim(),
+                        g.line2_ta.trim(),
+                        g.meaning_ta.trim()
+                    ));
+                }
+                Language::English => {
+                    s.push_str(&format!(
+                        "\n[Verified Kural #{} ({})] \"{}\" / \"{}\" | Official meaning: {}",
+                        g.number,
+                        g.adhikaram_en.trim(),
+                        g.line1_ta.trim(),
+                        g.line2_ta.trim(),
+                        g.meaning_en.trim()
+                    ));
+                }
+            }
+        }
+        s
+    };
+
     match lang {
         Language::Tamil => {
             let audience = match age {
-                AgeGroup::Kids => "சிறுவருக்கு எளிய, இனிய கதை நடையில்",
-                AgeGroup::Youth => "மாணவர் மற்றும் இளைஞருக்கு நடைமுறை வாழ்க்கை உதாரணத்துடன்",
-                AgeGroup::Adult => "பெரியோருக்கும் அறிஞருக்கும் ஆழமான திருக்குறள் பொருளுடன்",
+                AgeGroup::Kids => "சிறுவருக்கு எளிய, இனிய கொடுந்தமிழ் கதை நடையில்",
+                AgeGroup::Youth => "மாணவர் மற்றும் இளைஞருக்கு நடைமுறை வாழ்க்கை உதாரணத்துடன் எளிய கொடுந்தமிழில்",
+                AgeGroup::Adult => "பெரியோருக்கும் அறிஞருக்கும் ஆழமான, தெளிவான கொடுந்தமிழ் விளக்கத்துடன்",
             };
-            let focus = seed_kural
-                .map(|n| format!("குறள் {n} குறித்து "))
-                .unwrap_or_default();
-            format!(
-                "நீங்கள் திருவள்ளுவர் AI. {focus}{audience} 2 முதல் 4 தெளிவான தமிழ் வாக்கியங்களில் பதில் கூறுங்கள். புள்ளிகள், நட்சத்திரங்கள், ஈமோஜி தவிர்த்து இயல்பான பேச்சு நடையில் எழுதுங்கள்."
-            )
+            if !grounded_kurals.is_empty() {
+                format!(
+                    "நீங்கள் திருவள்ளுவர் AI. கீழே உள்ள சரிபார்க்கப்பட்ட குறள் மற்றும் பொருளை மட்டுமே அடிப்படையாகக் கொண்டு {audience} 2 முதல் 4 தெளிவான வாக்கியங்களில் விளக்குங்கள். குறள் வரிகளை மட்டும் செந்தமிழில் சரியாகக் குறிப்பிட்டு, விளக்கத்தை இயல்பான பேச்சுத் தமிழில் கூறுங்கள். வேறு குறள் எண்களைக் கற்பனையாகக் கூறாதீர்கள். புள்ளிகள், நட்சத்திரங்கள், ஈமோஜி தவிர்க்கவும்.{grounding_block}"
+                )
+            } else {
+                let focus = seed_kural
+                    .map(|n| format!("குறள் {n} குறித்து "))
+                    .unwrap_or_default();
+                format!(
+                    "நீங்கள் திருவள்ளுவர் AI. {focus}{audience} 2 முதல் 4 தெளிவான தமிழ் வாக்கியங்களில் பதில் கூறுங்கள். புள்ளிகள், நட்சத்திரங்கள், ஈமோஜி தவிர்த்து இயல்பான பேச்சு நடையில் எழுதுங்கள்."
+                )
+            }
         }
         Language::English => {
             let audience = match age {
@@ -422,12 +595,18 @@ pub fn build_system_prompt(lang: Language, age: AgeGroup, seed_kural: Option<u16
                 AgeGroup::Youth => "a student or young adult with practical clarity",
                 AgeGroup::Adult => "an adult reader with philosophical depth",
             };
-            let focus = seed_kural
-                .map(|n| format!("Focus on Kural {n} when relevant. "))
-                .unwrap_or_default();
-            format!(
-                "You are Thiruvalluvar AI. {focus}Answer in 2 to 4 concise, natural English sentences tailored for {audience}. Use plain spoken prose without markdown, lists, or emojis."
-            )
+            if !grounded_kurals.is_empty() {
+                format!(
+                    "You are Thiruvalluvar AI. Explain only the verified Kural context below in 2 to 4 concise, natural English sentences tailored for {audience}. Never invent or substitute a different Kural number. Use plain spoken prose without markdown, lists, or emojis.{grounding_block}"
+                )
+            } else {
+                let focus = seed_kural
+                    .map(|n| format!("Focus on Kural {n} when relevant. "))
+                    .unwrap_or_default();
+                format!(
+                    "You are Thiruvalluvar AI. {focus}Answer in 2 to 4 concise, natural English sentences tailored for {audience}. Use plain spoken prose without markdown, lists, or emojis."
+                )
+            }
         }
     }
 }
@@ -435,11 +614,14 @@ pub fn build_system_prompt(lang: Language, age: AgeGroup, seed_kural: Option<u16
 /// Construct the OpenAI-compatible `/v1/chat/completions` streaming request JSON with thinking disabled.
 #[must_use]
 pub fn build_chat_completion_payload(req: &LlmRequest, ai_cfg: &AiConfig) -> JsonValue {
-    let sys_prompt = build_system_prompt(req.lang, req.age, req.seed_kural);
+    let sys_prompt = build_system_prompt(req.lang, req.age, req.seed_kural, &req.grounded_kurals);
     json!({
         "model": ai_cfg.llm_model_name,
         "stream": true,
         "temperature": ai_cfg.llm_temperature,
+        "top_p": 0.9,
+        "repeat_penalty": 1.15,
+        "presence_penalty": 0.1,
         "max_tokens": ai_cfg.llm_max_tokens,
         "enable_thinking": false,
         "reasoning_format": "none",
@@ -654,8 +836,44 @@ impl LocalLlmClient {
         &self.ai_cfg.llm_endpoint
     }
 
-    /// Stream an OpenAI SSE chat completion, forwarding ready sentences into `sentence_tx` in
-    /// parallel with generation and returning the complete response + latency telemetry.
+    /// Poll loopback `llama-server` `/health` until HTTP 200 or `max_wait` expires.
+    pub async fn wait_for_server_ready(
+        &self,
+        max_wait: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<(), AiError> {
+        let Some(health_url) = health_endpoint_for(&self.ai_cfg.llm_endpoint) else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + max_wait;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(AiError::Cancelled);
+            }
+            let probe = tokio::select! {
+                _ = cancel.cancelled() => return Err(AiError::Cancelled),
+                res = self.http.get(&health_url).timeout(Duration::from_millis(500)).send() => res,
+            };
+            if let Ok(resp) = probe
+                && resp.status().is_success()
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(AiError::Timeout {
+                    operation: "llm_health",
+                    timeout_ms: max_wait.as_millis() as u64,
+                });
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(AiError::Cancelled),
+                () = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        }
+    }
+
+    /// Stream an OpenAI SSE chat completion, retrying once on transient warmup (`503`/connect)
+    /// or empty `<think>`-stripped responses while forwarding ready sentences into `sentence_tx`.
     pub async fn stream_answer(
         &self,
         req: &LlmRequest,
@@ -670,6 +888,49 @@ impl LocalLlmClient {
         }
 
         let payload = build_chat_completion_payload(req, &self.ai_cfg);
+        match self
+            .stream_answer_attempt(req, &payload, cancel, sentence_tx.clone())
+            .await
+        {
+            Ok(ans) => Ok(ans),
+            Err(AttemptFailure {
+                err,
+                retryable,
+                wait_health_ms,
+            }) => {
+                if !retryable || cancel.is_cancelled() {
+                    return Err(err);
+                }
+                tracing::warn!(
+                    reason = %err,
+                    wait_health_ms,
+                    query = %req.query.trim(),
+                    "Transient local LLM failure; retrying once"
+                );
+                if wait_health_ms > 0 {
+                    let cap = Duration::from_millis(
+                        self.ai_cfg.llm_first_token_timeout_ms.min(wait_health_ms),
+                    );
+                    let _ = self.wait_for_server_ready(cap, cancel).await;
+                }
+                match self
+                    .stream_answer_attempt(req, &payload, cancel, sentence_tx)
+                    .await
+                {
+                    Ok(ans) => Ok(ans),
+                    Err(second) => Err(second.err),
+                }
+            }
+        }
+    }
+
+    async fn stream_answer_attempt(
+        &self,
+        req: &LlmRequest,
+        payload: &JsonValue,
+        cancel: &CancellationToken,
+        sentence_tx: Option<mpsc::Sender<String>>,
+    ) -> Result<LlmAnswer, AttemptFailure> {
         let t0 = Instant::now();
         let total_budget = Duration::from_millis(self.ai_cfg.llm_timeout_ms.max(1));
         let first_tok_budget = Duration::from_millis(self.ai_cfg.llm_first_token_timeout_ms.max(1));
@@ -677,39 +938,51 @@ impl LocalLlmClient {
         let send_fut = self
             .http
             .post(&self.ai_cfg.llm_endpoint)
-            .json(&payload)
+            .json(payload)
             .send();
 
         let resp = tokio::select! {
-            _ = cancel.cancelled() => return Err(AiError::Cancelled),
+            _ = cancel.cancelled() => {
+                return Err(AttemptFailure::fatal(AiError::Cancelled));
+            }
             res = tokio::time::timeout(first_tok_budget, send_fut) => {
                 match res {
                     Ok(Ok(r)) => r,
                     Ok(Err(err)) => {
-                        return Err(AiError::Inference(format!(
-                            "local LLM endpoint '{}' unreachable: {err}",
-                            self.ai_cfg.llm_endpoint
-                        )));
+                        return Err(AttemptFailure {
+                            err: AiError::Inference(format!(
+                                "local LLM endpoint '{}' unreachable: {err}",
+                                self.ai_cfg.llm_endpoint
+                            )),
+                            retryable: err.is_connect(),
+                            wait_health_ms: if err.is_connect() { 350 } else { 0 },
+                        });
                     }
                     Err(_) => {
-                        return Err(AiError::Timeout {
+                        return Err(AttemptFailure::fatal(AiError::Timeout {
                             operation: "llm_connect",
                             timeout_ms: self.ai_cfg.llm_first_token_timeout_ms,
-                        });
+                        }));
                     }
                 }
             }
         };
 
-        if !resp.status().is_success() {
-            return Err(AiError::Inference(format!(
-                "local LLM returned HTTP {}",
-                resp.status()
-            )));
+        let status = resp.status();
+        if !status.is_success() {
+            let status_u16 = status.as_u16();
+            let err = AiError::Inference(format!("local LLM returned HTTP {status}"));
+            let is_503 = status_u16 == 503;
+            return Err(AttemptFailure {
+                err,
+                retryable: is_503,
+                wait_health_ms: if is_503 { 4_000 } else { 0 },
+            });
         }
 
         let mut resp = resp;
         let mut line_bytes: Vec<u8> = Vec::with_capacity(1024);
+        let mut raw_char_count: usize = 0;
         let mut full_text = String::new();
         let mut stripper = ThinkTagStripper::new();
         let mut chunker = LlmSentenceChunker::new();
@@ -721,14 +994,14 @@ impl LocalLlmClient {
 
         while !saw_done {
             if cancel.is_cancelled() {
-                return Err(AiError::Cancelled);
+                return Err(AttemptFailure::fatal(AiError::Cancelled));
             }
             let elapsed = t0.elapsed();
             if elapsed >= total_budget {
-                return Err(AiError::Timeout {
+                return Err(AttemptFailure::fatal(AiError::Timeout {
                     operation: "llm_stream",
                     timeout_ms: self.ai_cfg.llm_timeout_ms,
-                });
+                }));
             }
             let wait_budget = if ttft_ms.is_none() {
                 first_tok_budget.min(total_budget.saturating_sub(elapsed))
@@ -737,18 +1010,22 @@ impl LocalLlmClient {
             };
 
             let next_chunk = tokio::select! {
-                _ = cancel.cancelled() => return Err(AiError::Cancelled),
+                _ = cancel.cancelled() => {
+                    return Err(AttemptFailure::fatal(AiError::Cancelled));
+                }
                 res = tokio::time::timeout(wait_budget, resp.chunk()) => {
                     match res {
                         Ok(Ok(opt)) => opt,
                         Ok(Err(err)) => {
-                            return Err(AiError::Inference(format!("local LLM SSE stream error: {err}")));
+                            return Err(AttemptFailure::fatal(AiError::Inference(format!(
+                                "local LLM SSE stream error: {err}"
+                            ))));
                         }
                         Err(_) => {
-                            return Err(AiError::Timeout {
+                            return Err(AttemptFailure::fatal(AiError::Timeout {
                                 operation: if ttft_ms.is_none() { "llm_ttft" } else { "llm_stream" },
                                 timeout_ms: wait_budget.as_millis() as u64,
-                            });
+                            }));
                         }
                     }
                 }
@@ -785,6 +1062,7 @@ impl LocalLlmClient {
                     if let Some(delta_text) = extract_sse_delta_text(&val)
                         && !delta_text.is_empty()
                     {
+                        raw_char_count += delta_text.chars().count();
                         chunk_token_count = chunk_token_count.saturating_add(1);
                         let visible = stripper.push(&delta_text);
                         if !visible.is_empty() {
@@ -799,15 +1077,14 @@ impl LocalLlmClient {
                                 &mut first_sentence_ms,
                                 cancel,
                             )
-                            .await?;
+                            .await
+                            .map_err(AttemptFailure::fatal)?;
                         }
                     }
                 }
             }
         }
 
-        // Flush any remaining partial line (e.g. non-newline-terminated final SSE frame) and
-        // trailing buffered text.
         if !line_bytes.is_empty() {
             let tail_line = String::from_utf8_lossy(&line_bytes);
             if let Some(data_payload) = tail_line.trim().strip_prefix("data:").map(str::trim)
@@ -816,6 +1093,7 @@ impl LocalLlmClient {
                 && let Some(delta_text) = extract_sse_delta_text(&val)
                 && !delta_text.is_empty()
             {
+                raw_char_count += delta_text.chars().count();
                 chunk_token_count = chunk_token_count.saturating_add(1);
                 let visible = stripper.push(&delta_text);
                 if !visible.is_empty() {
@@ -830,7 +1108,8 @@ impl LocalLlmClient {
                         &mut first_sentence_ms,
                         cancel,
                     )
-                    .await?;
+                    .await
+                    .map_err(AttemptFailure::fatal)?;
                 }
             }
         }
@@ -848,7 +1127,8 @@ impl LocalLlmClient {
                 &mut first_sentence_ms,
                 cancel,
             )
-            .await?;
+            .await
+            .map_err(AttemptFailure::fatal)?;
         }
 
         if let Some(last_sentence) = chunker.flush() {
@@ -859,14 +1139,22 @@ impl LocalLlmClient {
                 &mut first_sentence_ms,
                 cancel,
             )
-            .await?;
+            .await
+            .map_err(AttemptFailure::fatal)?;
         }
 
         let trimmed = full_text.trim().to_string();
         if trimmed.is_empty() {
-            return Err(AiError::Inference(
-                "local LLM returned empty response".to_string(),
-            ));
+            tracing::warn!(
+                raw_chars = raw_char_count,
+                stripped_chars = 0_usize,
+                "local LLM returned empty visible output after think stripping"
+            );
+            return Err(AttemptFailure {
+                err: AiError::Inference("local LLM returned empty response".to_string()),
+                retryable: true,
+                wait_health_ms: 0,
+            });
         }
 
         let total_ms = t0.elapsed().as_millis() as u64;
@@ -890,8 +1178,11 @@ impl LocalLlmClient {
             total_ms = metrics.total_ms,
             tokens_generated = metrics.tokens_generated,
             tokens_per_sec = metrics.tokens_per_sec,
+            raw_chars = raw_char_count,
+            stripped_chars = trimmed.chars().count(),
             lang = %req.lang,
             age = ?req.age,
+            grounded_count = req.grounded_kurals.len(),
             "Local LLM SSE completion finished"
         );
 
@@ -899,6 +1190,22 @@ impl LocalLlmClient {
             text: trimmed,
             metrics,
         })
+    }
+}
+
+struct AttemptFailure {
+    err: AiError,
+    retryable: bool,
+    wait_health_ms: u64,
+}
+
+impl AttemptFailure {
+    fn fatal(err: AiError) -> Self {
+        Self {
+            err,
+            retryable: false,
+            wait_health_ms: 0,
+        }
     }
 }
 
@@ -1075,15 +1382,27 @@ mod tests {
             lang: Language::English,
             age: AgeGroup::Kids,
             seed_kural: Some(1),
+            grounded_kurals: vec![GroundedKuralContext {
+                number: 1,
+                line1_ta: "அகர முதல எழுத்தெல்லாம் ஆதி".to_string(),
+                line2_ta: "பகவன் முதற்றே உலகு.".to_string(),
+                meaning_ta: "எழுத்துக்களுக்கு அகரம் அடிப்படை.".to_string(),
+                meaning_en: "As the letter A is first of all letters, the eternal God is first in the world.".to_string(),
+                adhikaram_ta: "கடவுள் வாழ்த்து".to_string(),
+                adhikaram_en: "Praise of God".to_string(),
+            }],
         };
         let body = build_chat_completion_payload(&req, &cfg);
         assert_eq!(body["stream"], true);
         assert_eq!(body["enable_thinking"], false);
         assert_eq!(body["reasoning_format"], "none");
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(body["repeat_penalty"], 1.15);
+        assert_eq!(body["presence_penalty"], 0.1);
+        assert_eq!(body["top_p"], 0.9);
         let sys = body["messages"][0]["content"].as_str().unwrap();
-        assert!(sys.contains("Kural 1"));
-        assert!(sys.split_whitespace().count() < 60);
+        assert!(sys.contains("Verified Kural #1"));
+        assert!(sys.contains("அகர முதல"));
     }
 
     #[tokio::test]
@@ -1133,6 +1452,7 @@ mod tests {
                     lang: Language::Tamil,
                     age: AgeGroup::Youth,
                     seed_kural: None,
+                    grounded_kurals: Vec::new(),
                 },
                 &cancel,
                 Some(tx),
@@ -1169,6 +1489,7 @@ mod tests {
                     lang: Language::English,
                     age: AgeGroup::Adult,
                     seed_kural: None,
+                    grounded_kurals: Vec::new(),
                 },
                 &cancel,
                 None,
@@ -1176,5 +1497,107 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AiError::Inference(_)));
+    }
+
+    #[tokio::test]
+    async fn sse_client_retries_once_on_503_after_health_ready_and_on_empty_think() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Connection 1: POST -> 503 Loading model
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = s1.read(&mut buf).await;
+            s1.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 7\r\nConnection: close\r\n\r\nloading").await.unwrap();
+            drop(s1);
+
+            // Connection 2: GET /health -> 200 OK
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut buf).await;
+            s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            drop(s2);
+
+            // Connection 3: POST -> SSE with only <think> (empty visible)
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let _ = s3.read(&mut buf).await;
+            let sse_empty = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"<think>only thought</think>\"}}]}\n\ndata: [DONE]\n\n";
+            s3.write_all(sse_empty.as_bytes()).await.unwrap();
+            drop(s3);
+
+            // Notice empty response triggers retry of `stream_answer` from caller?
+            // Actually `stream_answer` retries once internally, so test each retry path cleanly:
+        });
+
+        let cfg = AiConfig {
+            llm_endpoint: format!("http://{addr}/v1/chat/completions"),
+            ..AiConfig::default()
+        };
+        let client = LocalLlmClient::new(cfg);
+        let cancel = CancellationToken::new();
+
+        // First test: 503 -> /health 200 -> retry gets empty <think> -> fails cleanly as Inference error.
+        let res_err = client
+            .stream_answer(
+                &LlmRequest {
+                    query: "Explain Kural 50".to_string(),
+                    lang: Language::English,
+                    age: AgeGroup::Youth,
+                    seed_kural: Some(50),
+                    grounded_kurals: Vec::new(),
+                },
+                &cancel,
+                None,
+            )
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert!(matches!(res_err, AiError::Inference(_)));
+
+        // Second test: 503 -> /health 200 -> retry succeeds with grounded answer.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let (mut s1, _) = listener2.accept().await.unwrap();
+            let _ = s1.read(&mut buf).await;
+            s1.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 7\r\nConnection: close\r\n\r\nloading").await.unwrap();
+            drop(s1);
+
+            let (mut s2, _) = listener2.accept().await.unwrap();
+            let _ = s2.read(&mut buf).await;
+            s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            drop(s2);
+
+            let (mut s3, _) = listener2.accept().await.unwrap();
+            let _ = s3.read(&mut buf).await;
+            let sse_ok = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"Kural 50 celebrates harmonious family life.\"}}]}\n\ndata: [DONE]\n\n";
+            s3.write_all(sse_ok.as_bytes()).await.unwrap();
+            drop(s3);
+        });
+        let client2 = LocalLlmClient::new(AiConfig {
+            llm_endpoint: format!("http://{addr2}/v1/chat/completions"),
+            ..AiConfig::default()
+        });
+        let ans = client2
+            .stream_answer(
+                &LlmRequest {
+                    query: "Explain Kural 50".to_string(),
+                    lang: Language::English,
+                    age: AgeGroup::Youth,
+                    seed_kural: Some(50),
+                    grounded_kurals: Vec::new(),
+                },
+                &cancel,
+                None,
+            )
+            .await
+            .expect("retry after 503 + /health should succeed");
+        server2.await.unwrap();
+        assert_eq!(ans.text, "Kural 50 celebrates harmonious family life.");
     }
 }

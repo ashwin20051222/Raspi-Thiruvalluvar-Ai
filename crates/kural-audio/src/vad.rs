@@ -134,6 +134,7 @@ pub struct UtteranceFramer {
     samples_16k: Vec<f32>,
     speech_only_16k: Vec<f32>,
     pre_roll_noise_16k: Vec<f32>,
+    trailing_noise_16k: Vec<f32>,
     in_speech: bool,
     total_wait_ms: u32,
     voiced_ms: u32,
@@ -165,6 +166,7 @@ impl UtteranceFramer {
             samples_16k: Vec::new(),
             speech_only_16k: Vec::new(),
             pre_roll_noise_16k: Vec::new(),
+            trailing_noise_16k: Vec::new(),
             in_speech: false,
             total_wait_ms: 0,
             voiced_ms: 0,
@@ -313,6 +315,10 @@ impl UtteranceFramer {
             self.silence_after_speech_ms = self
                 .silence_after_speech_ms
                 .saturating_add(FRAME_DURATION_MS);
+            // Skip the first 96 ms of post-speech unvoiced frames so speech decay does not skew the floor.
+            if self.silence_after_speech_ms >= 96 {
+                Self::push_capped_noise_frame(&mut self.trailing_noise_16k, frame);
+            }
         }
 
         if self.silence_after_speech_ms >= self.trailing_silence_ms
@@ -335,12 +341,15 @@ impl UtteranceFramer {
     }
 
     fn push_noise_frame(&mut self, frame: &[f32]) {
-        let remaining = MAX_NOISE_HISTORY_SAMPLES.saturating_sub(self.pre_roll_noise_16k.len());
+        Self::push_capped_noise_frame(&mut self.pre_roll_noise_16k, frame);
+    }
+
+    fn push_capped_noise_frame(buf: &mut Vec<f32>, frame: &[f32]) {
+        let remaining = MAX_NOISE_HISTORY_SAMPLES.saturating_sub(buf.len());
         if remaining >= frame.len() {
-            self.pre_roll_noise_16k.extend_from_slice(frame);
+            buf.extend_from_slice(frame);
         } else if remaining > 0 {
-            self.pre_roll_noise_16k
-                .extend_from_slice(&frame[..remaining]);
+            buf.extend_from_slice(&frame[..remaining]);
         }
     }
 
@@ -348,6 +357,7 @@ impl UtteranceFramer {
         let samples_16k = std::mem::take(&mut self.samples_16k);
         let speech_only_16k = std::mem::take(&mut self.speech_only_16k);
         let pre_roll_noise_16k = std::mem::take(&mut self.pre_roll_noise_16k);
+        let trailing_noise_16k = std::mem::take(&mut self.trailing_noise_16k);
 
         let active_speech = if !speech_only_16k.is_empty() {
             speech_only_16k.as_slice()
@@ -356,7 +366,12 @@ impl UtteranceFramer {
         };
         let rms_level = compute_rms(active_speech);
         let clipping_ratio = compute_clipping_ratio(&samples_16k);
-        let snr_db = compute_snr_db(rms_level, active_speech, &pre_roll_noise_16k);
+        let snr_db = compute_snr_db(
+            rms_level,
+            active_speech,
+            &pre_roll_noise_16k,
+            &trailing_noise_16k,
+        );
 
         CapturedAudio {
             samples_16k,
@@ -433,18 +448,32 @@ fn frame_rms_quantile(samples: &[f32], numerator: usize, denominator: usize) -> 
     Some(frame_rms[idx])
 }
 
-fn compute_snr_db(signal_rms: f32, active_speech: &[f32], pre_roll_noise: &[f32]) -> f32 {
+fn noise_quantile_rms(samples: &[f32]) -> Option<f32> {
+    if samples.is_empty() {
+        return None;
+    }
+    Some(frame_rms_quantile(samples, 1, 4).unwrap_or_else(|| compute_rms(samples)))
+}
+
+fn compute_snr_db(
+    signal_rms: f32,
+    active_speech: &[f32],
+    pre_roll_noise: &[f32],
+    trailing_noise: &[f32],
+) -> f32 {
     let speech_rms = signal_rms.max(frame_rms_quantile(active_speech, 3, 4).unwrap_or(0.0));
     if !speech_rms.is_finite() || speech_rms <= 1e-6 {
         return 0.0;
     }
-    let noise_rms = if pre_roll_noise.is_empty() {
-        1e-3_f32
-    } else {
-        frame_rms_quantile(pre_roll_noise, 1, 4)
-            .unwrap_or_else(|| compute_rms(pre_roll_noise))
-            .max(1e-5)
-    };
+    let pre_q25 = noise_quantile_rms(pre_roll_noise);
+    let trail_q25 = noise_quantile_rms(trailing_noise);
+    let noise_rms = match (pre_q25, trail_q25) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => 1e-3_f32,
+    }
+    .max(1e-5);
     let snr = 20.0 * (speech_rms / noise_rms).log10();
     if snr.is_finite() {
         snr.clamp(-60.0, 80.0)
@@ -1007,5 +1036,61 @@ mod tests {
             }
             other => panic!("expected CaptureComplete at max_duration_ms, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn immediate_speech_onset_uses_trailing_silence_for_positive_snr() {
+        struct OnsetScriptedVad {
+            frame_idx: usize,
+        }
+        impl VadBackend for OnsetScriptedVad {
+            fn reset(&mut self) {}
+            fn speech_probability(&mut self, _frame_512_16k: &[f32]) -> Result<f32, AudioError> {
+                let p = if (2..42).contains(&self.frame_idx) {
+                    0.95
+                } else {
+                    0.05
+                };
+                self.frame_idx += 1;
+                Ok(p)
+            }
+        }
+
+        let mut vad = OnsetScriptedVad { frame_idx: 0 };
+        let mut framer = UtteranceFramer::new(
+            CaptureMode::VadCommand {
+                max_duration_ms: 10_000,
+            },
+            0.5,
+            3000,
+            800,
+        );
+
+        let mut completed = None;
+        for idx in 0..67 {
+            let frame = if idx < 42 {
+                // First 2 frames look unvoiced to VAD (attack/onset), causing loud pre_roll_noise.
+                let amp = if idx < 2 { 0.30 } else { 0.20 };
+                sine_frame(140.0, amp, idx)
+            } else {
+                // Trailing quiet silence after speech ends.
+                sine_frame(60.0, 0.008, idx)
+            };
+            match framer.feed_512_frame(&frame, &mut vad).unwrap() {
+                FrameAction::KeepWaiting => {}
+                FrameAction::CaptureComplete(c) => {
+                    completed = Some(c);
+                    break;
+                }
+                FrameAction::TimedOut => panic!("unexpected timeout"),
+            }
+        }
+
+        let captured = completed.expect("capture should complete after trailing silence");
+        assert!(
+            captured.snr_db > 15.0,
+            "trailing silence should recover positive SNR even with loud onset pre_roll, got {:.2} dB",
+            captured.snr_db
+        );
     }
 }

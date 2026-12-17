@@ -230,7 +230,7 @@ pub fn provide_app_context(backend: BackendHandle, toast_duration_ms: u64) -> Ap
                                 text_en: message_en,
                                 is_error: true,
                             },
-                            toast_ms,
+                            toast_ms.max(4500),
                         );
                     }
                     _ => {}
@@ -314,6 +314,23 @@ fn evaluate_snapshot_transition(
     SnapshotTransitionEffects {
         clear_ai_answer: screen_changed || ai_chat_closed || ai_chat_fresh_open,
         clear_search_outcome: screen_changed,
+    }
+}
+
+/// Select the non-empty answer text for `AiChatModal`, falling back to the alternate
+/// language field so switching UI language never renders a blank answer card.
+#[must_use]
+pub(crate) fn resolve_visible_answer_body(lang: Language, ans: &GroundedAnswer) -> &str {
+    let primary = match lang {
+        Language::Tamil => ans.answer_ta.as_str(),
+        Language::English => ans.answer_en.as_str(),
+    };
+    if !primary.trim().is_empty() {
+        primary
+    } else if !ans.answer_ta.trim().is_empty() {
+        ans.answer_ta.as_str()
+    } else {
+        ans.answer_en.as_str()
     }
 }
 
@@ -427,6 +444,34 @@ mod tests {
                 clear_ai_answer: false,
                 clear_search_outcome: false,
             }
+        );
+    }
+
+    #[test]
+    fn visible_answer_body_falls_back_when_ui_language_differs_from_answer() {
+        let en_only = GroundedAnswer {
+            answer_ta: String::new(),
+            answer_en: "Kural 50 honors harmonious family virtue.".to_string(),
+            cited_kurals: Vec::new(),
+            kb_hits: Vec::new(),
+            out_of_scope: false,
+            latency_ms: 12,
+        };
+        assert_eq!(
+            resolve_visible_answer_body(Language::Tamil, &en_only),
+            "Kural 50 honors harmonious family virtue."
+        );
+        let ta_only = GroundedAnswer {
+            answer_ta: "இல்வாழ்க்கை அறத்தின் சிறப்பைக் குறள் 50 கூறுகிறது.".to_string(),
+            answer_en: String::new(),
+            cited_kurals: Vec::new(),
+            kb_hits: Vec::new(),
+            out_of_scope: false,
+            latency_ms: 12,
+        };
+        assert_eq!(
+            resolve_visible_answer_body(Language::English, &ta_only),
+            "இல்வாழ்க்கை அறத்தின் சிறப்பைக் குறள் 50 கூறுகிறது."
         );
     }
 }

@@ -50,6 +50,15 @@ struct Cli {
 enum Cmd {
     /// Print expected offline model layout under `models/` and download helper command.
     Download,
+    /// Calibrate the Voice Age AI on live mic captures or WAV files (prints f0/F1-F3/VTL/probs).
+    CalibrateAge {
+        /// Path to workspace config.toml (default: auto-detect).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Calibration options: --count N --expect TIER --wav PATH --json PATH --max-secs N.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Run Phase 4 latency benchmarks for AgeClassifier, SemanticExplainer, and optional STT.
     Benchmark {
         /// Path to workspace config.toml (default: auto-detect).
@@ -136,6 +145,16 @@ fn main() -> Result<()> {
     };
     match command {
         Cmd::Download => cmd_download(),
+        Cmd::CalibrateAge { config, args } => {
+            let opts = kural_ai::parse_calibration_args(&args)
+                .map_err(|e| anyhow::anyhow!("{e}\n{}", kural_ai::CALIBRATION_USAGE))?;
+            let (cfg, _root) = load_config(config)?;
+            let code = kural_ai::execute_calibration_cli(&cfg, &opts);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Cmd::Benchmark { config } => cmd_benchmark(config),
         Cmd::Transcribe {
             wav,
@@ -456,6 +475,7 @@ fn benchmark_local_llm(cfg: &AppConfig, workspace_root: &Path) {
                     lang: Language::English,
                     age: AgeGroup::Youth,
                     seed_kural: Some(1),
+                    grounded_kurals: Vec::new(),
                 },
                 &cancel,
                 None,
@@ -535,6 +555,7 @@ fn benchmark_local_llm(cfg: &AppConfig, workspace_root: &Path) {
                 lang: Language::English,
                 age: AgeGroup::Youth,
                 seed_kural: Some(1),
+                grounded_kurals: Vec::new(),
             },
             &cancel,
             None,
@@ -765,17 +786,23 @@ fn cmd_synthesize(
         .collect();
     let (tx, mut rx) = mpsc::channel::<PcmChunk>(32);
     let cancel = CancellationToken::new();
+    let collector = std::thread::spawn(move || {
+        let mut all_samples: Vec<i16> = Vec::new();
+        let mut sample_rate_hz = 22_050_u32;
+        while let Some(chunk) = rx.blocking_recv() {
+            sample_rate_hz = chunk.sample_rate_hz;
+            all_samples.extend_from_slice(&chunk.samples);
+        }
+        (all_samples, sample_rate_hz)
+    });
 
     let t0 = Instant::now();
-    engine.synthesize_streaming(&chunks_owned, lang, speed, &cancel, &tx)?;
+    let synth_res = engine.synthesize_streaming(&chunks_owned, lang, speed, &cancel, &tx);
     drop(tx);
-
-    let mut all_samples: Vec<i16> = Vec::new();
-    let mut sample_rate_hz = 22_050_u32;
-    while let Ok(chunk) = rx.try_recv() {
-        sample_rate_hz = chunk.sample_rate_hz;
-        all_samples.extend_from_slice(&chunk.samples);
-    }
+    let (all_samples, sample_rate_hz) = collector
+        .join()
+        .unwrap_or_else(|_| (Vec::new(), 22_050_u32));
+    synth_res?;
 
     let wav_bytes = encode_wav_mono_i16(&all_samples, sample_rate_hz);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;

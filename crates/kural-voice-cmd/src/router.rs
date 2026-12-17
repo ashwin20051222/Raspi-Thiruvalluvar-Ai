@@ -1,6 +1,6 @@
 use crate::parser::{
     AnchoredNumber, extract_anchored_number, fuzzy_phrase_matches, is_likely_question,
-    normalize_for_matching, parse_quiz_choice,
+    normalize_for_matching, parse_quiz_choice, references_active_kural,
 };
 use kural_core::{
     AgeGroup, AppScreen, BackendCommand, BilingualCopy, CompactTabHint, Language, ModalKind,
@@ -748,10 +748,24 @@ pub fn route_transcript(raw: &str, _lang: Language, ctx: RouterContext) -> Voice
     let nfc_trimmed = normalize_nfc_trimmed(raw);
     let (toast_ta, toast_en) = format_voice_toast(&nfc_trimmed);
 
+    // Always extract an explicit Kural number BEFORE `is_likely_question` so questions like
+    // `"Explain Kural 50"` or `"குறள் 50 விளக்கம்"` never inherit a stale on-screen Kural.
+    let explicit_kural = match extract_anchored_number(&nfc_trimmed) {
+        Some(AnchoredNumber::Kural(n)) if (1..=1330).contains(&n) => Some(n as u16),
+        _ => None,
+    };
+    let resolved_seed_kural = explicit_kural.or_else(|| {
+        if references_active_kural(&nfc_trimmed) {
+            Some(ctx.active_kural)
+        } else {
+            None
+        }
+    });
+
     let fallback = |query: String| VoiceRouteOutcome {
         cmd: BackendCommand::AskAiQuestion {
             query,
-            seed_kural: Some(ctx.active_kural),
+            seed_kural: resolved_seed_kural,
         },
         compact_tab: None,
         toast_ta: toast_ta.clone(),
@@ -1605,6 +1619,61 @@ mod tests {
             route_transcript("What is wealth in Kural?", Language::English, ctx).cmd,
             BackendCommand::AskAiQuestion { .. }
         ));
+    }
+
+    #[test]
+    fn isolates_question_kural_from_active_screen_kural() {
+        let ctx = RouterContext {
+            screen: AppScreen::Adult,
+            modal: None,
+            active_kural: 391,
+            active_scholar: Scholar::MuVa,
+            speech_speed: 1.0,
+            muted: false,
+        };
+
+        assert_eq!(
+            route_transcript("Explain Kural 50", Language::English, ctx).cmd,
+            BackendCommand::AskAiQuestion {
+                query: "Explain Kural 50".to_string(),
+                seed_kural: Some(50),
+            }
+        );
+        assert_eq!(
+            route_transcript("குறள் 50 விளக்கம் சொல்", Language::Tamil, ctx).cmd,
+            BackendCommand::AskAiQuestion {
+                query: "குறள் 50 விளக்கம் சொல்".to_string(),
+                seed_kural: Some(50),
+            }
+        );
+        assert_eq!(
+            route_transcript("50 வது குறள் விளக்கம்", Language::Tamil, ctx).cmd,
+            BackendCommand::AskAiQuestion {
+                query: "50 வது குறள் விளக்கம்".to_string(),
+                seed_kural: Some(50),
+            }
+        );
+        assert_eq!(
+            route_transcript("Explain this kural", Language::English, ctx).cmd,
+            BackendCommand::AskAiQuestion {
+                query: "Explain this kural".to_string(),
+                seed_kural: Some(391),
+            }
+        );
+        assert_eq!(
+            route_transcript("இந்தக் குறள் விளக்கம்", Language::Tamil, ctx).cmd,
+            BackendCommand::AskAiQuestion {
+                query: "இந்தக் குறள் விளக்கம்".to_string(),
+                seed_kural: Some(391),
+            }
+        );
+        assert_eq!(
+            route_transcript("நட்பு பற்றி சொல்லுங்கள்", Language::Tamil, ctx).cmd,
+            BackendCommand::AskAiQuestion {
+                query: "நட்பு பற்றி சொல்லுங்கள்".to_string(),
+                seed_kural: None,
+            }
+        );
     }
 
     #[test]

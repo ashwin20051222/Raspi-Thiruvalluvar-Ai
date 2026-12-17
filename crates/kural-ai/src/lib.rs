@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 mod age;
+mod age_calibration;
 mod error;
 mod eval;
 mod explainer;
@@ -28,6 +29,12 @@ mod vad;
 pub use age::{
     AgeClassificationReport, AgeClassifier, VocalTractFeatures, extract_vocal_tract_features,
 };
+pub use age_calibration::{
+    CALIBRATION_USAGE, CalibrationFeatures, CalibrationOptions, CalibrationReport, CalibrationRow,
+    CalibrationSummary, analyze_capture, captured_audio_from_samples, execute_calibration_cli,
+    parse_calibration_args, parse_tier, permissive_config, render_summary, render_table,
+    run_age_calibration, summarize,
+};
 pub use error::AiError;
 pub use eval::{
     EvalCase, EvalCaseResult, EvalSlice, EvalSummary, SliceSummary, compute_eval_summary,
@@ -35,9 +42,9 @@ pub use eval::{
 };
 pub use explainer::SemanticExplainer;
 pub use llm::{
-    LlamaServerGuard, LlmAnswer, LlmRequest, LlmSentenceChunker, LlmStreamMetrics, LocalLlmClient,
-    ThinkTagStripper, build_chat_completion_payload, build_system_prompt,
-    discover_llama_server_bin, discover_llm_gguf_model,
+    GroundedKuralContext, LlamaServerGuard, LlmAnswer, LlmRequest, LlmSentenceChunker,
+    LlmStreamMetrics, LocalLlmClient, ThinkTagStripper, build_chat_completion_payload,
+    build_system_prompt, discover_llama_server_bin, discover_llm_gguf_model,
 };
 pub use reranker::{
     RERANKER_FEATURE_DIM, RERANKER_MODEL_REL_PATH, RerankCorpusCache, Stage2Reranker,

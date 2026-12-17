@@ -10,6 +10,9 @@ mod speech_text;
 
 pub use controller::{BackendHandle, synthesize_voice_age_probe_pcm};
 pub use error::BackendError;
+pub use kural_ai::{
+    CALIBRATION_USAGE, CalibrationOptions, execute_calibration_cli, parse_calibration_args,
+};
 
 use std::sync::Once;
 use tracing_subscriber::EnvFilter;

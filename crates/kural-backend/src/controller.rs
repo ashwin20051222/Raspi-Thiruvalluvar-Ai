@@ -3,9 +3,9 @@ use crate::ai_worker::{AiWorkerHandle, SpeechCapabilities};
 use crate::speech_text::{build_speech_payload, govern_speech_payload, resolve_effective_scholar};
 use chrono::{Days, Local};
 use kural_ai::{
-    AgeClassifier, AiError, LlamaServerGuard, LlmRequest, LocalLlmClient, RagTraceSpan,
-    SherpaSileroVad, StageLatencies, TraceSinkHandle, current_utc_rfc3339, detect_text_language,
-    next_trace_id,
+    AgeClassifier, AiError, GroundedKuralContext, LlamaServerGuard, LlmRequest, LocalLlmClient,
+    RagTraceSpan, SherpaSileroVad, StageLatencies, TraceSinkHandle, current_utc_rfc3339,
+    detect_text_language, next_trace_id,
 };
 use kural_audio::{
     AudioError, AudioHandle, CapturedAudio, EarconKind, MAX_VOICE_TURNS, VadBackend,
@@ -14,8 +14,8 @@ use kural_audio::{
 use kural_core::{
     AGE_MODE_OPENED_ADULT, AGE_MODE_OPENED_KIDS, AGE_MODE_OPENED_YOUTH, AUTO_SPEAK_OFF_NOTICE,
     AUTO_SPEAK_ON_NOTICE, ActiveFilter, AgeDetection, AgeGroup, AgeOutcome, AppConfig, AppScreen,
-    AudioPlaybackStatus, AudioState, BackendCommand, CaptureMode, CorpusCatalog, GroundedAnswer,
-    KuralSummary, ModalKind, NOTHING_TO_REPLAY_NOTICE, OOS_VOICE_TTS_REFUSAL,
+    AudioPlaybackStatus, AudioState, BackendCommand, CaptureMode, CorpusCatalog, FullKural,
+    GroundedAnswer, KuralSummary, ModalKind, NOTHING_TO_REPLAY_NOTICE, OOS_VOICE_TTS_REFUSAL,
     PARIMEL_FALLBACK_NOTICE, REPLAY_AUDIO_NOTICE, REPLAY_FULL_EXCHANGE_NOTICE,
     REPLAY_USER_VOICE_NOTICE, RetryReason, Scholar, SystemHealth, UiSnapshot, UiTransientEvent,
     VOICE_ADHIKARAM_RANGE_ERROR, VOICE_KURAL_RANGE_ERROR, VOICE_LOOP_OFF_NOTICE,
@@ -25,8 +25,9 @@ use kural_core::{
 };
 use kural_db::{KuralDb, UserStateStore};
 use kural_voice_cmd::{
-    DetectedSpokenLanguage, LanguageDetectSource, RouterContext, detect_spoken_language_from_text,
-    is_likely_question, parse_quiz_choice, resolve_start_spoken_language,
+    AnchoredNumber, DetectedSpokenLanguage, LanguageDetectSource, RouterContext,
+    detect_spoken_language_from_text, extract_anchored_number, is_likely_question,
+    parse_quiz_choice, references_active_kural, resolve_start_spoken_language,
     validate_voice_transcript,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -154,7 +155,7 @@ fn record_llm_trace_span(
             total_ms: ans.latency_ms,
             ..StageLatencies::default()
         },
-        cited_kurals: Vec::new(),
+        cited_kurals: ans.cited_kurals.iter().map(|k| k.kural.number).collect(),
         max_vec_cosine: 0.0,
         max_rrf_score: 0.0,
         rerank_top_score: None,
@@ -168,10 +169,85 @@ fn record_llm_trace_span(
 fn local_llm_unavailable_msg(err: &AiError) -> BilingualMsg {
     match err {
         AiError::Timeout { timeout_ms, .. } => ai_inference_timeout_msg(*timeout_ms),
+        AiError::Inference(detail) if detail.contains("503") => BilingualMsg {
+            ta: "உள்ளூர் AI மாதிரி இன்னும் ஏற்றப்படுகிறது (HTTP 503). சில வினாடிகள் கழித்து மீண்டும் முயற்சிக்கவும்.".to_string(),
+            en: "Local AI model is still loading (HTTP 503). Please try again in a few seconds.".to_string(),
+        },
+        AiError::Inference(detail) if detail.contains("empty response") => BilingualMsg {
+            ta: "உள்ளூர் AI மாதிரி வெற்றுப் பதிலை அளித்தது. தயவுசெய்து மீண்டும் கேட்கவும்.".to_string(),
+            en: "Local AI returned an empty response. Please try asking again.".to_string(),
+        },
+        AiError::Inference(detail)
+            if detail.contains("unreachable") || detail.contains("Connection") =>
+        {
+            BilingualMsg {
+                ta: "உள்ளூர் AI மாதிரி தயாராக இல்லை. சிறிது நேரம் கழித்து மீண்டும் முயற்சிக்கவும்.".to_string(),
+                en: "Local AI model is starting or unavailable. Please try again shortly.".to_string(),
+            }
+        }
+        AiError::Inference(detail) => BilingualMsg {
+            ta: format!("உள்ளூர் AI சேவைப் பிழை: {detail}"),
+            en: format!("Local AI service error: {detail}"),
+        },
         _ => BilingualMsg {
             ta: "உள்ளூர் AI மாதிரி தயாராக இல்லை. சிறிது நேரம் கழித்து மீண்டும் முயற்சிக்கவும்.".to_string(),
             en: "Local AI model is starting or unavailable. Please try again shortly.".to_string(),
         },
+    }
+}
+
+fn build_grounded_kural_context(fk: &FullKural) -> GroundedKuralContext {
+    let meaning_ta = if !fk.kural.meaning_mu_va.trim().is_empty() {
+        fk.kural.meaning_mu_va.trim().to_string()
+    } else {
+        fk.kural.meaning_solomon.trim().to_string()
+    };
+    let trans_en = fk.kural.translation_en.trim();
+    let expl_en = fk.kural.explanation_en.trim();
+    let meaning_en = if !expl_en.is_empty() && expl_en != trans_en {
+        if trans_en.is_empty() {
+            expl_en.to_string()
+        } else {
+            format!("{trans_en} ({expl_en})")
+        }
+    } else {
+        trans_en.to_string()
+    };
+    GroundedKuralContext {
+        number: fk.kural.number,
+        line1_ta: fk.kural.line1_ta.clone(),
+        line2_ta: fk.kural.line2_ta.clone(),
+        meaning_ta,
+        meaning_en,
+        adhikaram_ta: fk.adhikaram.name_ta.clone(),
+        adhikaram_en: fk.adhikaram.name_en.clone(),
+    }
+}
+
+fn build_verified_db_fallback_answer(verified: &[FullKural], latency_ms: u32) -> GroundedAnswer {
+    let fk = &verified[0];
+    let ctx = build_grounded_kural_context(fk);
+    let answer_ta = format!(
+        "உள்ளூர் AI தற்காலிகமாக கிடைக்கவில்லை; சரிபார்க்கப்பட்ட திருக்குறள் #{} பொருள்: {} {}. {}",
+        fk.kural.number,
+        ctx.line1_ta.trim(),
+        ctx.line2_ta.trim(),
+        ctx.meaning_ta
+    );
+    let answer_en = format!(
+        "Local AI is temporarily unavailable; verified Kural #{} meaning: {} {}. {}",
+        fk.kural.number,
+        ctx.line1_ta.trim(),
+        ctx.line2_ta.trim(),
+        ctx.meaning_en
+    );
+    GroundedAnswer {
+        answer_ta,
+        answer_en,
+        cited_kurals: verified.to_vec(),
+        kb_hits: Vec::new(),
+        out_of_scope: false,
+        latency_ms,
     }
 }
 
@@ -747,6 +823,7 @@ struct BackendController {
     internal_rx: mpsc::Receiver<InternalMsg>,
     pool: Vec<u16>,
     last_ai_answer: Option<GroundedAnswer>,
+    session_locked_age: Option<AgeGroup>,
 
     nav_epoch: u64,
     voice_session_id: u64,
@@ -814,6 +891,7 @@ impl BackendController {
             internal_rx,
             pool,
             last_ai_answer: None,
+            session_locked_age: None,
             nav_epoch: 0,
             voice_session_id: 0,
             tts_epoch: 0,
@@ -991,6 +1069,7 @@ impl BackendController {
                 match screen {
                     AppScreen::Start => {
                         self.state.screen = AppScreen::Start;
+                        self.session_locked_age = None;
                         self.last_ai_answer = None;
                         self.active_content_key = None;
                         self.state.can_replay_tts = false;
@@ -1309,6 +1388,13 @@ impl BackendController {
                     self.apply_speech_caps(c);
                 }
                 if session_id != self.voice_session_id || nav_epoch != self.nav_epoch {
+                    tracing::info!(
+                        session_id,
+                        current_session = self.voice_session_id,
+                        nav_epoch,
+                        current_nav = self.nav_epoch,
+                        "Skipping VoiceAiDone due to navigation/session epoch change"
+                    );
                     return;
                 }
                 self.active_voice_task = None;
@@ -1375,6 +1461,13 @@ impl BackendController {
                 result,
             } => {
                 if session_id != self.voice_session_id || nav_epoch != self.nav_epoch {
+                    tracing::info!(
+                        session_id,
+                        current_session = self.voice_session_id,
+                        nav_epoch,
+                        current_nav = self.nav_epoch,
+                        "Skipping VoiceAiDone due to navigation/session epoch change"
+                    );
                     return;
                 }
                 match result {
@@ -1448,6 +1541,11 @@ impl BackendController {
                 result,
             } => {
                 if ai_epoch != self.ai_epoch {
+                    tracing::info!(
+                        ai_epoch,
+                        current_ai = self.ai_epoch,
+                        "Skipping TextAiDone because a newer question superseded it"
+                    );
                     return;
                 }
                 match result {
@@ -1687,6 +1785,7 @@ impl BackendController {
     }
 
     fn switch_age_screen(&mut self, age: AgeGroup) {
+        self.session_locked_age = Some(age);
         self.state.screen = AppScreen::from(age);
         self.state.modal = None;
         self.last_ai_answer = None;
@@ -1864,7 +1963,6 @@ impl BackendController {
 
         let capture_fut = self.audio.start_capture_queued(capture_mode);
         let clf = self.age_classifier.clone();
-        let age_ai_cfg = self.config.age_ai.clone();
         let inference_timeout = Duration::from_millis(self.config.ai.inference_timeout_ms);
         let ai_worker = self.ai_worker.clone();
         let internal_tx = self.internal_tx.clone();
@@ -1948,23 +2046,10 @@ impl BackendController {
             let (outcome, samples_16k) = match tokio::time::timeout(
                 inference_timeout,
                 tokio::task::spawn_blocking(move || {
-                    let mut report = clf.classify_with_diagnostics(&captured);
-                    if matches!(report.outcome, AgeOutcome::Retry(RetryReason::TooShort))
-                        && captured.voiced_ms >= 400
-                        && captured.snr_db.is_finite()
-                        && captured.snr_db >= age_ai_cfg.min_snr_db
-                        && captured.clipping_ratio.is_finite()
-                        && captured.clipping_ratio < age_ai_cfg.max_clipping_ratio
-                        && captured.rms_level.is_finite()
-                        && captured.rms_level >= 0.005
-                    {
-                        let mut relaxed_cfg = age_ai_cfg;
-                        relaxed_cfg.min_voiced_ms = 400;
-                        report =
-                            AgeClassifier::new(relaxed_cfg).classify_with_diagnostics(&captured);
-                    }
+                    let report = clf.classify_with_diagnostics(&captured);
                     let (
-                        f0_hz,
+                        f0_median,
+                        f0_iqr,
                         f1_hz,
                         f2_hz,
                         f3_hz,
@@ -1974,6 +2059,7 @@ impl BackendController {
                     ) = match report.features.as_ref() {
                         Some(f) => (
                             f.f0_median,
+                            f.f0_iqr,
                             f.f1_hz,
                             f.f2_hz,
                             f.f3_hz,
@@ -1981,17 +2067,20 @@ impl BackendController {
                             f.formant_dispersion_hz,
                             f.formant_frames_used,
                         ),
-                        None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0),
+                        None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0),
                     };
-                    let predicted_tier = match &report.outcome {
-                        AgeOutcome::Detected(det) => Some(det.age),
-                        AgeOutcome::Retry(_) => None,
+                    let (predicted_tier, confidence, low_confidence) = match &report.outcome {
+                        AgeOutcome::Detected(det) => {
+                            (Some(det.age), det.confidence, det.low_confidence)
+                        }
+                        AgeOutcome::Retry(_) => (None, 0.0, false),
                     };
                     tracing::info!(
                         voiced_ms = captured.voiced_ms,
                         snr_db = captured.snr_db,
                         rms_level = captured.rms_level,
-                        f0_hz,
+                        f0_median,
+                        f0_iqr,
                         f1_hz,
                         f2_hz,
                         f3_hz,
@@ -2001,6 +2090,9 @@ impl BackendController {
                         prob_kids = report.class_probs[0],
                         prob_youth = report.class_probs[1],
                         prob_adult = report.class_probs[2],
+                        confidence,
+                        confidence_margin = report.confidence_margin,
+                        low_confidence,
                         ?predicted_tier,
                         outcome = ?report.outcome,
                         "Start-screen acoustic age classification completed"
@@ -2193,9 +2285,11 @@ impl BackendController {
                 })
         });
 
-        let Some(target_age) =
-            resolve_start_voice_age_route(&data.outcome, data.transcript.as_deref())
-        else {
+        let Some(target_age) = resolve_session_gated_age_route(
+            &data.outcome,
+            data.transcript.as_deref(),
+            self.session_locked_age,
+        ) else {
             if resolved_lang.source == LanguageDetectSource::ExplicitKeyword
                 && resolved_lang.language != self.state.prefs.lang
             {
@@ -2213,6 +2307,29 @@ impl BackendController {
                         message_ta: msg.ta,
                         message_en: msg.en,
                     });
+                } else {
+                    match &data.outcome {
+                        AgeOutcome::Detected(_) => {
+                            self.emit_event(UiTransientEvent::InfoToast {
+                                message_ta: "குரல் வயது உறுதியாகவில்லை — மீண்டும் தெளிவாகப் பேசுங்கள் அல்லது கீழே உள்ள வயது அட்டையைத் தட்டவும்.".to_string(),
+                                message_en: "Voice age uncertain — please speak clearly again or tap your age card below.".to_string(),
+                            });
+                        }
+                        AgeOutcome::Retry(RetryReason::TooShort) => {
+                            let msg = retry_copy(RetryReason::TooShort);
+                            self.emit_event(UiTransientEvent::InfoToast {
+                                message_ta: msg.ta.to_string(),
+                                message_en: msg.en.to_string(),
+                            });
+                        }
+                        AgeOutcome::Retry(reason) => {
+                            let msg = retry_copy(*reason);
+                            self.emit_event(UiTransientEvent::InfoToast {
+                                message_ta: msg.ta.to_string(),
+                                message_en: msg.en.to_string(),
+                            });
+                        }
+                    }
                 }
             }
             self.emit_event(UiTransientEvent::AgeResult(data.outcome));
@@ -2742,16 +2859,37 @@ impl BackendController {
             CancellationToken::new()
         };
 
+        let explicit_kural = match extract_anchored_number(&launch.query) {
+            Some(AnchoredNumber::Kural(n)) if (1..=1330).contains(&n) => Some(n as u16),
+            _ => None,
+        };
+        let deictic_active = explicit_kural.is_none() && references_active_kural(&launch.query);
+        let effective_seed_kural = explicit_kural.or_else(|| {
+            if deictic_active {
+                launch
+                    .seed_kural
+                    .or(Some(self.state.current_kural.kural.number))
+            } else {
+                None
+            }
+        });
+
         let tts_epoch = self.tts_epoch;
         let nav_epoch = self.nav_epoch;
         let kural_number = self.state.current_kural.kural.number;
         let speed_pct = (snap_speech_speed(launch.speed) * 100.0).round() as u32;
         let cache_key = compute_tts_cache_key(
-            hash_tts_content(&format!("llm-s{speed_pct}:{}", launch.query)),
+            hash_tts_content(&format!(
+                "llm-s{speed_pct}:{:?}:{}",
+                effective_seed_kural, launch.query
+            )),
             lang_code(launch.lang),
             4,
             self.active_tts_model_fingerprint,
         );
+        let corpus = self.corpus.clone();
+        let min_vec_cos = self.config.ai.min_vec_candidate_cosine;
+        let min_rrf_score = self.config.ai.oos_min_rrf_score;
         let llm_client = self.llm_client.clone();
         let audio = self.audio.clone();
         let ai_worker = self.ai_worker.clone();
@@ -2762,9 +2900,56 @@ impl BackendController {
         let has_user_audio = launch.captured_user_16k.is_some();
 
         let handle = tokio::spawn(async move {
+            let turn_started = Instant::now();
             if let (Some(tid), Some(pcm)) = (launch.turn_id, launch.captured_user_16k) {
                 let _ = audio.record_voice_turn_user(tid, pcm).await;
             }
+
+            let verified_kurals: Vec<FullKural> = tokio::task::spawn_blocking({
+                let corpus = corpus.clone();
+                let query = launch.query.clone();
+                move || -> Vec<FullKural> {
+                    if let Some(num) = effective_seed_kural
+                        && let Ok(full) = corpus.get_kural_full(num)
+                    {
+                        return vec![full];
+                    }
+                    if let Ok(hybrid) =
+                        corpus.search_hybrid_rrf(&query, None, min_vec_cos, RRF_K, 3)
+                    {
+                        let confident = hybrid.has_exact_or_fts_match
+                            || hybrid.max_rrf_score >= min_rrf_score
+                            || hybrid.max_vec_cosine >= min_vec_cos;
+                        if confident {
+                            let mut out = Vec::new();
+                            for hit in hybrid.outcome.hits.into_iter().take(2) {
+                                if let Ok(full) = corpus.get_kural_full(hit.kural.number) {
+                                    out.push(full);
+                                }
+                            }
+                            return out;
+                        }
+                    }
+                    Vec::new()
+                }
+            })
+            .await
+            .unwrap_or_default();
+
+            if task_cancel.is_cancelled() {
+                tracing::info!(
+                    query = %launch.query.trim(),
+                    ?effective_seed_kural,
+                    "AI Q&A turn cancelled after DB grounding lookup"
+                );
+                return;
+            }
+
+            let grounded_kurals: Vec<GroundedKuralContext> = verified_kurals
+                .iter()
+                .map(build_grounded_kural_context)
+                .collect();
+            let cited_nums: Vec<u16> = verified_kurals.iter().map(|k| k.kural.number).collect();
 
             struct StreamedTtsResult {
                 caps: Option<SpeechCapabilities>,
@@ -2891,14 +3076,16 @@ impl BackendController {
                 query: launch.query.clone(),
                 lang: launch.lang,
                 age: launch.age,
-                seed_kural: launch.seed_kural,
+                seed_kural: effective_seed_kural,
+                grounded_kurals,
             };
             let llm_res = llm_client
                 .stream_answer(&req, &task_cancel, tokio_sent_tx)
                 .await;
 
-            let (done_res, streamed_tts) = match llm_res {
+            let (done_res, streamed_tts, llm_status, answer_chars) = match llm_res {
                 Ok(llm_ans) => {
+                    let answer_chars = llm_ans.text.chars().count();
                     let (answer_ta, answer_en) = match launch.lang {
                         kural_core::Language::Tamil => (llm_ans.text.clone(), String::new()),
                         kural_core::Language::English => (String::new(), llm_ans.text.clone()),
@@ -2906,7 +3093,7 @@ impl BackendController {
                     let ans = GroundedAnswer {
                         answer_ta,
                         answer_en,
-                        cited_kurals: Vec::new(),
+                        cited_kurals: verified_kurals,
                         kb_hits: Vec::new(),
                         out_of_scope: false,
                         latency_ms: llm_ans.metrics.total_ms.min(u64::from(u32::MAX)) as u32,
@@ -2920,9 +3107,15 @@ impl BackendController {
                         llm_ans.metrics.ttft_ms,
                         degraded_mode,
                     );
-                    (Ok(ans), tts_join.is_some())
+                    (Ok(ans), tts_join.is_some(), "ok".to_string(), answer_chars)
                 }
                 Err(AiError::Cancelled) => {
+                    tracing::info!(
+                        query = %launch.query.trim(),
+                        ?effective_seed_kural,
+                        db_hits = ?cited_nums,
+                        "Local LLM turn cancelled before completion"
+                    );
                     task_cancel.cancel();
                     audio.stop_playback_nowait();
                     if let Some(j) = tts_join {
@@ -2944,6 +3137,13 @@ impl BackendController {
                     return;
                 }
                 Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        query = %launch.query.trim(),
+                        ?effective_seed_kural,
+                        db_hits = ?cited_nums,
+                        "Local LLM inference failed"
+                    );
                     task_cancel.cancel();
                     audio.stop_playback_nowait();
                     if let Some(j) = tts_join {
@@ -2965,9 +3165,48 @@ impl BackendController {
                             .await;
                     }
                     tts_join = None;
-                    (Err(local_llm_unavailable_msg(&err)), false)
+                    if !verified_kurals.is_empty() {
+                        let fallback_ans = build_verified_db_fallback_answer(
+                            &verified_kurals,
+                            turn_started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32,
+                        );
+                        let chars = fallback_ans.answer_en.chars().count();
+                        record_llm_trace_span(
+                            &trace_sink,
+                            launch.age,
+                            launch.lang,
+                            launch.query.clone(),
+                            &fallback_ans,
+                            0,
+                            true,
+                        );
+                        (
+                            Ok(fallback_ans),
+                            false,
+                            format!("db_fallback_after_err: {err}"),
+                            chars,
+                        )
+                    } else {
+                        (
+                            Err(local_llm_unavailable_msg(&err)),
+                            false,
+                            format!("error: {err}"),
+                            0,
+                        )
+                    }
                 }
             };
+
+            tracing::info!(
+                query = %launch.query.trim(),
+                ?effective_seed_kural,
+                db_hits = ?cited_nums,
+                llm_status = %llm_status,
+                answer_chars,
+                streamed_tts,
+                tts_enabled = launch.should_stream_tts,
+                "End-to-end AI Q&A turn finished"
+            );
 
             match launch.target_kind {
                 LlmTurnKind::Voice {
@@ -2979,7 +3218,7 @@ impl BackendController {
                             session_id,
                             nav_epoch: voice_nav_epoch,
                             turn_id: launch.turn_id,
-                            seed_kural: launch.seed_kural,
+                            seed_kural: effective_seed_kural,
                             lang: launch.lang,
                             already_streamed_tts: streamed_tts,
                             result: done_res,
@@ -3803,10 +4042,11 @@ fn match_age_keyword_token(tok: &str) -> Option<AgeGroup> {
     None
 }
 
-/// Resolve Start-screen voice age route: explicit spoken keywords override acoustic age.
-fn resolve_start_voice_age_route(
+/// Apply low-confidence confirmation and session-lock hysteresis on Start-screen routing.
+fn resolve_session_gated_age_route(
     outcome: &AgeOutcome,
     transcript: Option<&str>,
+    session_locked_age: Option<AgeGroup>,
 ) -> Option<AgeGroup> {
     if let Some(raw) = transcript {
         for tok in tokenize_start_utterance(raw) {
@@ -3815,9 +4055,12 @@ fn resolve_start_voice_age_route(
             }
         }
     }
+    if let Some(locked) = session_locked_age {
+        return Some(locked);
+    }
     match outcome {
-        AgeOutcome::Detected(det) => Some(det.age),
-        AgeOutcome::Retry(_) => None,
+        AgeOutcome::Detected(det) if !det.low_confidence => Some(det.age),
+        AgeOutcome::Detected(_) | AgeOutcome::Retry(_) => None,
     }
 }
 
@@ -4003,6 +4246,7 @@ mod tests {
 
     struct MockLlmServer {
         endpoint: String,
+        captured_requests: Arc<Mutex<Vec<String>>>,
         stop_tx: Option<std::sync::mpsc::Sender<()>>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
@@ -4024,6 +4268,8 @@ mod tests {
 
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<String>(1);
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let captured_requests = Arc::new(Mutex::new(Vec::new()));
+        let cap_clone = Arc::clone(&captured_requests);
 
         let thread = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -4044,6 +4290,7 @@ mod tests {
                     let Ok(Ok((mut sock, _))) = accept_res else {
                         continue;
                     };
+                    let cap_req = Arc::clone(&cap_clone);
                     tokio::spawn(async move {
                         let mut raw = Vec::with_capacity(4096);
                         let mut buf = [0u8; 2048];
@@ -4080,7 +4327,10 @@ mod tests {
                             }
                         }
 
-                        let req_text = String::from_utf8_lossy(&raw);
+                        let req_text = String::from_utf8_lossy(&raw).into_owned();
+                        if let Ok(mut guard) = cap_req.lock() {
+                            guard.push(req_text.clone());
+                        }
                         let is_tamil = req_text.contains("நீங்கள் திருவள்ளுவர்");
                         let reply = if is_tamil { reply_ta } else { reply_en };
 
@@ -4119,6 +4369,7 @@ mod tests {
         let endpoint = ready_rx.recv().expect("mock server endpoint");
         MockLlmServer {
             endpoint,
+            captured_requests,
             stop_tx: Some(stop_tx),
             thread: Some(thread),
         }
@@ -4569,57 +4820,63 @@ mod tests {
     #[test]
     fn resolve_start_voice_age_route_handles_acoustic_keywords_and_retry() {
         assert_eq!(
-            resolve_start_voice_age_route(&make_detected_outcome(AgeGroup::Kids), None),
+            resolve_session_gated_age_route(&make_detected_outcome(AgeGroup::Kids), None, None),
             Some(AgeGroup::Kids)
         );
         assert_eq!(
-            resolve_start_voice_age_route(&make_detected_outcome(AgeGroup::Youth), Some("hello")),
+            resolve_session_gated_age_route(
+                &make_detected_outcome(AgeGroup::Youth),
+                Some("hello"),
+                None
+            ),
             Some(AgeGroup::Youth)
         );
         assert_eq!(
-            resolve_start_voice_age_route(&make_detected_outcome(AgeGroup::Adult), None),
+            resolve_session_gated_age_route(&make_detected_outcome(AgeGroup::Adult), None, None),
             Some(AgeGroup::Adult)
         );
 
         // Explicit English & Tamil keywords override acoustic detection or Retry.
         let retry = AgeOutcome::Retry(RetryReason::TooShort);
-        assert_eq!(resolve_start_voice_age_route(&retry, None), None);
+        assert_eq!(resolve_session_gated_age_route(&retry, None, None), None);
         assert_eq!(
-            resolve_start_voice_age_route(&retry, Some("I am a kid")),
+            resolve_session_gated_age_route(&retry, Some("I am a kid"), None),
             Some(AgeGroup::Kids)
         );
         assert_eq!(
-            resolve_start_voice_age_route(
+            resolve_session_gated_age_route(
                 &make_detected_outcome(AgeGroup::Adult),
-                Some("சிறுவர் பகுதி")
+                Some("சிறுவர் பகுதி"),
+                None
             ),
             Some(AgeGroup::Kids)
         );
         assert_eq!(
-            resolve_start_voice_age_route(&retry, Some("குழந்தை")),
+            resolve_session_gated_age_route(&retry, Some("குழந்தை"), None),
             Some(AgeGroup::Kids)
         );
         assert_eq!(
-            resolve_start_voice_age_route(&retry, Some("Open youth student mode")),
+            resolve_session_gated_age_route(&retry, Some("Open youth student mode"), None),
             Some(AgeGroup::Youth)
         );
         assert_eq!(
-            resolve_start_voice_age_route(&retry, Some("இளைஞர் மாணவர்")),
+            resolve_session_gated_age_route(&retry, Some("இளைஞர் மாணவர்"), None),
             Some(AgeGroup::Youth)
         );
         assert_eq!(
-            resolve_start_voice_age_route(
+            resolve_session_gated_age_route(
                 &make_detected_outcome(AgeGroup::Kids),
-                Some("elder scholar")
+                Some("elder scholar"),
+                None
             ),
             Some(AgeGroup::Adult)
         );
         assert_eq!(
-            resolve_start_voice_age_route(&retry, Some("பெரியவர் அறிஞர்")),
+            resolve_session_gated_age_route(&retry, Some("பெரியவர் அறிஞர்"), None),
             Some(AgeGroup::Adult)
         );
         assert_eq!(
-            resolve_start_voice_age_route(&retry, Some("பெரியோர்")),
+            resolve_session_gated_age_route(&retry, Some("பெரியோர்"), None),
             Some(AgeGroup::Adult)
         );
     }
@@ -5312,7 +5569,7 @@ mod tests {
         assert!(parsed.redacted_query.contains("[REDACTED_EMAIL]"));
         assert!(parsed.redacted_query.contains("[REDACTED_PHONE]"));
         assert_eq!(parsed.route, "local_llm");
-        assert!(parsed.cited_kurals.is_empty());
+        assert_eq!(parsed.cited_kurals, vec![1]);
         assert!(!content.contains("test.user@example.com"));
         assert!(!content.contains("9876543210"));
         assert!(!lines[0].contains("samples_16k"));
@@ -5876,7 +6133,7 @@ mod tests {
     }
 
     #[test]
-    fn qa_pipeline_streams_local_llm_sentences_directly_to_tts_without_db_rag() {
+    fn qa_pipeline_streams_local_llm_with_db_grounding_and_active_kural_isolation() {
         let tmp = TempDir::new().expect("tempdir");
         let mock_llm = spawn_mock_llm_sse_server(
             "அன்பே வாழ்க்கையின் உயிர். எல்லோருக்கும் உதவுவோம்.",
@@ -5888,11 +6145,13 @@ mod tests {
         let mut events = handle.subscribe_events();
         let rt = tokio::runtime::Runtime::new().unwrap();
 
+        // 1. Open screen Kural #391, then ask about Kural #50 -> must ground #50 (not #391).
         handle.dispatch(BackendCommand::SetLanguage(Language::English));
         handle.dispatch(BackendCommand::SelectAge(AgeGroup::Kids));
+        handle.dispatch(BackendCommand::OpenKural(391));
         handle.dispatch(BackendCommand::AskAiQuestion {
-            query: "Why is kindness important?".to_string(),
-            seed_kural: None,
+            query: "Explain Kural 50".to_string(),
+            seed_kural: Some(391),
         });
 
         let evt = rt
@@ -5908,33 +6167,81 @@ mod tests {
             "Kindness shines brighter than gold. Speak truth always."
         );
         assert!(ans.answer_ta.is_empty());
-        assert!(
-            ans.cited_kurals.is_empty() && ans.kb_hits.is_empty(),
-            "Q&A must not fall back to or populate SQLite RAG hits"
+        assert_eq!(
+            ans.cited_kurals
+                .iter()
+                .map(|k| k.kural.number)
+                .collect::<Vec<_>>(),
+            vec![50],
+            "explicit Kural 50 query must ground #50 even when #391 is active"
         );
         assert!(!ans.out_of_scope);
+        {
+            let reqs = mock_llm.captured_requests.lock().unwrap();
+            let last_req = reqs.last().expect("captured request 1");
+            assert!(
+                last_req.contains("Verified Kural #50"),
+                "system prompt must inject verified Kural #50: {last_req}"
+            );
+            assert!(
+                !last_req.contains("#391"),
+                "stale on-screen Kural #391 must not leak into prompt: {last_req}"
+            );
+        }
 
+        // 2. Explicit deictic Tamil reference ("இந்தக் குறள் விளக்கம்") retains active #391.
         handle.dispatch(BackendCommand::SetLanguage(Language::Tamil));
         handle.dispatch(BackendCommand::AskAiQuestion {
+            query: "இந்தக் குறள் விளக்கம்".to_string(),
+            seed_kural: Some(391),
+        });
+        let deictic_evt = rt
+            .block_on(recv_until(&mut events, |e| {
+                matches!(e, UiTransientEvent::AiAnswerReady(_))
+            }))
+            .expect("expected Tamil deictic AiAnswerReady");
+        let UiTransientEvent::AiAnswerReady(deictic_ans) = deictic_evt else {
+            unreachable!();
+        };
+        assert_eq!(
+            deictic_ans
+                .cited_kurals
+                .iter()
+                .map(|k| k.kural.number)
+                .collect::<Vec<_>>(),
+            vec![391]
+        );
+
+        // 3. Topic question in Tamil while #391 is open grounds from DB without leaking #391.
+        handle.dispatch(BackendCommand::AskAiQuestion {
             query: "அன்பு பற்றி சொல்லுங்கள்".to_string(),
-            seed_kural: Some(71),
+            seed_kural: Some(391),
         });
         let ta_evt = rt
             .block_on(recv_until(&mut events, |e| {
                 matches!(e, UiTransientEvent::AiAnswerReady(_))
             }))
-            .expect("expected Tamil AiAnswerReady");
+            .expect("expected Tamil topic AiAnswerReady");
         let UiTransientEvent::AiAnswerReady(ta_ans) = ta_evt else {
             unreachable!();
         };
         assert_eq!(ta_ans.answer_ta, "அன்பே வாழ்க்கையின் உயிர். எல்லோருக்கும் உதவுவோம்.");
-        assert!(ta_ans.cited_kurals.is_empty());
+        assert!(
+            !ta_ans.cited_kurals.is_empty()
+                && !ta_ans.cited_kurals.iter().any(|k| k.kural.number == 391),
+            "topic query must ground topic Kurals instead of leaking stale #391: {:?}",
+            ta_ans
+                .cited_kurals
+                .iter()
+                .map(|k| k.kural.number)
+                .collect::<Vec<_>>()
+        );
 
         handle.shutdown();
     }
 
     #[test]
-    fn qa_pipeline_returns_bilingual_notice_without_rag_fallback_when_llm_offline() {
+    fn qa_pipeline_falls_back_to_verified_db_on_kural_hit_and_emits_toast_when_unmatched_offline() {
         let tmp = TempDir::new().expect("tempdir");
         let closed_listener =
             std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
@@ -5947,11 +6254,37 @@ mod tests {
         let mut events = handle.subscribe_events();
         let rt = tokio::runtime::Runtime::new().unwrap();
 
+        // 1. Offline + verified DB hit -> returns verified DB couplet & meaning + notice.
         handle.dispatch(BackendCommand::SetLanguage(Language::English));
         handle.dispatch(BackendCommand::SelectAge(AgeGroup::Adult));
         handle.dispatch(BackendCommand::AskAiQuestion {
             query: "What does Kural 1 mean?".to_string(),
-            seed_kural: Some(1),
+            seed_kural: Some(391),
+        });
+
+        let ans_evt = rt
+            .block_on(recv_until(&mut events, |e| {
+                matches!(e, UiTransientEvent::AiAnswerReady(_))
+            }))
+            .expect("expected verified DB fallback AiAnswerReady for Kural 1 when LLM is offline");
+        let UiTransientEvent::AiAnswerReady(ans) = ans_evt else {
+            unreachable!();
+        };
+        assert_eq!(
+            ans.cited_kurals
+                .iter()
+                .map(|k| k.kural.number)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(ans.answer_en.contains("Kural #1"));
+        assert!(ans.answer_ta.contains("#1"));
+
+        // 2. Offline + no DB match -> emits specific bilingual ErrorToast without fabricating answer.
+        while events.try_recv().is_ok() {}
+        handle.dispatch(BackendCommand::AskAiQuestion {
+            query: "qzxxpq nonexistent topic".to_string(),
+            seed_kural: Some(391),
         });
 
         let err_evt = rt
@@ -5972,15 +6305,15 @@ mod tests {
             "unexpected offline error toast: {message_en}"
         );
 
-        let mut saw_rag_answer = false;
+        let mut saw_fabricated_answer = false;
         while let Ok(ev) = events.try_recv() {
             if matches!(ev, UiTransientEvent::AiAnswerReady(_)) {
-                saw_rag_answer = true;
+                saw_fabricated_answer = true;
             }
         }
         assert!(
-            !saw_rag_answer,
-            "offline LLM must never fall back to SQLite RAG AiAnswerReady"
+            !saw_fabricated_answer,
+            "unmatched offline query must never fabricate AiAnswerReady"
         );
 
         handle.shutdown();
@@ -6075,5 +6408,175 @@ mod tests {
 
         audio.shutdown();
         ai.shutdown();
+    }
+
+    #[test]
+    fn low_confidence_age_holds_start_for_confirmation_and_session_lock_persists_until_home() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = test_config(&tmp);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        rt.block_on(async {
+            let (mut ctrl, snap_rx, mut evt_rx, audio, ai_worker) = spawn_test_controller(&cfg);
+            ctrl.handle_command(BackendCommand::SetAutoSpeakText(false));
+
+            // 1. Low-confidence detection without explicit keyword must stay on Start and emit toast.
+            let uncertain = AgeOutcome::Detected(AgeDetection {
+                age: AgeGroup::Youth,
+                confidence: 0.56,
+                low_confidence: true,
+                f0_hz: 162.0,
+                formant_dispersion_hz: 1120.0,
+                vtl_cm: 15.1,
+                latency_ms: 14,
+            });
+            ctrl.handle_start_voice_auto_route_done(StartVoiceAutoRouteData {
+                session_id: ctrl.voice_session_id,
+                nav_epoch: ctrl.nav_epoch,
+                lang: Language::English,
+                detected_language: None,
+                auto_triggered: false,
+                age_timed_out: false,
+                outcome: uncertain,
+                transcript: Some("vanakkam".to_string()),
+                caps: None,
+            });
+            assert_eq!(ctrl.state.screen, AppScreen::Start);
+            assert_eq!(snap_rx.borrow().screen, AppScreen::Start);
+            assert_eq!(ctrl.session_locked_age, None);
+            let mut saw_uncertain_toast = false;
+            let mut saw_age_result = false;
+            while let Ok(ev) = evt_rx.try_recv() {
+                match ev {
+                    UiTransientEvent::InfoToast { message_en, .. }
+                        if message_en.contains("uncertain") =>
+                    {
+                        saw_uncertain_toast = true;
+                    }
+                    UiTransientEvent::AgeResult(AgeOutcome::Detected(d)) if d.low_confidence => {
+                        saw_age_result = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                saw_uncertain_toast && saw_age_result,
+                "expected non-blocking confirmation toast and highlighted AgeResult"
+            );
+
+            // 2. Confident Adult detection locks session_locked_age = Adult.
+            ctrl.handle_start_voice_auto_route_done(StartVoiceAutoRouteData {
+                session_id: ctrl.voice_session_id,
+                nav_epoch: ctrl.nav_epoch,
+                lang: Language::English,
+                detected_language: None,
+                auto_triggered: false,
+                age_timed_out: false,
+                outcome: make_detected_outcome(AgeGroup::Adult),
+                transcript: Some("hello".to_string()),
+                caps: None,
+            });
+            assert_eq!(ctrl.state.screen, AppScreen::Adult);
+            assert_eq!(ctrl.session_locked_age, Some(AgeGroup::Adult));
+
+            // 3. Even if session_locked_age is set, noisy Youth prediction cannot flip it without Navigate(Start).
+            ctrl.state.screen = AppScreen::Start;
+            ctrl.handle_start_voice_auto_route_done(StartVoiceAutoRouteData {
+                session_id: ctrl.voice_session_id,
+                nav_epoch: ctrl.nav_epoch,
+                lang: Language::English,
+                detected_language: None,
+                auto_triggered: false,
+                age_timed_out: false,
+                outcome: make_detected_outcome(AgeGroup::Youth),
+                transcript: Some("vanakkam".to_string()),
+                caps: None,
+            });
+            assert_eq!(ctrl.state.screen, AppScreen::Adult);
+
+            // 4. Returning Home clears the session lock so a new speaker can be routed cleanly.
+            ctrl.handle_command(BackendCommand::Navigate(AppScreen::Start));
+            assert_eq!(ctrl.session_locked_age, None);
+            ctrl.handle_start_voice_auto_route_done(StartVoiceAutoRouteData {
+                session_id: ctrl.voice_session_id,
+                nav_epoch: ctrl.nav_epoch,
+                lang: Language::English,
+                detected_language: None,
+                auto_triggered: false,
+                age_timed_out: false,
+                outcome: make_detected_outcome(AgeGroup::Kids),
+                transcript: Some("vanakkam".to_string()),
+                caps: None,
+            });
+            assert_eq!(ctrl.state.screen, AppScreen::Kids);
+            assert_eq!(ctrl.session_locked_age, Some(AgeGroup::Kids));
+
+            ctrl.cancel_active_tts();
+            ctrl.cancel_active_capture();
+            ai_worker.shutdown();
+            audio.shutdown();
+        });
+    }
+
+    #[test]
+    fn manual_age_card_choice_locks_session_until_home_and_beats_later_voice_detections() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = test_config(&tmp);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        rt.block_on(async {
+            let (mut ctrl, _snap_rx, _evt_rx, audio, ai_worker) = spawn_test_controller(&cfg);
+            ctrl.handle_command(BackendCommand::SetAutoSpeakText(false));
+            assert_eq!(ctrl.session_locked_age, None);
+
+            // 1. Tapping a manual age card (the 1-tap confirmation for low-confidence voice)
+            //    opens that tier and locks it for the session.
+            ctrl.handle_command(BackendCommand::SelectAge(AgeGroup::Youth));
+            assert_eq!(ctrl.state.screen, AppScreen::Youth);
+            assert_eq!(ctrl.session_locked_age, Some(AgeGroup::Youth));
+
+            // 2. Switching tiers from the header is also a manual choice and re-locks.
+            ctrl.handle_command(BackendCommand::SelectAge(AgeGroup::Adult));
+            assert_eq!(ctrl.state.screen, AppScreen::Adult);
+            assert_eq!(ctrl.session_locked_age, Some(AgeGroup::Adult));
+
+            // 3. A later confident (but different) voice detection cannot override the manual lock.
+            ctrl.state.screen = AppScreen::Start;
+            ctrl.handle_start_voice_auto_route_done(StartVoiceAutoRouteData {
+                session_id: ctrl.voice_session_id,
+                nav_epoch: ctrl.nav_epoch,
+                lang: Language::English,
+                detected_language: None,
+                auto_triggered: false,
+                age_timed_out: false,
+                outcome: make_detected_outcome(AgeGroup::Kids),
+                transcript: Some("vanakkam".to_string()),
+                caps: None,
+            });
+            assert_eq!(ctrl.state.screen, AppScreen::Adult);
+            assert_eq!(ctrl.session_locked_age, Some(AgeGroup::Adult));
+
+            // 4. Explicit Home/Reset releases the lock so a new speaker is re-detected cleanly.
+            ctrl.handle_command(BackendCommand::Navigate(AppScreen::Start));
+            assert_eq!(ctrl.session_locked_age, None);
+            ctrl.handle_start_voice_auto_route_done(StartVoiceAutoRouteData {
+                session_id: ctrl.voice_session_id,
+                nav_epoch: ctrl.nav_epoch,
+                lang: Language::English,
+                detected_language: None,
+                auto_triggered: false,
+                age_timed_out: false,
+                outcome: make_detected_outcome(AgeGroup::Kids),
+                transcript: Some("vanakkam".to_string()),
+                caps: None,
+            });
+            assert_eq!(ctrl.state.screen, AppScreen::Kids);
+            assert_eq!(ctrl.session_locked_age, Some(AgeGroup::Kids));
+
+            ctrl.cancel_active_tts();
+            ctrl.cancel_active_capture();
+            ai_worker.shutdown();
+            audio.shutdown();
+        });
     }
 }

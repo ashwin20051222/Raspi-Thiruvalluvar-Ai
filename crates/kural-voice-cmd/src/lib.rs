@@ -12,7 +12,7 @@ pub use lang_detect::{
 pub use parser::{
     AnchoredNumber, FUZZY_MATCH_THRESHOLD, FUZZY_MIN_CHARS, extract_anchored_number,
     fuzzy_phrase_matches, fuzzy_token_matches, is_likely_question, parse_number, parse_quiz_choice,
-    parse_spoken_kural_number,
+    parse_spoken_kural_number, references_active_kural,
 };
 pub use router::{
     RouterContext, VoiceRouteOutcome, check_voice_number_range_error, route_transcript,

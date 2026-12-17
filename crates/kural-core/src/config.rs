@@ -700,7 +700,7 @@ impl Default for AiConfig {
             llm_auto_spawn: true,
             llm_threads: 4,
             llm_ctx_size: 2048,
-            llm_max_tokens: 256,
+            llm_max_tokens: 384,
             llm_temperature: 0.4,
             llm_timeout_ms: 30_000,
             llm_first_token_timeout_ms: 12_000,
@@ -723,7 +723,7 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             viewport_mode: "desktop".to_string(),
-            toast_duration_ms: 1800,
+            toast_duration_ms: 4500,
         }
     }
 }
@@ -1063,7 +1063,7 @@ mod tests {
         assert!(defaults.llm_auto_spawn);
         assert_eq!(defaults.llm_threads, 4);
         assert_eq!(defaults.llm_ctx_size, 2048);
-        assert_eq!(defaults.llm_max_tokens, 256);
+        assert_eq!(defaults.llm_max_tokens, 384);
         assert!((defaults.llm_temperature - 0.4).abs() < 1e-6);
 
         let dir = TempDir::new().expect("tempdir");

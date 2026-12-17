@@ -135,7 +135,11 @@ fn telemetry_and_governance_defaults_backward_compat_and_validation() {
     let defaults = AppConfig::default();
     assert_eq!(defaults.telemetry, TelemetryConfig::default());
     assert_eq!(defaults.governance, GovernanceConfig::default());
-    assert!(defaults.telemetry.trace_enabled);
+    assert_eq!(
+        defaults.config_schema_version,
+        kural_core::CONFIG_SCHEMA_VERSION
+    );
+    assert!(!defaults.telemetry.trace_enabled);
     assert!(defaults.telemetry.scrub_pii);
     assert_eq!(defaults.telemetry.trace_max_bytes, 5 * 1024 * 1024);
     assert_eq!(defaults.telemetry.trace_max_rotated, 3);
@@ -176,7 +180,7 @@ fn telemetry_and_governance_defaults_backward_compat_and_validation() {
     let legacy_path = dir.path().join("legacy.toml");
     fs::write(&legacy_path, "[audio]\nmaster_volume = 0.7\n").expect("write legacy");
     let loaded = AppConfig::load(Some(&legacy_path)).expect("legacy config without new sections");
-    assert!(loaded.telemetry.trace_enabled);
+    assert!(!loaded.telemetry.trace_enabled);
     assert!(loaded.governance.sentence_governance_enabled);
 
     let custom_trace_path = dir.path().join("custom_trace.toml");

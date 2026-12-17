@@ -18,6 +18,12 @@ pub struct StageLatencies {
     pub rerank_ms: u32,
     pub guardrail_ms: u32,
     pub governor_ms: u32,
+    #[serde(default)]
+    pub llm_ttft_ms: u32,
+    #[serde(default)]
+    pub llm_total_ms: u32,
+    #[serde(default)]
+    pub first_audio_ms: u32,
     pub total_ms: u32,
 }
 
@@ -39,6 +45,52 @@ pub struct RagTraceSpan {
     pub guardrail_flags: Vec<String>,
     pub governance_adjustments: Vec<String>,
     pub degraded_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stt_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parsed_kural_id: Option<u16>,
+    #[serde(default)]
+    pub db_hit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardrail_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardrail_decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sentence_governor_stats: Option<kural_core::SentenceGovernorStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_rtf: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_reason: Option<String>,
+}
+
+impl Default for RagTraceSpan {
+    fn default() -> Self {
+        Self {
+            trace_id: String::new(),
+            timestamp_utc: String::new(),
+            age_group: AgeGroup::Adult,
+            ui_lang: Language::Tamil,
+            route: String::new(),
+            redacted_query: String::new(),
+            stage_latencies_ms: StageLatencies::default(),
+            cited_kurals: Vec::new(),
+            max_vec_cosine: 0.0,
+            max_rrf_score: 0.0,
+            rerank_top_score: None,
+            out_of_scope: false,
+            guardrail_flags: Vec::new(),
+            governance_adjustments: Vec::new(),
+            degraded_mode: false,
+            stt_text: None,
+            parsed_kural_id: None,
+            db_hit: false,
+            guardrail_stage: None,
+            guardrail_decision: None,
+            sentence_governor_stats: None,
+            tts_rtf: None,
+            error_reason: None,
+        }
+    }
 }
 
 /// Diagnostic metrics produced alongside a `GroundedAnswer` for trace logging & eval parity.
@@ -347,6 +399,9 @@ impl TraceSinkHandle {
     pub fn try_record(&self, mut span: RagTraceSpan) {
         if self.scrub_pii {
             span.redacted_query = scrub_pii(&span.redacted_query);
+            if let Some(stt) = span.stt_text.take() {
+                span.stt_text = Some(scrub_pii(&stt));
+            }
         }
         if let Some(tx) = &self.tx {
             let _ = tx.try_send(TraceCmd::Write(Box::new(span)));
@@ -446,6 +501,7 @@ mod tests {
                 guardrail_flags: Vec::new(),
                 governance_adjustments: Vec::new(),
                 degraded_mode: false,
+                ..RagTraceSpan::default()
             });
         }
         sink.shutdown();
@@ -462,5 +518,75 @@ mod tests {
         assert!(!content.contains("user@example.com"));
         assert!(!content.contains("samples_16k"));
         assert!(!content.contains("pcm"));
+    }
+
+    #[test]
+    fn trace_sink_records_v120_fields_and_scrubs_stt_text() {
+        let dir = TempDir::new().expect("tempdir");
+        let trace_path = dir.path().join("rag_traces.jsonl");
+        let sink =
+            TraceSinkHandle::spawn(trace_path.clone(), 16 * 1024, 1, true).expect("spawn sink");
+
+        sink.try_record(RagTraceSpan {
+            trace_id: next_trace_id(),
+            timestamp_utc: current_utc_rfc3339(),
+            age_group: AgeGroup::Adult,
+            ui_lang: Language::Tamil,
+            route: "local_llm_grounded".into(),
+            redacted_query: "Explain Kural 50".into(),
+            stage_latencies_ms: StageLatencies {
+                rrf_ms: 4,
+                rerank_ms: 6,
+                guardrail_ms: 1,
+                governor_ms: 1,
+                llm_ttft_ms: 210,
+                llm_total_ms: 840,
+                first_audio_ms: 110,
+                total_ms: 860,
+                ..StageLatencies::default()
+            },
+            cited_kurals: vec![50],
+            stt_text: Some("Call me at +91 9876543210 about Kural 50".into()),
+            parsed_kural_id: Some(50),
+            db_hit: true,
+            guardrail_stage: Some("output".into()),
+            guardrail_decision: Some("allow".into()),
+            sentence_governor_stats: Some(kural_core::SentenceGovernorStats {
+                chunks_emitted: 2,
+                sentences_trimmed: 0,
+                repeats_dropped: 1,
+                acronyms_transliterated: 1,
+                aytham_mapped: 1,
+            }),
+            tts_rtf: Some(0.38),
+            error_reason: None,
+            ..RagTraceSpan::default()
+        });
+        sink.shutdown();
+
+        let raw = std::fs::read_to_string(&trace_path).expect("read trace");
+        let line = raw.lines().next().expect("trace line");
+        let parsed = parse_trace_span_json(line).expect("parse trace json");
+        assert!(parsed.db_hit);
+        assert_eq!(parsed.parsed_kural_id, Some(50));
+        assert_eq!(parsed.guardrail_stage.as_deref(), Some("output"));
+        assert_eq!(parsed.guardrail_decision.as_deref(), Some("allow"));
+        assert_eq!(parsed.stage_latencies_ms.llm_ttft_ms, 210);
+        assert_eq!(parsed.stage_latencies_ms.first_audio_ms, 110);
+        assert_eq!(
+            parsed
+                .sentence_governor_stats
+                .as_ref()
+                .map(|s| s.chunks_emitted),
+            Some(2)
+        );
+        assert!((parsed.tts_rtf.unwrap_or_default() - 0.38).abs() < 1e-4);
+        assert!(!line.contains("9876543210"));
+        assert!(
+            parsed
+                .stt_text
+                .as_deref()
+                .is_some_and(|s| s.contains("[REDACTED_PHONE]"))
+        );
     }
 }

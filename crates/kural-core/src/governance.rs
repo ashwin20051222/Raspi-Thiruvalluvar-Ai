@@ -1,15 +1,19 @@
 use crate::{
-    AgeGroup, CanonicalDataset, CoreError, EnrichedKuralRecord, GovernanceConfig, Scholar, is_nfc,
-    normalize_nfc_trimmed,
+    AgeGroup, CanonicalDataset, CoreError, EnrichedKuralRecord, GovernanceConfig, Language,
+    Scholar, is_nfc, normalize_nfc_trimmed,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 /// Governance schema version recorded in `models/manifest.json` and SQLite `db_meta`.
 pub const GOVERNANCE_SCHEMA_VERSION: u32 = 1;
+
+/// Configuration schema version for `config.toml` and release packages (`v1.2.0`).
+pub const CONFIG_SCHEMA_VERSION: &str = "1.2.0";
 
 /// Canonical scholar & open-weight attribution notice recorded in SQLite `db_meta`.
 pub const SCHOLAR_ATTRIBUTION_NOTICE: &str = "Classical Tamil & English Thirukkural commentaries (Mu. Va., Solomon Pappiah, Kalaignar M. Karunanidhi, Parimelazhagar) and offline Sherpa-ONNX / Model2Vec open weights; inspect models/manifest.json for full provenance.";
@@ -233,6 +237,16 @@ pub struct SentenceGovernanceReport {
     pub adjustments: Vec<String>,
 }
 
+/// Telemetry counters recorded by [`SentenceGovernor::govern_spoken_response`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentenceGovernorStats {
+    pub chunks_emitted: usize,
+    pub sentences_trimmed: usize,
+    pub repeats_dropped: usize,
+    pub acronyms_transliterated: usize,
+    pub aytham_mapped: usize,
+}
+
 /// Pure-Rust sentence governance policy checker (`seed_db` / `kural-enricher` and pre-UI/pre-TTS).
 #[derive(Debug, Clone)]
 pub struct SentenceGovernor {
@@ -335,6 +349,112 @@ impl SentenceGovernor {
         }
     }
 
+    /// Govern streamed/spoken LLM output before TTS synthesis:
+    /// cleans markdown/emojis, preserves Adi 1 / Adi 2 `\n` couplet line breaks,
+    /// transliterates common Tamil technical acronyms and counts Aytham `ஃ`,
+    /// deduplicates repeated sentences and any DB-direct already-spoken couplet prefix,
+    /// and enforces age-appropriate spoken length limits.
+    #[must_use]
+    pub fn govern_spoken_response(
+        &self,
+        raw: &str,
+        lang: Language,
+        age: AgeGroup,
+        already_spoken_prefix: Option<&str>,
+    ) -> (Vec<String>, Vec<String>, SentenceGovernorStats) {
+        let mut adjustments = Vec::new();
+        let mut stats = SentenceGovernorStats::default();
+
+        let sanitized = strip_markdown_and_unsupported_chars(raw);
+        if sanitized != raw.trim() {
+            adjustments.push("sanitized_spoken_markup".to_string());
+        }
+        let nfc = normalize_nfc_trimmed(&sanitized);
+        if nfc.is_empty() {
+            return (Vec::new(), adjustments, stats);
+        }
+
+        let spoken_text = if lang == Language::Tamil {
+            let (translit, count) = transliterate_tamil_acronyms_with_count(&nfc);
+            if count > 0 {
+                stats.acronyms_transliterated += count;
+                adjustments.push("transliterated_tamil_acronyms".to_string());
+            }
+            stats.aytham_mapped = translit.chars().filter(|&c| c == 'ஃ').count();
+            translit
+        } else {
+            nfc
+        };
+
+        let mut spoken_keys: HashSet<String> = HashSet::new();
+        if let Some(prefix) = already_spoken_prefix {
+            let pk = canonical_sentence_key(prefix);
+            if !pk.is_empty() {
+                spoken_keys.insert(pk);
+            }
+            for line in prefix.lines() {
+                let lk = canonical_sentence_key(line);
+                if lk.chars().count() >= 6 {
+                    spoken_keys.insert(lk);
+                }
+            }
+        }
+
+        let units = split_governed_spoken_units(&spoken_text);
+        let (max_sentences, max_chars) = match age {
+            AgeGroup::Kids => (4_usize, 460_usize),
+            AgeGroup::Youth => (5_usize, 580_usize),
+            AgeGroup::Adult => (6_usize, 700_usize),
+        };
+
+        let mut emitted = Vec::new();
+        let mut emitted_chars = 0_usize;
+
+        for mut unit in units {
+            let key = canonical_sentence_key(&unit);
+            if key.is_empty() {
+                continue;
+            }
+            if !spoken_keys.insert(key) {
+                stats.repeats_dropped += 1;
+                if !adjustments
+                    .iter()
+                    .any(|a| a == "dropped_duplicate_or_spoken")
+                {
+                    adjustments.push("dropped_duplicate_or_spoken".to_string());
+                }
+                continue;
+            }
+
+            if age == AgeGroup::Kids && self.config.sentence_governance_enabled {
+                let paced = pace_long_sentences(&unit, self.config.kids_max_sentence_words.max(1));
+                if paced != unit {
+                    unit = paced;
+                    if !adjustments.iter().any(|a| a == "kids_sentence_paced") {
+                        adjustments.push("kids_sentence_paced".to_string());
+                    }
+                }
+            }
+
+            let unit_chars = unit.chars().count();
+            if emitted.len() >= max_sentences
+                || (!emitted.is_empty() && emitted_chars + unit_chars > max_chars)
+            {
+                stats.sentences_trimmed += 1;
+                if !adjustments.iter().any(|a| a == "trimmed_to_age_tts_cap") {
+                    adjustments.push("trimmed_to_age_tts_cap".to_string());
+                }
+                continue;
+            }
+
+            emitted_chars += unit_chars;
+            emitted.push(unit);
+        }
+
+        stats.chunks_emitted = emitted.len();
+        (emitted, adjustments, stats)
+    }
+
     /// Audit an enriched Kural record (`kural_child`, `kural_youth`, `kural_adult`) during corpus build.
     pub fn audit_enriched_record(&self, rec: &EnrichedKuralRecord) -> SentenceGovernanceReport {
         let mut violations = Vec::new();
@@ -418,6 +538,195 @@ impl SentenceGovernor {
             adjustments,
         }
     }
+}
+
+/// Verify a packaged file list contains zero forbidden dev, Python, trace, or superseded files.
+#[must_use]
+pub fn audit_package_entries(entries: &[String]) -> Vec<String> {
+    let mut violations = Vec::new();
+    for raw in entries {
+        let norm = raw
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string();
+        if norm.is_empty() {
+            continue;
+        }
+        let lower = norm.to_ascii_lowercase();
+        let forbidden = lower.contains("/eval_lab/")
+            || lower.starts_with("eval_lab/")
+            || lower.contains("/.venv/")
+            || lower.starts_with(".venv/")
+            || lower.contains("/training/")
+            || lower.starts_with("training/")
+            || lower.contains("/training_datasets/")
+            || lower.starts_with("training_datasets/")
+            || lower.ends_with("rag_traces.jsonl")
+            || lower.contains("valluvarneural")
+            || lower.ends_with(".py")
+            || lower.ends_with(".pyc");
+        if forbidden {
+            violations.push(norm);
+        }
+    }
+    violations
+}
+
+fn strip_markdown_and_unsupported_chars(input: &str) -> String {
+    let mut lines_out = Vec::new();
+    for line in input.lines() {
+        let mut s = String::with_capacity(line.len());
+        for ch in line.chars() {
+            if (ch.is_control() && ch != '\t')
+                || is_unsupported_tts_symbol(ch)
+                || matches!(ch, '*' | '`' | '~')
+            {
+                continue;
+            }
+            s.push(ch);
+        }
+        let mut trimmed = s.trim();
+        while let Some(rest) = trimmed
+            .strip_prefix("# ")
+            .or_else(|| trimmed.strip_prefix("- "))
+            .or_else(|| trimmed.strip_prefix("> "))
+        {
+            trimmed = rest.trim_start();
+        }
+        let collapsed: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !collapsed.is_empty() {
+            lines_out.push(collapsed);
+        }
+    }
+    lines_out.join("\n")
+}
+
+fn transliterate_tamil_acronyms_with_count(input: &str) -> (String, usize) {
+    let mut out = String::with_capacity(input.len() + 32);
+    let bytes = input.as_bytes();
+    let mut i = 0_usize;
+    let mut count = 0_usize;
+
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() {
+            let mut end = i + 1;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphabetic()
+                    || (bytes[end] == b'-'
+                        && end + 1 < bytes.len()
+                        && bytes[end + 1].is_ascii_alphabetic()))
+            {
+                end += 1;
+            }
+            let word = &input[i..end];
+            let lower = word.to_ascii_lowercase();
+
+            if lower == "raspberry" {
+                let mut ws_end = end;
+                while ws_end < bytes.len() && bytes[ws_end].is_ascii_whitespace() {
+                    ws_end += 1;
+                }
+                if ws_end + 2 <= bytes.len()
+                    && input[ws_end..ws_end + 2].eq_ignore_ascii_case("pi")
+                    && (ws_end + 2 == bytes.len() || !bytes[ws_end + 2].is_ascii_alphanumeric())
+                {
+                    out.push_str("ராஸ்பெர்ரி பை");
+                    count += 1;
+                    i = ws_end + 2;
+                    continue;
+                }
+            }
+
+            let repl = match lower.as_str() {
+                "ai" => Some("ஏஐ"),
+                "ui" => Some("யூஐ"),
+                "tts" => Some("டிடிஎஸ்"),
+                "stt" => Some("எஸ்டிடி"),
+                "llm" => Some("எல்எல்எம்"),
+                "wi-fi" | "wifi" => Some("வைஃபை"),
+                "pdf" => Some("பிடிஎஃப்"),
+                "usb" => Some("யூஎஸ்பி"),
+                "gpio" => Some("ஜிபிஐஓ"),
+                "led" => Some("எல்இடி"),
+                "raspi" => Some("ராஸ்பி"),
+                "thiruvalluvar" => Some("திருவள்ளுவர்"),
+                "thirukkural" | "thirukural" => Some("திருக்குறள்"),
+                "kural" => Some("குறள்"),
+                _ => None,
+            };
+            if let Some(ta) = repl {
+                out.push_str(ta);
+                count += 1;
+            } else {
+                out.push_str(word);
+            }
+            i = end;
+        } else {
+            let Some(ch) = input[i..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    (out, count)
+}
+
+fn canonical_sentence_key(s: &str) -> String {
+    normalize_nfc_trimmed(s)
+        .chars()
+        .filter(|c| c.is_alphanumeric() || ('\u{0B80}'..='\u{0BFF}').contains(c))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn looks_like_kural_couplet(line1: &str, line2: &str) -> bool {
+    let l1_words = line1.split_whitespace().count();
+    let l2_words = line2.split_whitespace().count();
+    let has_ta = line1
+        .chars()
+        .chain(line2.chars())
+        .any(|c| ('\u{0B80}'..='\u{0BFF}').contains(&c));
+    has_ta
+        && (2..=6).contains(&l1_words)
+        && (1..=5).contains(&l2_words)
+        && !line1.trim_end().ends_with(['.', '?', '!', '।', ':'])
+}
+
+fn split_governed_spoken_units(input: &str) -> Vec<String> {
+    let lines: Vec<&str> = input
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut out = Vec::new();
+    let mut i = 0_usize;
+    while i < lines.len() {
+        if i + 1 < lines.len() && looks_like_kural_couplet(lines[i], lines[i + 1]) {
+            out.push(format!("{}\n{}", lines[i], lines[i + 1]));
+            i += 2;
+            continue;
+        }
+        let mut cur = String::new();
+        for ch in lines[i].chars() {
+            cur.push(ch);
+            if matches!(ch, '.' | '?' | '!' | '।') {
+                let t = cur.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
+                cur.clear();
+            }
+        }
+        let rem = cur.trim();
+        if !rem.is_empty() {
+            out.push(rem.to_string());
+        }
+        i += 1;
+    }
+    out
 }
 
 fn is_unsupported_tts_symbol(ch: char) -> bool {
@@ -936,5 +1245,47 @@ mod tests {
             report_custom.missing_optional,
             vec!["reranker/reranker_int8.onnx"]
         );
+    }
+
+    #[test]
+    fn sentence_governor_spoken_response_and_package_audit_enforce_v120_rules() {
+        let gov = SentenceGovernor::new(GovernanceConfig::default());
+        let raw = "அஃது அறிவு AI UI கொண்டது. அஃது அறிவு AI UI கொண்டது.\nஇன்னொரு முக்கிய வாக்கியம் இது.";
+        let (chunks, adj, stats) =
+            gov.govern_spoken_response(raw, Language::Tamil, AgeGroup::Youth, None);
+        assert_eq!(chunks.len(), 2, "chunks={chunks:?}");
+        assert!(chunks[0].contains("ஏஐ") && chunks[0].contains("யூஐ"));
+        assert_eq!(stats.chunks_emitted, 2);
+        assert_eq!(stats.repeats_dropped, 1);
+        assert_eq!(stats.acronyms_transliterated, 4);
+        assert!(stats.aytham_mapped >= 1);
+        assert!(adj.iter().any(|a| a == "dropped_duplicate_or_spoken"));
+
+        // DB-direct already spoken couplet must not be duplicated.
+        let couplet = "அகர முதல எழுத்தெல்லாம்\nஆதி பகவன் முதற்றே உலகு";
+        let with_dup = format!("{couplet}\nஇது ஒரு எளிய விளக்கம்.");
+        let (no_dup_chunks, _, dup_stats) =
+            gov.govern_spoken_response(&with_dup, Language::Tamil, AgeGroup::Kids, Some(couplet));
+        assert_eq!(dup_stats.repeats_dropped, 1);
+        assert_eq!(no_dup_chunks, vec!["இது ஒரு எளிய விளக்கம்."]);
+
+        // Package governance catches leaks and passes clean runtime layout.
+        let clean = vec![
+            "./usr/bin/raspi-thiruvalluvar".to_string(),
+            "./usr/share/raspi-thiruvalluvar/data/thirukkural.db".to_string(),
+            "./usr/share/raspi-thiruvalluvar/models/tts/ta/vits-mms-tam/model.onnx".to_string(),
+        ];
+        assert!(audit_package_entries(&clean).is_empty());
+
+        let dirty = vec![
+            "./usr/share/raspi-thiruvalluvar/eval_lab/sync_langsmith.py".to_string(),
+            "./usr/share/raspi-thiruvalluvar/.venv/bin/python".to_string(),
+            "./usr/share/raspi-thiruvalluvar/training/build_dataset.py".to_string(),
+            "./usr/share/raspi-thiruvalluvar/rag_traces.jsonl".to_string(),
+            "./usr/share/raspi-thiruvalluvar/models/tts/ta/ta_IN-ValluvarNeural-medium.onnx"
+                .to_string(),
+        ];
+        let flagged = audit_package_entries(&dirty);
+        assert_eq!(flagged.len(), 5, "flagged={flagged:?}");
     }
 }

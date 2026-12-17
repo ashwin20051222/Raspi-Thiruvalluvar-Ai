@@ -13,7 +13,7 @@ mod text;
 pub use canonical::{CanonicalDataset, load_and_audit_canonical};
 pub use config::{
     AgeAiConfig, AiConfig, AppConfig, AudioConfig, GovernanceConfig, PathsConfig, TelemetryConfig,
-    UiConfig,
+    UiConfig, auto_tuned_thread_caps,
 };
 pub use contract::{
     ActiveFilter, AgeDetection, AgeOutcome, AppScreen, AudioPlaybackStatus, AudioState,
@@ -37,9 +37,10 @@ pub use enrichment::{
 };
 pub use error::CoreError;
 pub use governance::{
-    ArtifactDigest, ArtifactManifest, GOVERNANCE_SCHEMA_VERSION, GovernanceTarget, ManifestReport,
-    SCHOLAR_ATTRIBUTION_NOTICE, ScholarAttribution, SentenceGovernanceReport, SentenceGovernor,
-    SentenceProvenance, build_artifact_manifest, canonical_default_attributions,
+    ArtifactDigest, ArtifactManifest, CONFIG_SCHEMA_VERSION, GOVERNANCE_SCHEMA_VERSION,
+    GovernanceTarget, ManifestReport, SCHOLAR_ATTRIBUTION_NOTICE, ScholarAttribution,
+    SentenceGovernanceReport, SentenceGovernor, SentenceGovernorStats, SentenceProvenance,
+    audit_package_entries, build_artifact_manifest, canonical_default_attributions,
     compute_canonical_corpus_sha256, sha256_bytes_hex, sha256_file_hex, verify_artifact_manifest,
     verify_models_startup, verify_sha256sums_file,
 };

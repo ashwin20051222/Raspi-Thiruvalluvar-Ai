@@ -1,0 +1,4 @@
+langchain>=1.7,<2.0
+langchain-core>=1.9,<2.0
+langsmith>=0.17,<1.0
+pytest>=8.0

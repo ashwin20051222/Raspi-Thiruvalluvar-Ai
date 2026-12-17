@@ -19,6 +19,7 @@ mod age_calibration;
 mod error;
 mod eval;
 mod explainer;
+pub mod guardrail;
 mod llm;
 pub mod reranker;
 mod stt;
@@ -41,6 +42,13 @@ pub use eval::{
     evaluate_golden_dataset, load_eval_cases,
 };
 pub use explainer::SemanticExplainer;
+pub use guardrail::{
+    CORRUPT_OUTPUT_NOTICE_EN, CORRUPT_OUTPUT_NOTICE_TA, GroundedContextValidation,
+    GuardrailDecision, GuardrailStage, InputGuardrailResult, KIDS_INBAM_REDIRECT_EN,
+    KIDS_INBAM_REDIRECT_TA, OutputGuardrailResult, UNSAFE_INPUT_REDIRECT_EN,
+    UNSAFE_INPUT_REDIRECT_TA, check_input, compose_verified_fallback, validate_grounded_context,
+    validate_output,
+};
 pub use llm::{
     GroundedKuralContext, LlamaServerGuard, LlmAnswer, LlmRequest, LlmSentenceChunker,
     LlmStreamMetrics, LocalLlmClient, ThinkTagStripper, build_chat_completion_payload,

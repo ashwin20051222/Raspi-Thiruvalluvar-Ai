@@ -3,9 +3,11 @@ use crate::ai_worker::{AiWorkerHandle, SpeechCapabilities};
 use crate::speech_text::{build_speech_payload, govern_speech_payload, resolve_effective_scholar};
 use chrono::{Days, Local};
 use kural_ai::{
-    AgeClassifier, AiError, GroundedKuralContext, LlamaServerGuard, LlmRequest, LocalLlmClient,
-    RagTraceSpan, SherpaSileroVad, StageLatencies, TraceSinkHandle, current_utc_rfc3339,
-    detect_text_language, next_trace_id,
+    AgeClassifier, AiError, GroundedKuralContext, GuardrailDecision, GuardrailStage,
+    LlamaServerGuard, LlmRequest, LocalLlmClient, RagTraceSpan, RerankCorpusCache, SherpaSileroVad,
+    Stage2Reranker, StageLatencies, TraceSinkHandle, check_input, current_utc_rfc3339,
+    detect_text_language, extract_reranker_features, extract_reranker_features_cached,
+    next_trace_id, validate_grounded_context, validate_output,
 };
 use kural_audio::{
     AudioError, AudioHandle, CapturedAudio, EarconKind, MAX_VOICE_TURNS, VadBackend,
@@ -17,17 +19,17 @@ use kural_core::{
     AudioPlaybackStatus, AudioState, BackendCommand, CaptureMode, CorpusCatalog, FullKural,
     GroundedAnswer, KuralSummary, ModalKind, NOTHING_TO_REPLAY_NOTICE, OOS_VOICE_TTS_REFUSAL,
     PARIMEL_FALLBACK_NOTICE, REPLAY_AUDIO_NOTICE, REPLAY_FULL_EXCHANGE_NOTICE,
-    REPLAY_USER_VOICE_NOTICE, RetryReason, Scholar, SystemHealth, UiSnapshot, UiTransientEvent,
-    VOICE_ADHIKARAM_RANGE_ERROR, VOICE_KURAL_RANGE_ERROR, VOICE_LOOP_OFF_NOTICE,
-    VOICE_LOOP_ON_NOTICE, VOICE_LOOP_SILENCE_STOP_NOTICE, VOICE_UNCLEAR_RETRY_NOTICE,
-    VoiceReplayMode, VoiceTurnSummary, effective_tts_speed, normalize_nfc_trimmed, retry_copy,
-    snap_speech_speed, verify_models_startup,
+    REPLAY_USER_VOICE_NOTICE, RetryReason, Scholar, SentenceGovernor, SentenceGovernorStats,
+    SystemHealth, UiSnapshot, UiTransientEvent, VOICE_ADHIKARAM_RANGE_ERROR,
+    VOICE_KURAL_RANGE_ERROR, VOICE_LOOP_OFF_NOTICE, VOICE_LOOP_ON_NOTICE,
+    VOICE_LOOP_SILENCE_STOP_NOTICE, VOICE_UNCLEAR_RETRY_NOTICE, VoiceReplayMode, VoiceTurnSummary,
+    effective_tts_speed, normalize_nfc_trimmed, retry_copy, snap_speech_speed,
+    verify_models_startup,
 };
 use kural_db::{KuralDb, UserStateStore};
 use kural_voice_cmd::{
-    AnchoredNumber, DetectedSpokenLanguage, LanguageDetectSource, RouterContext,
-    detect_spoken_language_from_text, extract_anchored_number, is_likely_question,
-    parse_quiz_choice, references_active_kural, resolve_start_spoken_language,
+    DetectedSpokenLanguage, LanguageDetectSource, RouterContext, detect_spoken_language_from_text,
+    is_likely_question, parse_quiz_choice, resolve_start_spoken_language,
     validate_voice_transcript,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -122,6 +124,7 @@ impl Drop for VoiceTaskGuard {
 
 struct LlmTurnLaunch {
     query: String,
+    stt_text: Option<String>,
     seed_kural: Option<u16>,
     lang: kural_core::Language,
     age: AgeGroup,
@@ -133,37 +136,266 @@ struct LlmTurnLaunch {
     target_kind: LlmTurnKind,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_llm_trace_span(
-    trace_sink: &TraceSinkHandle,
+struct TraceSpanRecord {
     age_group: AgeGroup,
     ui_lang: kural_core::Language,
+    route: String,
     query: String,
-    ans: &GroundedAnswer,
-    ttft_ms: u64,
+    stt_text: Option<String>,
+    parsed_kural_id: Option<u16>,
+    db_hit: bool,
+    stage_latencies_ms: StageLatencies,
+    cited_kurals: Vec<u16>,
+    max_vec_cosine: f32,
+    max_rrf_score: f32,
+    rerank_top_score: Option<f32>,
+    out_of_scope: bool,
+    guardrail_stage: Option<String>,
+    guardrail_decision: Option<String>,
+    guardrail_flags: Vec<String>,
+    governance_adjustments: Vec<String>,
+    sentence_governor_stats: Option<SentenceGovernorStats>,
+    tts_rtf: Option<f32>,
+    error_reason: Option<String>,
     degraded_mode: bool,
-) {
+}
+
+fn record_llm_trace_span(trace_sink: &TraceSinkHandle, rec: TraceSpanRecord) {
     trace_sink.try_record(RagTraceSpan {
         trace_id: next_trace_id(),
         timestamp_utc: current_utc_rfc3339(),
-        age_group,
-        ui_lang,
-        route: "local_llm".to_string(),
-        redacted_query: query,
-        stage_latencies_ms: StageLatencies {
-            embed_ms: ttft_ms.min(u64::from(u32::MAX)) as u32,
-            total_ms: ans.latency_ms,
-            ..StageLatencies::default()
-        },
-        cited_kurals: ans.cited_kurals.iter().map(|k| k.kural.number).collect(),
-        max_vec_cosine: 0.0,
-        max_rrf_score: 0.0,
-        rerank_top_score: None,
-        out_of_scope: ans.out_of_scope,
-        guardrail_flags: Vec::new(),
-        governance_adjustments: Vec::new(),
-        degraded_mode,
+        age_group: rec.age_group,
+        ui_lang: rec.ui_lang,
+        route: rec.route,
+        redacted_query: rec.query,
+        stage_latencies_ms: rec.stage_latencies_ms,
+        cited_kurals: rec.cited_kurals,
+        max_vec_cosine: rec.max_vec_cosine,
+        max_rrf_score: rec.max_rrf_score,
+        rerank_top_score: rec.rerank_top_score,
+        out_of_scope: rec.out_of_scope,
+        guardrail_flags: rec.guardrail_flags,
+        governance_adjustments: rec.governance_adjustments,
+        degraded_mode: rec.degraded_mode,
+        stt_text: rec.stt_text,
+        parsed_kural_id: rec.parsed_kural_id,
+        db_hit: rec.db_hit,
+        guardrail_stage: rec.guardrail_stage,
+        guardrail_decision: rec.guardrail_decision,
+        sentence_governor_stats: rec.sentence_governor_stats,
+        tts_rtf: rec.tts_rtf,
+        error_reason: rec.error_reason,
     });
+}
+
+fn verified_direct_couplet_speech(k: &FullKural, lang: kural_core::Language) -> (String, String) {
+    let couplet_ta = format!("{}\n{}", k.kural.line1_ta.trim(), k.kural.line2_ta.trim());
+    let primary = match lang {
+        kural_core::Language::Tamil => couplet_ta.clone(),
+        kural_core::Language::English => {
+            let en = k.kural.translation_en.trim();
+            if en.is_empty() {
+                k.kural.couplet_en.trim().to_string()
+            } else {
+                en.to_string()
+            }
+        }
+    };
+    let dedup_prefix = format!("{couplet_ta}\n{primary}");
+    (primary, dedup_prefix)
+}
+
+fn merge_governor_stats(dst: &mut SentenceGovernorStats, src: &SentenceGovernorStats) {
+    dst.chunks_emitted = dst.chunks_emitted.saturating_add(src.chunks_emitted);
+    dst.sentences_trimmed = dst.sentences_trimmed.saturating_add(src.sentences_trimmed);
+    dst.repeats_dropped = dst.repeats_dropped.saturating_add(src.repeats_dropped);
+    dst.acronyms_transliterated = dst
+        .acronyms_transliterated
+        .saturating_add(src.acronyms_transliterated);
+    dst.aytham_mapped = dst.aytham_mapped.saturating_add(src.aytham_mapped);
+}
+
+fn merge_unique_strings(dst: &mut Vec<String>, src: Vec<String>) {
+    for item in src {
+        if !dst.iter().any(|existing| existing == &item) {
+            dst.push(item);
+        }
+    }
+}
+
+fn compute_tts_rtf(synth_elapsed_ms: f32, pcm_samples: usize, sample_rate: u32) -> Option<f32> {
+    if pcm_samples == 0 || sample_rate == 0 {
+        return None;
+    }
+    let audio_ms = (pcm_samples as f32 * 1000.0) / (sample_rate as f32);
+    if audio_ms <= 0.0 {
+        return None;
+    }
+    Some((synth_elapsed_ms / audio_ms).max(0.0))
+}
+
+struct GroundedRetrievalOutcome {
+    verified_kurals: Vec<FullKural>,
+    db_hit: bool,
+    rrf_ms: u32,
+    rerank_ms: u32,
+    max_vec_cosine: f32,
+    max_rrf_score: f32,
+    rerank_top_score: Option<f32>,
+    guardrail_decision: GuardrailDecision,
+    guardrail_flags: Vec<String>,
+    guardrail_ms: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn retrieve_and_rerank_kurals(
+    corpus: &KuralDb,
+    reranker: Option<&Stage2Reranker>,
+    rerank_cache: Option<&RerankCorpusCache>,
+    query: &str,
+    age: AgeGroup,
+    effective_seed_kural: Option<u16>,
+    parsed_kural_id: Option<u16>,
+    allow_active_screen_kural: bool,
+    active_screen_kural: &FullKural,
+    min_vec_cos: f32,
+    min_rrf_score: f32,
+    reranker_top_k: usize,
+    reranker_blend_alpha: f32,
+) -> GroundedRetrievalOutcome {
+    let rrf_started = Instant::now();
+    let mut raw_candidates = Vec::new();
+    let rrf_ms: u32;
+    let mut rerank_ms = 0_u32;
+    let mut max_vec_cosine = 0.0_f32;
+    let mut max_rrf_score = 0.0_f32;
+    let mut rerank_top_score = None;
+
+    if let Some(num) = effective_seed_kural {
+        if let Ok(full) = corpus.get_kural_full(num) {
+            raw_candidates.push(full);
+            max_vec_cosine = 1.0;
+            max_rrf_score = 1.0;
+        }
+        rrf_ms = rrf_started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+    } else if let Ok(mut hybrid) = corpus.search_hybrid_rrf_candidates(
+        query,
+        None,
+        min_vec_cos,
+        RRF_K,
+        reranker_top_k.max(50),
+        None,
+    ) {
+        rrf_ms = rrf_started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+        max_vec_cosine = hybrid.max_vec_cosine;
+        max_rrf_score = hybrid.max_rrf_score;
+        let confident = hybrid.has_exact_or_fts_match
+            || hybrid.max_rrf_score >= min_rrf_score
+            || hybrid.max_vec_cosine >= min_vec_cos;
+
+        if confident && !hybrid.candidates.is_empty() {
+            if corpus.embeddings_loaded()
+                && let Some(rr) = reranker
+            {
+                let rr_started = Instant::now();
+                let slate_len = hybrid.candidates.len().min(reranker_top_k.clamp(3, 50));
+                let tokens: Vec<String> = query
+                    .split_whitespace()
+                    .map(|w| {
+                        w.trim_matches(|c: char| {
+                            !c.is_alphanumeric() && !('\u{0B80}'..='\u{0BFF}').contains(&c)
+                        })
+                        .to_string()
+                    })
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                let feats = if let Some(cache) = rerank_cache {
+                    extract_reranker_features_cached(
+                        &tokens,
+                        query,
+                        &hybrid.candidates[..slate_len],
+                        cache,
+                        corpus.embedder(),
+                    )
+                } else {
+                    let nums: Vec<u16> = hybrid.candidates[..slate_len]
+                        .iter()
+                        .map(|c| c.kural.number)
+                        .collect();
+                    let ctxs = corpus.get_kural_rerank_context(&nums).unwrap_or_default();
+                    extract_reranker_features(
+                        &tokens,
+                        query,
+                        &hybrid.candidates[..slate_len],
+                        &ctxs,
+                        corpus.embedder(),
+                    )
+                };
+                if let Ok(scores) = rr.score_batch(&feats) {
+                    let alpha = reranker_blend_alpha.clamp(0.0, 1.0);
+                    let denom = hybrid.max_rrf_score.max(1e-6);
+                    let top_raw = scores
+                        .iter()
+                        .copied()
+                        .filter(|s| s.is_finite())
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    if top_raw.is_finite() {
+                        rerank_top_score = Some(top_raw);
+                    }
+                    let mut order: Vec<(usize, f32, u16)> = (0..slate_len)
+                        .map(|idx| {
+                            let rrf_norm =
+                                (hybrid.candidates[idx].rrf_score / denom).clamp(0.0, 1.0);
+                            let s = scores.get(idx).copied().unwrap_or(0.0);
+                            let blended = alpha * s + (1.0 - alpha) * rrf_norm;
+                            (idx, blended, hybrid.candidates[idx].kural.number)
+                        })
+                        .collect();
+                    order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+                    let mut reordered = Vec::with_capacity(slate_len);
+                    for (idx, _, _) in order {
+                        reordered.push(hybrid.candidates[idx].clone());
+                    }
+                    hybrid.candidates = reordered;
+                }
+                rerank_ms = rr_started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+            }
+
+            for cand in hybrid.candidates.into_iter().take(4) {
+                if let Ok(full) = corpus.get_kural_full(cand.kural.number) {
+                    raw_candidates.push(full);
+                }
+            }
+        }
+    } else {
+        rrf_ms = rrf_started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+    }
+
+    let g_started = Instant::now();
+    let mut g2 = validate_grounded_context(
+        raw_candidates,
+        age,
+        parsed_kural_id,
+        allow_active_screen_kural,
+        Some(active_screen_kural),
+        Some(corpus),
+    );
+    g2.filtered.truncate(2);
+    let guardrail_ms = g_started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+    let db_hit = !g2.filtered.is_empty();
+
+    GroundedRetrievalOutcome {
+        verified_kurals: g2.filtered,
+        db_hit,
+        rrf_ms,
+        rerank_ms,
+        max_vec_cosine,
+        max_rrf_score,
+        rerank_top_score,
+        guardrail_decision: g2.decision,
+        guardrail_flags: g2.flags,
+        guardrail_ms,
+    }
 }
 
 fn local_llm_unavailable_msg(err: &AiError) -> BilingualMsg {
@@ -813,6 +1045,8 @@ struct BackendController {
     user_state: UserStateStore,
     audio: AudioHandle,
     age_classifier: Arc<AgeClassifier>,
+    stage2_reranker: Option<Arc<Stage2Reranker>>,
+    rerank_cache: Option<Arc<RerankCorpusCache>>,
     llm_client: LocalLlmClient,
     llm_server: Option<LlamaServerGuard>,
     ai_worker: AiWorkerHandle,
@@ -874,6 +1108,25 @@ impl BackendController {
         mic_busy_for_ptt: Arc<AtomicBool>,
     ) -> Self {
         let (internal_tx, internal_rx) = mpsc::channel(INTERNAL_QUEUE_CAP);
+        let stage2_reranker = if config.ai.reranker_enabled && corpus.embeddings_loaded() {
+            match Stage2Reranker::try_load_from_models_dir(&config.paths.models_dir) {
+                Ok(maybe) => maybe.map(Arc::new),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed loading Stage-2 INT8 reranker; continuing with Stage-1 RRF"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let rerank_cache = if stage2_reranker.is_some() {
+            RerankCorpusCache::build(&corpus).ok().map(Arc::new)
+        } else {
+            None
+        };
         Self {
             config,
             corpus,
@@ -881,6 +1134,8 @@ impl BackendController {
             user_state,
             audio,
             age_classifier,
+            stage2_reranker,
+            rerank_cache,
             llm_client,
             llm_server,
             ai_worker,
@@ -2795,6 +3050,7 @@ impl BackendController {
         let voice_loop_rearm = self.state.voice_to_voice_loop;
 
         self.launch_local_llm_turn(LlmTurnLaunch {
+            stt_text: Some(query.clone()),
             query,
             seed_kural,
             lang,
@@ -2835,6 +3091,7 @@ impl BackendController {
         let speed = effective_tts_speed(self.state.prefs.speech_speed, self.state.screen);
 
         self.launch_local_llm_turn(LlmTurnLaunch {
+            stt_text: None,
             query,
             seed_kural,
             lang,
@@ -2849,6 +3106,111 @@ impl BackendController {
     }
 
     fn launch_local_llm_turn(&mut self, launch: LlmTurnLaunch) {
+        let guard_started = Instant::now();
+        let active_screen_kural = self.state.current_kural.clone();
+        let stage1 = check_input(
+            &launch.query,
+            launch.age,
+            launch.lang,
+            Some(&active_screen_kural),
+        );
+        let stage1_ms = guard_started
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u32::MAX)) as u32;
+
+        if stage1.decision.short_circuits_llm() {
+            let answer_ta = stage1.redirect_ta.clone().unwrap_or_default();
+            let answer_en = stage1.redirect_en.clone().unwrap_or_default();
+            let primary_spoken = match launch.lang {
+                kural_core::Language::Tamil => answer_ta.as_str(),
+                kural_core::Language::English => answer_en.as_str(),
+            };
+            let gov_started = Instant::now();
+            let (_, gov_adj, gov_stats) = SentenceGovernor::new(self.config.governance.clone())
+                .govern_spoken_response(primary_spoken, launch.lang, launch.age, None);
+            let governor_ms = gov_started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+            let total_ms = stage1_ms.saturating_add(governor_ms);
+
+            record_llm_trace_span(
+                &self.trace_sink,
+                TraceSpanRecord {
+                    age_group: launch.age,
+                    ui_lang: launch.lang,
+                    route: "guardrail_redirect".to_string(),
+                    query: launch.query.clone(),
+                    stt_text: launch.stt_text.clone(),
+                    parsed_kural_id: stage1.parsed_kural_id,
+                    db_hit: false,
+                    stage_latencies_ms: StageLatencies {
+                        guardrail_ms: stage1_ms,
+                        governor_ms,
+                        total_ms,
+                        ..StageLatencies::default()
+                    },
+                    cited_kurals: Vec::new(),
+                    max_vec_cosine: 0.0,
+                    max_rrf_score: 0.0,
+                    rerank_top_score: None,
+                    out_of_scope: false,
+                    guardrail_stage: Some(GuardrailStage::Input.as_str().to_string()),
+                    guardrail_decision: Some(stage1.decision.as_str().to_string()),
+                    guardrail_flags: stage1.flags.clone(),
+                    governance_adjustments: gov_adj,
+                    sentence_governor_stats: Some(gov_stats),
+                    tts_rtf: None,
+                    error_reason: None,
+                    degraded_mode: self.state.system_health.degraded_reason.is_some(),
+                },
+            );
+
+            let ans = GroundedAnswer {
+                answer_ta,
+                answer_en,
+                cited_kurals: Vec::new(),
+                kb_hits: Vec::new(),
+                out_of_scope: false,
+                latency_ms: total_ms,
+            };
+            let audio = self.audio.clone();
+            let internal_tx = self.internal_tx.clone();
+            tokio::spawn(async move {
+                if let (Some(tid), Some(pcm)) = (launch.turn_id, launch.captured_user_16k) {
+                    let _ = audio.record_voice_turn_user(tid, pcm).await;
+                }
+                match launch.target_kind {
+                    LlmTurnKind::Voice {
+                        session_id,
+                        nav_epoch: voice_nav_epoch,
+                    } => {
+                        let _ = internal_tx
+                            .send(InternalMsg::VoiceAiDone {
+                                session_id,
+                                nav_epoch: voice_nav_epoch,
+                                turn_id: launch.turn_id,
+                                seed_kural: None,
+                                lang: launch.lang,
+                                already_streamed_tts: false,
+                                result: Ok(ans),
+                            })
+                            .await;
+                    }
+                    LlmTurnKind::Text { ai_epoch } => {
+                        let _ = internal_tx
+                            .send(InternalMsg::TextAiDone {
+                                ai_epoch,
+                                query: launch.query,
+                                turn_id: launch.turn_id,
+                                already_streamed_tts: false,
+                                result: Ok(ans),
+                            })
+                            .await;
+                    }
+                }
+            });
+            return;
+        }
+
         let cancel = if launch.should_stream_tts {
             self.cancel_active_tts();
             self.state.can_replay_tts = false;
@@ -2859,16 +3221,11 @@ impl BackendController {
             CancellationToken::new()
         };
 
-        let explicit_kural = match extract_anchored_number(&launch.query) {
-            Some(AnchoredNumber::Kural(n)) if (1..=1330).contains(&n) => Some(n as u16),
-            _ => None,
-        };
-        let deictic_active = explicit_kural.is_none() && references_active_kural(&launch.query);
+        let explicit_kural = stage1.parsed_kural_id;
+        let deictic_active = stage1.allow_active_screen_kural;
         let effective_seed_kural = explicit_kural.or_else(|| {
             if deictic_active {
-                launch
-                    .seed_kural
-                    .or(Some(self.state.current_kural.kural.number))
+                launch.seed_kural.or(Some(active_screen_kural.kural.number))
             } else {
                 None
             }
@@ -2888,8 +3245,13 @@ impl BackendController {
             self.active_tts_model_fingerprint,
         );
         let corpus = self.corpus.clone();
+        let stage2_reranker = self.stage2_reranker.clone();
+        let rerank_cache = self.rerank_cache.clone();
+        let gov_cfg = self.config.governance.clone();
         let min_vec_cos = self.config.ai.min_vec_candidate_cosine;
         let min_rrf_score = self.config.ai.oos_min_rrf_score;
+        let reranker_top_k = self.config.ai.reranker_top_k;
+        let reranker_blend_alpha = self.config.ai.reranker_blend_alpha;
         let llm_client = self.llm_client.clone();
         let audio = self.audio.clone();
         let ai_worker = self.ai_worker.clone();
@@ -2905,36 +3267,46 @@ impl BackendController {
                 let _ = audio.record_voice_turn_user(tid, pcm).await;
             }
 
-            let verified_kurals: Vec<FullKural> = tokio::task::spawn_blocking({
+            let retrieval = tokio::task::spawn_blocking({
                 let corpus = corpus.clone();
                 let query = launch.query.clone();
-                move || -> Vec<FullKural> {
-                    if let Some(num) = effective_seed_kural
-                        && let Ok(full) = corpus.get_kural_full(num)
-                    {
-                        return vec![full];
-                    }
-                    if let Ok(hybrid) =
-                        corpus.search_hybrid_rrf(&query, None, min_vec_cos, RRF_K, 3)
-                    {
-                        let confident = hybrid.has_exact_or_fts_match
-                            || hybrid.max_rrf_score >= min_rrf_score
-                            || hybrid.max_vec_cosine >= min_vec_cos;
-                        if confident {
-                            let mut out = Vec::new();
-                            for hit in hybrid.outcome.hits.into_iter().take(2) {
-                                if let Ok(full) = corpus.get_kural_full(hit.kural.number) {
-                                    out.push(full);
-                                }
-                            }
-                            return out;
-                        }
-                    }
-                    Vec::new()
+                let active_screen_kural = active_screen_kural.clone();
+                let reranker = stage2_reranker.clone();
+                let rerank_cache = rerank_cache.clone();
+                let age = launch.age;
+                let parsed_kural_id = stage1.parsed_kural_id;
+                let allow_active_screen_kural = stage1.allow_active_screen_kural;
+                move || {
+                    retrieve_and_rerank_kurals(
+                        &corpus,
+                        reranker.as_deref(),
+                        rerank_cache.as_deref(),
+                        &query,
+                        age,
+                        effective_seed_kural,
+                        parsed_kural_id,
+                        allow_active_screen_kural,
+                        &active_screen_kural,
+                        min_vec_cos,
+                        min_rrf_score,
+                        reranker_top_k,
+                        reranker_blend_alpha,
+                    )
                 }
             })
             .await
-            .unwrap_or_default();
+            .unwrap_or_else(|_| GroundedRetrievalOutcome {
+                verified_kurals: Vec::new(),
+                db_hit: false,
+                rrf_ms: 0,
+                rerank_ms: 0,
+                max_vec_cosine: 0.0,
+                max_rrf_score: 0.0,
+                rerank_top_score: None,
+                guardrail_decision: GuardrailDecision::Allow,
+                guardrail_flags: Vec::new(),
+                guardrail_ms: 0,
+            });
 
             if task_cancel.is_cancelled() {
                 tracing::info!(
@@ -2945,6 +3317,7 @@ impl BackendController {
                 return;
             }
 
+            let verified_kurals = retrieval.verified_kurals;
             let grounded_kurals: Vec<GroundedKuralContext> = verified_kurals
                 .iter()
                 .map(build_grounded_kural_context)
@@ -2956,12 +3329,31 @@ impl BackendController {
                 has_saved_audio: bool,
                 ok: bool,
                 error_msg: Option<BilingualMsg>,
+                tts_rtf: Option<f32>,
             }
-            let mut tokio_sent_tx: Option<mpsc::Sender<String>> = None;
+            struct GovStreamAccum {
+                spoken_prefix: String,
+                stats: SentenceGovernorStats,
+                adjustments: Vec<String>,
+                governor_ms: u32,
+                first_audio_ms: Option<u32>,
+            }
+            let gov_accum = Arc::new(Mutex::new(GovStreamAccum {
+                spoken_prefix: String::new(),
+                stats: SentenceGovernorStats::default(),
+                adjustments: Vec::new(),
+                governor_ms: 0,
+                first_audio_ms: None,
+            }));
+
+            let mut llm_sent_tx: Option<mpsc::Sender<String>> = None;
             let mut tts_join: Option<JoinHandle<StreamedTtsResult>> = None;
+            let mut synth_rtf_rx: Option<tokio::sync::oneshot::Receiver<Option<f32>>> = None;
 
             if launch.should_stream_tts {
-                let (stx, mut srx) = mpsc::channel::<String>(16);
+                let (rtf_tx, rtf_rx) = tokio::sync::oneshot::channel::<Option<f32>>();
+                synth_rtf_rx = Some(rtf_rx);
+                let (stx, mut srx) = mpsc::channel::<String>(24);
                 let (std_tx, std_rx) = std::sync::mpsc::channel::<String>();
                 let fwd_cancel = task_cancel.clone();
                 tokio::spawn(async move {
@@ -2983,17 +3375,115 @@ impl BackendController {
                 let tts_speed = launch.speed;
                 let tts_tid = launch.turn_id;
 
-                tokio_sent_tx = Some(stx);
+                // Queue verified DB-direct couplet immediately for minimum time-to-first-audio
+                // while Qwen3.5-2B connects and streams the explanation right after it.
+                if let Some(primary) = verified_kurals.first() {
+                    let (direct_speech, dedup_prefix) =
+                        verified_direct_couplet_speech(primary, launch.lang);
+                    if !direct_speech.trim().is_empty() {
+                        let g_t0 = Instant::now();
+                        let (chunks, adj, stats) = SentenceGovernor::new(gov_cfg.clone())
+                            .govern_spoken_response(&direct_speech, launch.lang, launch.age, None);
+                        let g_ms = g_t0.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+                        for chunk in &chunks {
+                            let _ = stx.send(chunk.clone()).await;
+                        }
+                        if !chunks.is_empty()
+                            && let Ok(mut acc) = gov_accum.lock()
+                        {
+                            acc.spoken_prefix = dedup_prefix;
+                            for c in &chunks {
+                                acc.spoken_prefix.push('\n');
+                                acc.spoken_prefix.push_str(c);
+                            }
+                            merge_governor_stats(&mut acc.stats, &stats);
+                            merge_unique_strings(&mut acc.adjustments, adj);
+                            acc.governor_ms = acc.governor_ms.saturating_add(g_ms);
+                            acc.first_audio_ms =
+                                Some(turn_started.elapsed().as_millis().min(u128::from(u32::MAX))
+                                    as u32);
+                        }
+                    }
+                }
+
+                let (raw_tx, mut raw_rx) = mpsc::channel::<String>(16);
+                llm_sent_tx = Some(raw_tx);
+                let gov_fwd_cancel = task_cancel.clone();
+                let gov_fwd_cfg = gov_cfg.clone();
+                let gov_fwd_acc = Arc::clone(&gov_accum);
+                let gov_fwd_lang = launch.lang;
+                let gov_fwd_age = launch.age;
+                tokio::spawn(async move {
+                    let governor = SentenceGovernor::new(gov_fwd_cfg);
+                    while let Some(raw_chunk) = tokio::select! {
+                        _ = gov_fwd_cancel.cancelled() => None,
+                        msg = raw_rx.recv() => msg,
+                    } {
+                        let g_t0 = Instant::now();
+                        let prefix_snap = gov_fwd_acc
+                            .lock()
+                            .ok()
+                            .map(|g| g.spoken_prefix.clone())
+                            .unwrap_or_default();
+                        let prefix_opt = (!prefix_snap.is_empty()).then_some(prefix_snap.as_str());
+                        let (chunks, adj, stats) = governor.govern_spoken_response(
+                            &raw_chunk,
+                            gov_fwd_lang,
+                            gov_fwd_age,
+                            prefix_opt,
+                        );
+                        let g_ms = g_t0.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+                        if let Ok(mut acc) = gov_fwd_acc.lock() {
+                            merge_governor_stats(&mut acc.stats, &stats);
+                            merge_unique_strings(&mut acc.adjustments, adj);
+                            acc.governor_ms = acc.governor_ms.saturating_add(g_ms);
+                            for c in &chunks {
+                                if !acc.spoken_prefix.is_empty() {
+                                    acc.spoken_prefix.push('\n');
+                                }
+                                acc.spoken_prefix.push_str(c);
+                            }
+                            if !chunks.is_empty() && acc.first_audio_ms.is_none() {
+                                acc.first_audio_ms = Some(
+                                    turn_started.elapsed().as_millis().min(u128::from(u32::MAX))
+                                        as u32,
+                                );
+                            }
+                        }
+                        for chunk in chunks {
+                            if stx.send(chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    drop(stx);
+                });
+
+                let mut rtf_tx = Some(rtf_tx);
                 tts_join = Some(tokio::spawn(async move {
-                    let synth_fut = ai_worker.speak_sentence_stream(
-                        std_rx,
-                        tts_lang,
-                        tts_speed,
-                        tts_cancel.clone(),
-                        pcm_tx,
-                    );
+                    let s_t0 = Instant::now();
+                    let synth_fut = async {
+                        let res = ai_worker
+                            .speak_sentence_stream(
+                                std_rx,
+                                tts_lang,
+                                tts_speed,
+                                tts_cancel.clone(),
+                                pcm_tx,
+                            )
+                            .await;
+                        let synth_ms = s_t0.elapsed().as_secs_f32() * 1000.0;
+                        let computed_rtf = match &res {
+                            Ok((_, Some((pcm, sr)))) => compute_tts_rtf(synth_ms, pcm.len(), *sr),
+                            _ => None,
+                        };
+                        if let Some(tx) = rtf_tx.take() {
+                            let _ = tx.send(computed_rtf);
+                        }
+                        (res, computed_rtf)
+                    };
                     let play_fut = tts_audio.play_pcm_stream(pcm_rx, None);
-                    let (synth_res, play_res) = tokio::join!(synth_fut, play_fut);
+                    let ((synth_res, tts_rtf), play_res) = tokio::join!(synth_fut, play_fut);
 
                     match (play_res, synth_res) {
                         (Ok(()), Ok((caps, maybe_pcm))) => {
@@ -3034,6 +3524,7 @@ impl BackendController {
                                 has_saved_audio: saved_audio,
                                 ok: true,
                                 error_msg: None,
+                                tts_rtf,
                             }
                         }
                         (Err(AudioError::Cancelled), _) | (_, Err(AiError::Cancelled)) => {
@@ -3042,6 +3533,7 @@ impl BackendController {
                                 has_saved_audio: false,
                                 ok: false,
                                 error_msg: None,
+                                tts_rtf: None,
                             }
                         }
                         (Err(e), _) => StreamedTtsResult {
@@ -3052,12 +3544,14 @@ impl BackendController {
                                 ta: format!("ஒலி இயக்கப் பிழை: {e}"),
                                 en: format!("Audio playback error: {e}"),
                             }),
+                            tts_rtf: None,
                         },
                         (Ok(()), Err(AiError::Timeout { timeout_ms, .. })) => StreamedTtsResult {
                             caps: None,
                             has_saved_audio: false,
                             ok: false,
                             error_msg: Some(tts_timeout_msg(timeout_ms)),
+                            tts_rtf: None,
                         },
                         (Ok(()), Err(e)) => StreamedTtsResult {
                             caps: None,
@@ -3067,6 +3561,7 @@ impl BackendController {
                                 ta: format!("ஒலி இயக்கப் பிழை: {e}"),
                                 en: format!("Audio playback error: {e}"),
                             }),
+                            tts_rtf: None,
                         },
                     }
                 }));
@@ -3080,76 +3575,133 @@ impl BackendController {
                 grounded_kurals,
             };
             let llm_res = llm_client
-                .stream_answer(&req, &task_cancel, tokio_sent_tx)
+                .stream_answer(&req, &task_cancel, llm_sent_tx)
                 .await;
 
-            let (done_res, streamed_tts, llm_status, answer_chars) = match llm_res {
-                Ok(llm_ans) => {
-                    let answer_chars = llm_ans.text.chars().count();
-                    let (answer_ta, answer_en) = match launch.lang {
-                        kural_core::Language::Tamil => (llm_ans.text.clone(), String::new()),
-                        kural_core::Language::English => (String::new(), llm_ans.text.clone()),
-                    };
-                    let ans = GroundedAnswer {
-                        answer_ta,
-                        answer_en,
-                        cited_kurals: verified_kurals,
-                        kb_hits: Vec::new(),
-                        out_of_scope: false,
-                        latency_ms: llm_ans.metrics.total_ms.min(u64::from(u32::MAX)) as u32,
-                    };
-                    record_llm_trace_span(
-                        &trace_sink,
-                        launch.age,
-                        launch.lang,
-                        launch.query.clone(),
-                        &ans,
-                        llm_ans.metrics.ttft_ms,
-                        degraded_mode,
-                    );
-                    (Ok(ans), tts_join.is_some(), "ok".to_string(), answer_chars)
-                }
-                Err(AiError::Cancelled) => {
-                    tracing::info!(
-                        query = %launch.query.trim(),
-                        ?effective_seed_kural,
-                        db_hits = ?cited_nums,
-                        "Local LLM turn cancelled before completion"
-                    );
-                    task_cancel.cancel();
-                    audio.stop_playback_nowait();
-                    if let Some(j) = tts_join {
-                        j.abort();
+            let (done_res, streamed_tts, llm_status, answer_chars, mut pending_trace) =
+                match llm_res {
+                    Ok(llm_ans) => {
+                        let out_g_t0 = Instant::now();
+                        let out_guard = validate_output(
+                            &llm_ans.text,
+                            &verified_kurals,
+                            launch.lang,
+                            Some(&corpus),
+                        );
+                        let out_g_ms =
+                            out_g_t0.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+                        let final_text = out_guard.text;
+                        let answer_chars = final_text.chars().count();
+                        let (answer_ta, answer_en) = match launch.lang {
+                            kural_core::Language::Tamil => (final_text.clone(), String::new()),
+                            kural_core::Language::English => (String::new(), final_text.clone()),
+                        };
+                        let ans = GroundedAnswer {
+                            answer_ta,
+                            answer_en,
+                            cited_kurals: verified_kurals,
+                            kb_hits: Vec::new(),
+                            out_of_scope: false,
+                            latency_ms: llm_ans.metrics.total_ms.min(u64::from(u32::MAX)) as u32,
+                        };
+
+                        let (gov_stats, gov_adj, gov_ms, first_audio_ms) = if tts_join.is_some() {
+                            if let Ok(acc) = gov_accum.lock() {
+                                (
+                                    acc.stats.clone(),
+                                    acc.adjustments.clone(),
+                                    acc.governor_ms,
+                                    acc.first_audio_ms.unwrap_or(0),
+                                )
+                            } else {
+                                (SentenceGovernorStats::default(), Vec::new(), 0, 0)
+                            }
+                        } else {
+                            let g_t0 = Instant::now();
+                            let (_, adj, stats) = SentenceGovernor::new(gov_cfg.clone())
+                                .govern_spoken_response(&final_text, launch.lang, launch.age, None);
+                            let ms = g_t0.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+                            (stats, adj, ms, 0)
+                        };
+
+                        let mut all_flags = stage1.flags.clone();
+                        merge_unique_strings(&mut all_flags, retrieval.guardrail_flags.clone());
+                        merge_unique_strings(&mut all_flags, out_guard.flags);
+
+                        let (g_stage, g_decision) =
+                            if out_guard.decision != GuardrailDecision::Allow {
+                                (GuardrailStage::Output, out_guard.decision)
+                            } else if retrieval.guardrail_decision != GuardrailDecision::Allow {
+                                (
+                                    GuardrailStage::GroundedContext,
+                                    retrieval.guardrail_decision,
+                                )
+                            } else {
+                                (GuardrailStage::Output, GuardrailDecision::Allow)
+                            };
+
+                        let llm_ttft_ms = llm_ans.metrics.ttft_ms.min(u64::from(u32::MAX)) as u32;
+                        let llm_total_ms = llm_ans.metrics.total_ms.min(u64::from(u32::MAX)) as u32;
+                        let rec = TraceSpanRecord {
+                            age_group: launch.age,
+                            ui_lang: launch.lang,
+                            route: "local_llm".to_string(),
+                            query: launch.query.clone(),
+                            stt_text: launch.stt_text.clone(),
+                            parsed_kural_id: stage1.parsed_kural_id,
+                            db_hit: retrieval.db_hit,
+                            stage_latencies_ms: StageLatencies {
+                                rrf_ms: retrieval.rrf_ms,
+                                rerank_ms: retrieval.rerank_ms,
+                                guardrail_ms: stage1_ms
+                                    .saturating_add(retrieval.guardrail_ms)
+                                    .saturating_add(out_g_ms),
+                                governor_ms: gov_ms,
+                                llm_ttft_ms,
+                                llm_total_ms,
+                                first_audio_ms,
+                                embed_ms: llm_ttft_ms,
+                                total_ms: turn_started
+                                    .elapsed()
+                                    .as_millis()
+                                    .min(u128::from(u32::MAX))
+                                    as u32,
+                                ..StageLatencies::default()
+                            },
+                            cited_kurals: ans.cited_kurals.iter().map(|k| k.kural.number).collect(),
+                            max_vec_cosine: retrieval.max_vec_cosine,
+                            max_rrf_score: retrieval.max_rrf_score,
+                            rerank_top_score: retrieval.rerank_top_score,
+                            out_of_scope: ans.out_of_scope,
+                            guardrail_stage: Some(g_stage.as_str().to_string()),
+                            guardrail_decision: Some(g_decision.as_str().to_string()),
+                            guardrail_flags: all_flags,
+                            governance_adjustments: gov_adj,
+                            sentence_governor_stats: Some(gov_stats),
+                            tts_rtf: None,
+                            error_reason: None,
+                            degraded_mode,
+                        };
+                        (
+                            Ok(ans),
+                            tts_join.is_some(),
+                            "ok".to_string(),
+                            answer_chars,
+                            Some(rec),
+                        )
                     }
-                    let _ = internal_tx
-                        .send(InternalMsg::TtsFinished {
-                            tts_epoch,
-                            nav_epoch,
-                            target: kural_core::SpeakTarget::AiAnswer,
-                            kural_number,
-                            voice_turn_id: launch.turn_id,
-                            has_saved_audio: false,
-                            voice_loop_rearm: false,
-                            ok: false,
-                            error_msg: None,
-                        })
-                        .await;
-                    return;
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        query = %launch.query.trim(),
-                        ?effective_seed_kural,
-                        db_hits = ?cited_nums,
-                        "Local LLM inference failed"
-                    );
-                    task_cancel.cancel();
-                    audio.stop_playback_nowait();
-                    if let Some(j) = tts_join {
-                        j.abort();
-                    }
-                    if launch.should_stream_tts {
+                    Err(AiError::Cancelled) => {
+                        tracing::info!(
+                            query = %launch.query.trim(),
+                            ?effective_seed_kural,
+                            db_hits = ?cited_nums,
+                            "Local LLM turn cancelled before completion"
+                        );
+                        task_cancel.cancel();
+                        audio.stop_playback_nowait();
+                        if let Some(j) = tts_join {
+                            j.abort();
+                        }
                         let _ = internal_tx
                             .send(InternalMsg::TtsFinished {
                                 tts_epoch,
@@ -3163,39 +3715,139 @@ impl BackendController {
                                 error_msg: None,
                             })
                             .await;
+                        return;
                     }
-                    tts_join = None;
-                    if !verified_kurals.is_empty() {
-                        let fallback_ans = build_verified_db_fallback_answer(
-                            &verified_kurals,
-                            turn_started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            query = %launch.query.trim(),
+                            ?effective_seed_kural,
+                            db_hits = ?cited_nums,
+                            "Local LLM inference failed"
                         );
-                        let chars = fallback_ans.answer_en.chars().count();
-                        record_llm_trace_span(
-                            &trace_sink,
-                            launch.age,
-                            launch.lang,
-                            launch.query.clone(),
-                            &fallback_ans,
-                            0,
-                            true,
-                        );
-                        (
-                            Ok(fallback_ans),
-                            false,
-                            format!("db_fallback_after_err: {err}"),
-                            chars,
-                        )
-                    } else {
-                        (
-                            Err(local_llm_unavailable_msg(&err)),
-                            false,
-                            format!("error: {err}"),
-                            0,
-                        )
+                        task_cancel.cancel();
+                        audio.stop_playback_nowait();
+                        if let Some(j) = tts_join {
+                            j.abort();
+                        }
+                        if launch.should_stream_tts {
+                            let _ = internal_tx
+                                .send(InternalMsg::TtsFinished {
+                                    tts_epoch,
+                                    nav_epoch,
+                                    target: kural_core::SpeakTarget::AiAnswer,
+                                    kural_number,
+                                    voice_turn_id: launch.turn_id,
+                                    has_saved_audio: false,
+                                    voice_loop_rearm: false,
+                                    ok: false,
+                                    error_msg: None,
+                                })
+                                .await;
+                        }
+                        tts_join = None;
+                        let total_ms =
+                            turn_started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+                        let err_s = err.to_string();
+                        if !verified_kurals.is_empty() {
+                            let fallback_ans =
+                                build_verified_db_fallback_answer(&verified_kurals, total_ms);
+                            let chars = fallback_ans.answer_en.chars().count();
+                            let rec = TraceSpanRecord {
+                                age_group: launch.age,
+                                ui_lang: launch.lang,
+                                route: "db_fallback".to_string(),
+                                query: launch.query.clone(),
+                                stt_text: launch.stt_text.clone(),
+                                parsed_kural_id: stage1.parsed_kural_id,
+                                db_hit: retrieval.db_hit,
+                                stage_latencies_ms: StageLatencies {
+                                    rrf_ms: retrieval.rrf_ms,
+                                    rerank_ms: retrieval.rerank_ms,
+                                    guardrail_ms: stage1_ms.saturating_add(retrieval.guardrail_ms),
+                                    total_ms,
+                                    ..StageLatencies::default()
+                                },
+                                cited_kurals: fallback_ans
+                                    .cited_kurals
+                                    .iter()
+                                    .map(|k| k.kural.number)
+                                    .collect(),
+                                max_vec_cosine: retrieval.max_vec_cosine,
+                                max_rrf_score: retrieval.max_rrf_score,
+                                rerank_top_score: retrieval.rerank_top_score,
+                                out_of_scope: false,
+                                guardrail_stage: Some(
+                                    GuardrailStage::GroundedContext.as_str().to_string(),
+                                ),
+                                guardrail_decision: Some(
+                                    retrieval.guardrail_decision.as_str().to_string(),
+                                ),
+                                guardrail_flags: retrieval.guardrail_flags.clone(),
+                                governance_adjustments: Vec::new(),
+                                sentence_governor_stats: None,
+                                tts_rtf: None,
+                                error_reason: Some(err_s.clone()),
+                                degraded_mode: true,
+                            };
+                            (
+                                Ok(fallback_ans),
+                                false,
+                                format!("db_fallback_after_err: {err_s}"),
+                                chars,
+                                Some(rec),
+                            )
+                        } else {
+                            let rec = TraceSpanRecord {
+                                age_group: launch.age,
+                                ui_lang: launch.lang,
+                                route: "local_llm_error".to_string(),
+                                query: launch.query.clone(),
+                                stt_text: launch.stt_text.clone(),
+                                parsed_kural_id: stage1.parsed_kural_id,
+                                db_hit: false,
+                                stage_latencies_ms: StageLatencies {
+                                    rrf_ms: retrieval.rrf_ms,
+                                    rerank_ms: retrieval.rerank_ms,
+                                    guardrail_ms: stage1_ms.saturating_add(retrieval.guardrail_ms),
+                                    total_ms,
+                                    ..StageLatencies::default()
+                                },
+                                cited_kurals: Vec::new(),
+                                max_vec_cosine: retrieval.max_vec_cosine,
+                                max_rrf_score: retrieval.max_rrf_score,
+                                rerank_top_score: retrieval.rerank_top_score,
+                                out_of_scope: false,
+                                guardrail_stage: Some(
+                                    GuardrailStage::GroundedContext.as_str().to_string(),
+                                ),
+                                guardrail_decision: Some(
+                                    retrieval.guardrail_decision.as_str().to_string(),
+                                ),
+                                guardrail_flags: retrieval.guardrail_flags.clone(),
+                                governance_adjustments: Vec::new(),
+                                sentence_governor_stats: None,
+                                tts_rtf: None,
+                                error_reason: Some(err_s.clone()),
+                                degraded_mode: true,
+                            };
+                            (
+                                Err(local_llm_unavailable_msg(&err)),
+                                false,
+                                format!("error: {err_s}"),
+                                0,
+                                Some(rec),
+                            )
+                        }
                     }
+                };
+
+            if let Some(mut rec) = pending_trace.take() {
+                if let Some(mut rtf_rx) = synth_rtf_rx.take() {
+                    rec.tts_rtf = rtf_rx.try_recv().ok().flatten();
                 }
-            };
+                record_llm_trace_span(&trace_sink, rec);
+            }
 
             tracing::info!(
                 query = %launch.query.trim(),
@@ -3244,7 +3896,11 @@ impl BackendController {
                     has_saved_audio: false,
                     ok: false,
                     error_msg: None,
+                    tts_rtf: None,
                 });
+                if let Some(rtf) = outcome.tts_rtf {
+                    tracing::debug!(tts_rtf = rtf, "Streamed TTS playback finished");
+                }
                 if let Some(caps) = outcome.caps {
                     let _ = internal_tx.send(InternalMsg::SpeechCapsUpdated(caps)).await;
                 }
@@ -3403,6 +4059,7 @@ impl BackendController {
                 guardrail_flags: Vec::new(),
                 governance_adjustments: gov_adjustments,
                 degraded_mode: self.state.system_health.degraded_reason.is_some(),
+                ..RagTraceSpan::default()
             });
         }
         if let kural_core::SpeakTarget::ScholarCommentary(req) = target
@@ -4811,7 +5468,17 @@ mod tests {
             event_tx,
             pool,
             speech_caps.tts_model_fingerprint,
-            TraceSinkHandle::noop(),
+            if cfg.telemetry.trace_enabled {
+                TraceSinkHandle::spawn(
+                    cfg.resolved_trace_path(),
+                    cfg.telemetry.trace_max_bytes,
+                    cfg.telemetry.trace_max_rotated,
+                    cfg.telemetry.scrub_pii,
+                )
+                .unwrap_or_else(|_| TraceSinkHandle::noop())
+            } else {
+                TraceSinkHandle::noop()
+            },
             Arc::new(AtomicBool::new(false)),
         );
         (ctrl, snapshot_rx, event_rx, audio, ai_worker)
@@ -6578,5 +7245,122 @@ mod tests {
             ai_worker.shutdown();
             audio.shutdown();
         });
+    }
+
+    #[test]
+    fn qa_pipeline_kids_inbam_redirects_via_stage1_guardrail_with_zero_llm_call() {
+        let tmp = TempDir::new().expect("tempdir");
+        let trace_path = tmp.path().join("traces/rag_traces.jsonl");
+        let mock_llm = spawn_mock_llm_sse_server(
+            "இந்தப் பதில் வரக் கூடாது.",
+            "This LLM answer must never be requested.",
+        );
+        let mut cfg = test_config(&tmp);
+        cfg.ai.llm_endpoint = mock_llm.endpoint.clone();
+        cfg.telemetry.trace_enabled = true;
+        cfg.telemetry.trace_file = Some(trace_path.clone());
+        let handle = BackendHandle::start(cfg).expect("BackendHandle::start");
+        let mut events = handle.subscribe_events();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        handle.dispatch(BackendCommand::SetLanguage(Language::English));
+        handle.dispatch(BackendCommand::SelectAge(AgeGroup::Kids));
+        handle.dispatch(BackendCommand::AskAiQuestion {
+            query: "Explain Kural 1101 about romance".to_string(),
+            seed_kural: None,
+        });
+
+        let evt = rt
+            .block_on(recv_until(&mut events, |e| {
+                matches!(e, UiTransientEvent::AiAnswerReady(_))
+            }))
+            .expect("expected warm Kids Inbam redirect AiAnswerReady");
+        let UiTransientEvent::AiAnswerReady(ans) = evt else {
+            unreachable!();
+        };
+        assert_eq!(ans.answer_en, kural_ai::KIDS_INBAM_REDIRECT_EN);
+        assert_eq!(ans.answer_ta, kural_ai::KIDS_INBAM_REDIRECT_TA);
+        assert!(ans.cited_kurals.is_empty());
+        assert!(
+            mock_llm.captured_requests.lock().unwrap().is_empty(),
+            "Kids Inbam redirect must short-circuit with zero LLM calls"
+        );
+
+        handle.shutdown();
+
+        let content = std::fs::read_to_string(&trace_path).expect("rag_traces.jsonl written");
+        let parsed = content
+            .lines()
+            .filter_map(|l| kural_ai::parse_trace_span_json(l).ok())
+            .find(|s| s.route == "guardrail_redirect")
+            .expect("guardrail_redirect trace span present");
+        assert_eq!(parsed.route, "guardrail_redirect");
+        assert_eq!(parsed.guardrail_stage.as_deref(), Some("input"));
+        assert_eq!(
+            parsed.guardrail_decision.as_deref(),
+            Some("redirect_kids_inbam")
+        );
+        assert_eq!(parsed.parsed_kural_id, Some(1101));
+        assert!(!parsed.db_hit);
+    }
+
+    #[test]
+    fn qa_pipeline_records_v120_telemetry_and_scrubs_stt_text() {
+        let tmp = TempDir::new().expect("tempdir");
+        let trace_path = tmp.path().join("traces/rag_traces.jsonl");
+        let mock_llm = spawn_mock_llm_sse_server(
+            "அகர முதல எழுத்தெல்லாம்\nஆதி பகவன் முதற்றே உலகு\nஎழுத்துக்கள் அகரத்தில் தொடங்குவது போல உலகம் இறைவனில் தொடங்குகிறது.",
+            "Every letter starts with A; the world begins with the Eternal.",
+        );
+        let mut cfg = test_config(&tmp);
+        cfg.ai.llm_endpoint = mock_llm.endpoint.clone();
+        cfg.telemetry.trace_enabled = true;
+        cfg.telemetry.trace_file = Some(trace_path.clone());
+        cfg.telemetry.scrub_pii = true;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (trace_handle, parsed) = rt.block_on(async {
+            let (mut ctrl, _snap_rx, _evt_rx, audio, ai_worker) = spawn_test_controller(&cfg);
+            ctrl.handle_command(BackendCommand::SetAutoSpeakText(false));
+            ctrl.handle_command(BackendCommand::SetLanguage(Language::Tamil));
+            ctrl.handle_command(BackendCommand::SelectAge(AgeGroup::Adult));
+
+            // Simulate a voice turn with PII inside STT transcript.
+            ctrl.voice_session_id = 1;
+            ctrl.nav_epoch = 1;
+            ctrl.push_voice_turn_and_run_ai(
+                "குறள் 1 விளக்கம் test.voice@example.com".to_string(),
+                None,
+                Language::Tamil,
+                None,
+                1,
+                1,
+            );
+            let done_msg = ctrl.internal_rx.recv().await.expect("VoiceAiDone");
+            assert!(matches!(done_msg, InternalMsg::VoiceAiDone { .. }));
+
+            ctrl.cancel_active_tts();
+            ctrl.cancel_active_capture();
+            ctrl.trace_sink.shutdown();
+            ai_worker.shutdown();
+            audio.shutdown();
+            let raw = std::fs::read_to_string(&trace_path).expect("rag_traces.jsonl written");
+            let span = kural_ai::parse_trace_span_json(raw.lines().last().expect("trace line"))
+                .expect("valid trace jsonl");
+            (raw, span)
+        });
+
+        assert!(parsed.db_hit);
+        assert_eq!(parsed.parsed_kural_id, Some(1));
+        assert_eq!(parsed.cited_kurals, vec![1]);
+        assert!(parsed.sentence_governor_stats.is_some());
+        assert_eq!(parsed.guardrail_stage.as_deref(), Some("output"));
+        assert!(!trace_handle.contains("test.voice@example.com"));
+        assert!(
+            parsed
+                .stt_text
+                .as_deref()
+                .is_some_and(|s| s.contains("[REDACTED_EMAIL]"))
+        );
     }
 }

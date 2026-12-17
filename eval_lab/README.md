@@ -6,6 +6,28 @@
 ```bash
 cargo test -p kural-lab --offline
 cargo run --release --offline -p kural-lab -- status
+eval_lab/.venv/bin/pytest -v eval_lab/tests/
+```
+
+## LangChain + Dual-Layer Eval + LangSmith Sync (`eval_lab/*.py`)
+- Create isolated venv (never installed in system Python or shipped packages):
+```bash
+uv venv --seed --python 3.12 eval_lab/.venv
+eval_lab/.venv/bin/pip install -r eval_lab/requirements.txt
+```
+- Generate ~440-case dev/holdout suite & run Layer A/B evaluation:
+```bash
+eval_lab/.venv/bin/python eval_lab/build_golden_v2.py
+eval_lab/.venv/bin/python eval_lab/run_dual_eval.py
+```
+- Dry-run trace + eval sync (no network/API key):
+```bash
+eval_lab/.venv/bin/python eval_lab/sync_langsmith.py --summary eval_lab/eval_summary_v1.2.0.json --mock
+```
+- Live LangSmith sync (keys read strictly from environment variables, never from files):
+```bash
+LANGSMITH_TRACING=true LANGSMITH_API_KEY="lsv2_..." LANGSMITH_WORKSPACE_ID="ws_..." \
+  eval_lab/.venv/bin/python eval_lab/sync_langsmith.py --traces ~/.local/share/raspi-thiruvalluvar/rag_traces.jsonl --summary eval_lab/eval_summary_v1.2.0.json
 ```
 
 ## Pure-Rust Pipeline Commands (`crates/kural-lab`)

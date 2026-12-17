@@ -9,6 +9,7 @@ const APP_DIR_NAME: &str = "raspi-thiruvalluvar";
 #[derive(Debug, Clone)]
 struct ConfigEnv {
     kural_config: Option<PathBuf>,
+    kural_trace_enabled: Option<bool>,
     cwd_config: PathBuf,
     xdg_config_home: Option<PathBuf>,
     home: Option<PathBuf>,
@@ -32,6 +33,7 @@ impl ConfigEnv {
 
         Self {
             kural_config: non_empty_env_path("KURAL_CONFIG"),
+            kural_trace_enabled: parse_env_bool("KURAL_TRACE_ENABLED"),
             cwd_config: PathBuf::from("config.toml"),
             xdg_config_home: non_empty_env_path("XDG_CONFIG_HOME"),
             home: non_empty_env_path("HOME"),
@@ -66,10 +68,34 @@ fn non_empty_env_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn parse_env_bool(key: &str) -> Option<bool> {
+    let val = std::env::var(key).ok()?;
+    match val.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn default_config_schema_version() -> String {
+    crate::CONFIG_SCHEMA_VERSION.to_string()
+}
+
+/// Auto-tuned `(llm_threads, tts_num_threads)` caps keeping total CPU demand within budget.
+///
+/// On a 4-core Raspberry Pi 4B (`<= 4` CPUs), caps `llama-server` at `3` threads and `sherpa-onnx`
+/// TTS at `1` thread so concurrent streaming synthesis does not starve token generation.
+#[must_use]
+pub const fn auto_tuned_thread_caps(logical_cpus: usize) -> (u16, i32) {
+    if logical_cpus <= 2 { (2, 1) } else { (3, 1) }
+}
+
 /// Top-level offline application configuration loaded from `config.toml`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    #[serde(default = "default_config_schema_version")]
+    pub config_schema_version: String,
     pub paths: PathsConfig,
     pub audio: AudioConfig,
     pub age_ai: AgeAiConfig,
@@ -77,6 +103,21 @@ pub struct AppConfig {
     pub ui: UiConfig,
     pub telemetry: TelemetryConfig,
     pub governance: GovernanceConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            config_schema_version: default_config_schema_version(),
+            paths: PathsConfig::default(),
+            audio: AudioConfig::default(),
+            age_ai: AgeAiConfig::default(),
+            ai: AiConfig::default(),
+            ui: UiConfig::default(),
+            telemetry: TelemetryConfig::default(),
+            governance: GovernanceConfig::default(),
+        }
+    }
 }
 
 impl AppConfig {
@@ -153,6 +194,9 @@ impl AppConfig {
 
         cfg.resolve_paths(&base_dir);
         cfg.redirect_user_state_if_readonly(loaded_path.as_deref(), env)?;
+        if let Some(trace_override) = env.kural_trace_enabled {
+            cfg.telemetry.trace_enabled = trace_override;
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -241,6 +285,11 @@ impl AppConfig {
 
     /// Validate numerical ranges and enum string invariants.
     pub fn validate(&self) -> Result<(), CoreError> {
+        if self.config_schema_version.trim().is_empty() {
+            return Err(CoreError::ConfigValidation(
+                "config_schema_version must be non-empty".into(),
+            ));
+        }
         if !self.audio.master_volume.is_finite() || !(0.0..=1.0).contains(&self.audio.master_volume)
         {
             return Err(CoreError::ConfigValidation(format!(
@@ -676,6 +725,10 @@ pub struct AiConfig {
 
 impl Default for AiConfig {
     fn default() -> Self {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let (llm_threads, tts_num_threads) = auto_tuned_thread_caps(cpus);
         Self {
             onnx_intra_threads: 1,
             onnx_allow_spinning: false,
@@ -698,7 +751,7 @@ impl Default for AiConfig {
             llm_model_path: None,
             llm_server_bin: None,
             llm_auto_spawn: true,
-            llm_threads: 4,
+            llm_threads,
             llm_ctx_size: 2048,
             llm_max_tokens: 384,
             llm_temperature: 0.4,
@@ -707,7 +760,7 @@ impl Default for AiConfig {
             tts_noise_scale: 0.42,
             tts_noise_scale_w: 0.55,
             tts_length_scale: 1.08,
-            tts_num_threads: 2,
+            tts_num_threads,
         }
     }
 }
@@ -742,7 +795,7 @@ pub struct TelemetryConfig {
 impl Default for TelemetryConfig {
     fn default() -> Self {
         Self {
-            trace_enabled: true,
+            trace_enabled: false,
             trace_file: None,
             trace_max_bytes: 5 * 1024 * 1024,
             trace_max_rotated: 3,
@@ -897,6 +950,7 @@ mod tests {
             opt_config: opt_toml.clone(),
             workspace_base: None,
             exe_dir: None,
+            kural_trace_enabled: None,
         };
 
         // 1. CLI --config beats KURAL_CONFIG & everything else
@@ -965,6 +1019,7 @@ mod tests {
             opt_config: PathBuf::from("/opt/raspi-thiruvalluvar/config.toml"),
             workspace_base: None,
             exe_dir: None,
+            kural_trace_enabled: None,
         };
 
         let loaded = AppConfig::load_with_env(Some(&pkg_cfg), &env).expect("pkg cfg loads");
@@ -1061,7 +1116,7 @@ mod tests {
         );
         assert_eq!(defaults.llm_model_name, "Qwen3.5-2B-Q4_K_M");
         assert!(defaults.llm_auto_spawn);
-        assert_eq!(defaults.llm_threads, 4);
+        assert_eq!(defaults.llm_threads, 3);
         assert_eq!(defaults.llm_ctx_size, 2048);
         assert_eq!(defaults.llm_max_tokens, 384);
         assert!((defaults.llm_temperature - 0.4).abs() < 1e-6);
@@ -1104,14 +1159,16 @@ mod tests {
         assert!((defaults.tts_noise_scale - 0.42).abs() < 1e-6);
         assert!((defaults.tts_noise_scale_w - 0.55).abs() < 1e-6);
         assert!((defaults.tts_length_scale - 1.08).abs() < 1e-6);
-        assert_eq!(defaults.tts_num_threads, 2);
+        assert_eq!(defaults.tts_num_threads, 1);
 
         let legacy: AppConfig =
             toml::from_str("[ai]\nonnx_intra_threads = 1\n").expect("legacy ai config");
         assert!((legacy.ai.tts_noise_scale - 0.42).abs() < 1e-6);
         assert!((legacy.ai.tts_noise_scale_w - 0.55).abs() < 1e-6);
         assert!((legacy.ai.tts_length_scale - 1.08).abs() < 1e-6);
-        assert_eq!(legacy.ai.tts_num_threads, 2);
+        assert_eq!(legacy.ai.tts_num_threads, 1);
+        assert_eq!(legacy.config_schema_version, crate::CONFIG_SCHEMA_VERSION);
+        assert_eq!(auto_tuned_thread_caps(4), (3, 1));
         assert!(legacy.validate().is_ok());
 
         for bad_ns in [0.01_f32, 2.5_f32, f32::NAN] {

@@ -91,7 +91,7 @@ log() {
 }
 
 PKG_VERSION="${PKG_VERSION:-$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' "${ROOT_DIR}/Cargo.toml")}"
-PKG_VERSION="${PKG_VERSION:-0.1.0}"
+PKG_VERSION="${PKG_VERSION:-1.2.0}"
 
 if [[ -z "${BIN_DIR}" ]]; then
     if [[ "${DEB_ARCH}" == "${DEFAULT_DEB_ARCH}" ]]; then
@@ -287,11 +287,13 @@ if [[ "${WITH_MODELS}" -eq 1 ]] && [[ -d "${ROOT_DIR}/models" ]] \
     log "Bundled offline models into package."
 fi
 
-# Defensive Phase 5 isolation guard: shipping packages must remain 100% Pure Rust
+# Defensive v1.2.0 isolation guard: shipping packages must remain 100% Pure Rust
 if [[ -e "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/training" ]] \
     || [[ -e "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/training_datasets" ]] \
-    || [[ -n "$(find "${STAGE_DIR}" -type f \( -name '*.py' -o -name '*.ipynb' \) -print -quit 2>/dev/null)" ]]; then
-    printf 'ERROR: training/ or Python artifacts detected in .deb staging directory!\n' >&2
+    || [[ -e "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/eval_lab" ]] \
+    || [[ -e "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/.venv" ]] \
+    || [[ -n "$(find "${STAGE_DIR}" \( -name '.venv' -o -name 'eval_lab' -o -name 'training' -o -name 'training_datasets' -o -name 'rag_traces.jsonl' -o -iname '*valluvarneural*' -o -name '*.py' -o -name '*.pyc' -o -name '*.ipynb' \) -print -quit 2>/dev/null)" ]]; then
+    printf 'ERROR: dev/training/Python/trace/legacy-voice artifacts detected in .deb staging directory!\n' >&2
     exit 1
 fi
 
@@ -443,6 +445,7 @@ if command -v md5sum >/dev/null 2>&1; then
 fi
 
 mkdir -p "${OUT_DIR}"
+OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 OUT_DEB="${OUT_DIR}/raspi-thiruvalluvar_${PKG_VERSION}_${DEB_ARCH}.deb"
 rm -f "${OUT_DEB}"
 

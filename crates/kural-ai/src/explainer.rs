@@ -1373,6 +1373,10 @@ fn is_anaphoric_seed_query(norm_query: &str) -> bool {
         }
     }
 
+    if kural_voice_cmd::references_active_kural(norm_query) {
+        return true;
+    }
+
     let companion_set: HashSet<&str> = ANAPHORIC_COMPANION_TOKENS.iter().copied().collect();
     let all_companion = tokens.iter().all(|t| companion_set.contains(t.as_str()));
     if !all_companion {

@@ -17,6 +17,9 @@ aec_enabled = false
 mic_to_listen_guard_ms = 400
 gpio_button_enabled = true
 gpio_button_pin = 17
+gpio_debounce_ms = 40
+gpio_min_hold_ms = 250
+gpio_max_hold_secs = 30
 
 [age_ai]
 min_voiced_ms = 1200
@@ -37,6 +40,10 @@ kb_min_vector_cosine = 0.42
 kb_min_rrf_score = 0.025
 tts_cache_max_entries = 16
 tts_cache_max_bytes = 16777216
+tts_noise_scale = 0.42
+tts_noise_scale_w = 0.55
+tts_length_scale = 1.08
+tts_num_threads = 2
 reranker_enabled = true
 reranker_top_k = 15
 reranker_blend_alpha = 0.65

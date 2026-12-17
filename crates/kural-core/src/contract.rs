@@ -284,6 +284,7 @@ pub enum AudioPlaybackStatus {
 pub enum CaptureMode {
     FixedAgeSample { duration_ms: u32 },
     VadCommand { max_duration_ms: u32 },
+    PushToTalk { max_duration_ms: u32 },
 }
 
 /// Speech quality gate rejection reason during Voice Age Detection.

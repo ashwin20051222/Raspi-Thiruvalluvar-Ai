@@ -274,6 +274,27 @@ impl AppConfig {
                 "audio.voice_loop_max_silence_timeouts must be >= 1".into(),
             ));
         }
+        if self.audio.gpio_debounce_ms > 1000 {
+            return Err(CoreError::ConfigValidation(format!(
+                "audio.gpio_debounce_ms ({}) must be <= 1000",
+                self.audio.gpio_debounce_ms
+            )));
+        }
+        if self.audio.gpio_min_hold_ms == 0
+            || self.audio.gpio_max_hold_secs == 0
+            || self.audio.gpio_max_hold_secs > 300
+        {
+            return Err(CoreError::ConfigValidation(
+                "audio.gpio_min_hold_ms must be > 0 and audio.gpio_max_hold_secs must be in 1..=300"
+                    .into(),
+            ));
+        }
+        if self.audio.gpio_min_hold_ms >= self.audio.gpio_max_hold_secs.saturating_mul(1000) {
+            return Err(CoreError::ConfigValidation(format!(
+                "audio.gpio_min_hold_ms ({}) must be less than audio.gpio_max_hold_secs * 1000",
+                self.audio.gpio_min_hold_ms
+            )));
+        }
         if !self.age_ai.max_clipping_ratio.is_finite()
             || !(0.0..=1.0).contains(&self.age_ai.max_clipping_ratio)
         {
@@ -391,6 +412,34 @@ impl AppConfig {
             return Err(CoreError::ConfigValidation(
                 "ai.llm_timeout_ms and ai.llm_first_token_timeout_ms must be > 0".into(),
             ));
+        }
+        if !self.ai.tts_noise_scale.is_finite() || !(0.05..=2.0).contains(&self.ai.tts_noise_scale)
+        {
+            return Err(CoreError::ConfigValidation(format!(
+                "ai.tts_noise_scale ({}) must be finite and in [0.05, 2.0]",
+                self.ai.tts_noise_scale
+            )));
+        }
+        if !self.ai.tts_noise_scale_w.is_finite()
+            || !(0.05..=2.0).contains(&self.ai.tts_noise_scale_w)
+        {
+            return Err(CoreError::ConfigValidation(format!(
+                "ai.tts_noise_scale_w ({}) must be finite and in [0.05, 2.0]",
+                self.ai.tts_noise_scale_w
+            )));
+        }
+        if !self.ai.tts_length_scale.is_finite() || !(0.5..=2.0).contains(&self.ai.tts_length_scale)
+        {
+            return Err(CoreError::ConfigValidation(format!(
+                "ai.tts_length_scale ({}) must be finite and in [0.5, 2.0]",
+                self.ai.tts_length_scale
+            )));
+        }
+        if !(1..=8).contains(&self.ai.tts_num_threads) {
+            return Err(CoreError::ConfigValidation(format!(
+                "ai.tts_num_threads ({}) must be in [1, 8]",
+                self.ai.tts_num_threads
+            )));
         }
         if !matches!(
             self.ui.viewport_mode.as_str(),
@@ -531,6 +580,12 @@ pub struct AudioConfig {
     /// BCM GPIO number of the push button (default `17` = physical Pin 11), wired active-low
     /// between this GPIO and GND (Pin 6) with the Pi's internal pull-up enabled.
     pub gpio_button_pin: u16,
+    /// Symmetric contact-bounce settle period (ms) for GPIO push-to-talk press and release edges.
+    pub gpio_debounce_ms: u64,
+    /// Minimum physical hold duration (ms) required to submit a push-to-talk capture (shorter taps discard silently).
+    pub gpio_min_hold_ms: u64,
+    /// Maximum safety hold cap (seconds) while the physical button stays pressed.
+    pub gpio_max_hold_secs: u64,
 }
 
 impl Default for AudioConfig {
@@ -550,6 +605,9 @@ impl Default for AudioConfig {
             voice_loop_max_silence_timeouts: 2,
             gpio_button_enabled: true,
             gpio_button_pin: 17,
+            gpio_debounce_ms: 40,
+            gpio_min_hold_ms: 250,
+            gpio_max_hold_secs: 30,
         }
     }
 }
@@ -610,6 +668,10 @@ pub struct AiConfig {
     pub llm_temperature: f32,
     pub llm_timeout_ms: u64,
     pub llm_first_token_timeout_ms: u64,
+    pub tts_noise_scale: f32,
+    pub tts_noise_scale_w: f32,
+    pub tts_length_scale: f32,
+    pub tts_num_threads: i32,
 }
 
 impl Default for AiConfig {
@@ -642,6 +704,10 @@ impl Default for AiConfig {
             llm_temperature: 0.4,
             llm_timeout_ms: 30_000,
             llm_first_token_timeout_ms: 12_000,
+            tts_noise_scale: 0.42,
+            tts_noise_scale_w: 0.55,
+            tts_length_scale: 1.08,
+            tts_num_threads: 2,
         }
     }
 }
@@ -728,19 +794,43 @@ mod tests {
         let defaults = AudioConfig::default();
         assert!(defaults.gpio_button_enabled);
         assert_eq!(defaults.gpio_button_pin, 17);
+        assert_eq!(defaults.gpio_debounce_ms, 40);
+        assert_eq!(defaults.gpio_min_hold_ms, 250);
+        assert_eq!(defaults.gpio_max_hold_secs, 30);
 
         // A pre-existing `[audio]` section without any gpio keys still parses with defaults.
         let legacy: AppConfig = toml::from_str("[audio]\nmaster_volume = 0.5\n").expect("legacy");
         assert!(legacy.audio.gpio_button_enabled);
         assert_eq!(legacy.audio.gpio_button_pin, 17);
+        assert_eq!(legacy.audio.gpio_debounce_ms, 40);
+        assert_eq!(legacy.audio.gpio_min_hold_ms, 250);
+        assert_eq!(legacy.audio.gpio_max_hold_secs, 30);
         assert!(legacy.validate().is_ok());
 
-        let custom: AppConfig =
-            toml::from_str("[audio]\ngpio_button_enabled = false\ngpio_button_pin = 27\n")
-                .expect("custom");
+        let custom: AppConfig = toml::from_str(
+            "[audio]\ngpio_button_enabled = false\ngpio_button_pin = 27\ngpio_debounce_ms = 55\ngpio_min_hold_ms = 300\ngpio_max_hold_secs = 20\n",
+        )
+        .expect("custom");
         assert!(!custom.audio.gpio_button_enabled);
         assert_eq!(custom.audio.gpio_button_pin, 27);
+        assert_eq!(custom.audio.gpio_debounce_ms, 55);
+        assert_eq!(custom.audio.gpio_min_hold_ms, 300);
+        assert_eq!(custom.audio.gpio_max_hold_secs, 20);
         assert!(custom.validate().is_ok());
+
+        let invalid_cap: AppConfig =
+            toml::from_str("[audio]\ngpio_max_hold_secs = 600\n").expect("invalid_cap");
+        assert!(matches!(
+            invalid_cap.validate(),
+            Err(CoreError::ConfigValidation(_))
+        ));
+        let invalid_hold: AppConfig =
+            toml::from_str("[audio]\ngpio_min_hold_ms = 5000\ngpio_max_hold_secs = 3\n")
+                .expect("invalid_hold");
+        assert!(matches!(
+            invalid_hold.validate(),
+            Err(CoreError::ConfigValidation(_))
+        ));
     }
 
     #[test]
@@ -1006,5 +1096,55 @@ mod tests {
             bad_temp.validate(),
             Err(CoreError::ConfigValidation(_))
         ));
+    }
+
+    #[test]
+    fn tts_tuning_defaults_and_bounds() {
+        let defaults = AiConfig::default();
+        assert!((defaults.tts_noise_scale - 0.42).abs() < 1e-6);
+        assert!((defaults.tts_noise_scale_w - 0.55).abs() < 1e-6);
+        assert!((defaults.tts_length_scale - 1.08).abs() < 1e-6);
+        assert_eq!(defaults.tts_num_threads, 2);
+
+        let legacy: AppConfig =
+            toml::from_str("[ai]\nonnx_intra_threads = 1\n").expect("legacy ai config");
+        assert!((legacy.ai.tts_noise_scale - 0.42).abs() < 1e-6);
+        assert!((legacy.ai.tts_noise_scale_w - 0.55).abs() < 1e-6);
+        assert!((legacy.ai.tts_length_scale - 1.08).abs() < 1e-6);
+        assert_eq!(legacy.ai.tts_num_threads, 2);
+        assert!(legacy.validate().is_ok());
+
+        for bad_ns in [0.01_f32, 2.5_f32, f32::NAN] {
+            let mut bad = AppConfig::default();
+            bad.ai.tts_noise_scale = bad_ns;
+            assert!(matches!(
+                bad.validate(),
+                Err(CoreError::ConfigValidation(_))
+            ));
+        }
+        for bad_nw in [0.01_f32, 2.5_f32, f32::INFINITY] {
+            let mut bad = AppConfig::default();
+            bad.ai.tts_noise_scale_w = bad_nw;
+            assert!(matches!(
+                bad.validate(),
+                Err(CoreError::ConfigValidation(_))
+            ));
+        }
+        for bad_len in [0.3_f32, 2.5_f32, f32::NAN] {
+            let mut bad = AppConfig::default();
+            bad.ai.tts_length_scale = bad_len;
+            assert!(matches!(
+                bad.validate(),
+                Err(CoreError::ConfigValidation(_))
+            ));
+        }
+        for bad_threads in [0, 9] {
+            let mut bad = AppConfig::default();
+            bad.ai.tts_num_threads = bad_threads;
+            assert!(matches!(
+                bad.validate(),
+                Err(CoreError::ConfigValidation(_))
+            ));
+        }
     }
 }

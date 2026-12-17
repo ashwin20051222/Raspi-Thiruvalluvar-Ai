@@ -28,9 +28,9 @@ pub const CLAUSE_PAUSE_MS: u32 = 160;
 pub const SENTENCE_PAUSE_MS: u32 = 420;
 
 /// Human prosody synthesis parameters for `sherpa-onnx` VITS models.
-pub const VITS_NOISE_SCALE: f32 = 0.667;
-pub const VITS_NOISE_W: f32 = 0.8;
-pub const VITS_LENGTH_SCALE_TAMIL: f32 = 1.06;
+pub const VITS_NOISE_SCALE: f32 = 0.42;
+pub const VITS_NOISE_W: f32 = 0.55;
+pub const VITS_LENGTH_SCALE_TAMIL: f32 = 1.08;
 pub const VITS_LENGTH_SCALE_ENGLISH: f32 = 1.00;
 
 const DEFAULT_FALLBACK_SAMPLE_RATE_HZ: u32 = 22_050;
@@ -882,6 +882,7 @@ struct PiperTts {
     engine: OfflineTts,
     sample_rate_hz: u32,
     has_lexicon: bool,
+    uses_espeak: bool,
     valid_phoneme_chars: HashSet<char>,
     espeak_voice: String,
     loaded_speed: f32,
@@ -892,6 +893,7 @@ impl fmt::Debug for PiperTts {
         f.debug_struct("PiperTts")
             .field("sample_rate_hz", &self.sample_rate_hz)
             .field("has_lexicon", &self.has_lexicon)
+            .field("uses_espeak", &self.uses_espeak)
             .field("espeak_voice", &self.espeak_voice)
             .field("loaded_speed", &self.loaded_speed)
             .finish_non_exhaustive()
@@ -1974,6 +1976,32 @@ fn try_synthesize_piper(
         piper
             .engine
             .generate_with_config(sentence, &gen_cfg, None::<fn(&[f32], f32) -> bool>)
+    } else if !piper.uses_espeak {
+        let direct = prepare_direct_vits_text(sentence, &piper.valid_phoneme_chars);
+        if direct.is_empty() {
+            return None;
+        }
+        let gen_cfg = GenerationConfig {
+            speed: 1.0,
+            ..Default::default()
+        };
+        piper
+            .engine
+            .generate_with_config(&direct, &gen_cfg, None::<fn(&[f32], f32) -> bool>)
+            .or_else(|| {
+                let cps: Vec<i32> = direct.chars().map(|c| c as i32).collect();
+                if cps.is_empty() {
+                    return None;
+                }
+                let cp_cfg = GenerationConfig {
+                    speed: 1.0,
+                    phoneme_codepoints: Some(vec![cps]),
+                    ..Default::default()
+                };
+                piper
+                    .engine
+                    .generate_with_config("", &cp_cfg, None::<fn(&[f32], f32) -> bool>)
+            })
     } else {
         let espeak_path = espeak_bin?;
         let codepoints = phonemize_sentence_to_codepoints(
@@ -2003,6 +2031,46 @@ fn try_synthesize_piper(
 
     let pcm = scale_vits_samples_to_i16(raw_samples);
     Some((pcm, sample_rate as u32))
+}
+
+/// Filter and normalize text for direct character-level VITS models (such as `vits-mms-tam`).
+fn prepare_direct_vits_text(sentence: &str, valid_chars: &HashSet<char>) -> String {
+    let nfc = normalize_nfc_trimmed(sentence);
+    let mut out = String::with_capacity(nfc.len());
+    let mut prev_space = true;
+
+    for ch in nfc.chars() {
+        if ch == 'ஔ' && !valid_chars.is_empty() && !valid_chars.contains(&'ஔ') {
+            for repl in ['ஒ', 'ள'] {
+                if valid_chars.contains(&repl) {
+                    out.push(repl);
+                    prev_space = false;
+                }
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space && (valid_chars.is_empty() || valid_chars.contains(&' ')) {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        let mapped = if !valid_chars.is_empty() && !valid_chars.contains(&ch) {
+            let lower = ch.to_ascii_lowercase();
+            if lower != ch && valid_chars.contains(&lower) {
+                lower
+            } else {
+                continue;
+            }
+        } else {
+            ch
+        };
+        out.push(mapped);
+        prev_space = false;
+    }
+
+    out.trim().to_string()
 }
 
 /// Apply anti-clipping peak ceiling (`<= 0.86`) and convert finite VITS `f32` samples to `i16`.
@@ -2333,15 +2401,8 @@ fn load_tts_for_language(
     } else {
         1.0
     };
-    let (noise_scale, noise_scale_w, base_length_scale) = prosody_params_for_language(lang);
+    let (noise_scale, noise_scale_w, base_length_scale) = prosody_params_from_config(lang, ai_cfg);
     let effective_length_scale = base_length_scale / clamped_speed;
-
-    let onnx_dir = discovery
-        .onnx_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."));
-    let data_dir =
-        discover_espeak_data_dir(onnx_dir, models_dir).and_then(|p| path_to_c_safe_string(&p).ok());
 
     let Ok(model_str) = path_to_c_safe_string(&compatible_onnx) else {
         return Ok(None);
@@ -2355,19 +2416,28 @@ fn load_tts_for_language(
     };
 
     let has_lexicon = lexicon_str.is_some();
+    let is_text_phoneme_type = parsed_meta
+        .as_ref()
+        .and_then(|m| m.phoneme_type.as_deref())
+        .is_some_and(|pt| pt.eq_ignore_ascii_case("text"));
+    let has_tamil_script_tokens = valid_phoneme_chars
+        .iter()
+        .any(|&ch| ('\u{0B80}'..='\u{0BFF}').contains(&ch));
+    let uses_espeak = !has_lexicon && !is_text_phoneme_type && !has_tamil_script_tokens;
+
     let cfg = OfflineTtsConfig {
         model: OfflineTtsModelConfig {
             vits: OfflineTtsVitsModelConfig {
                 model: Some(model_str),
                 lexicon: lexicon_str,
                 tokens: Some(tokens_str),
-                data_dir,
+                data_dir: None,
                 noise_scale,
                 noise_scale_w,
                 length_scale: effective_length_scale,
                 ..Default::default()
             },
-            num_threads: ai_cfg.onnx_intra_threads.max(1),
+            num_threads: ai_cfg.tts_num_threads.max(1),
             provider: Some("cpu".into()),
             debug: false,
             ..Default::default()
@@ -2396,6 +2466,7 @@ fn load_tts_for_language(
         engine,
         sample_rate_hz,
         has_lexicon,
+        uses_espeak,
         valid_phoneme_chars,
         espeak_voice,
         loaded_speed: clamped_speed,
@@ -2463,6 +2534,12 @@ fn ensure_piper_sherpa_compatible_in(
         ))
     })?;
     let existing_keys = scan_onnx_metadata_keys(&onnx_bytes)?;
+    if meta.is_none()
+        && existing_keys.contains("model_type")
+        && existing_keys.contains("sample_rate")
+    {
+        return Ok((discovery.onnx_path.clone(), resolved_tokens));
+    }
     let missing_props = build_missing_piper_metadata(&existing_keys, meta, lang);
     if missing_props.is_empty() {
         return Ok((discovery.onnx_path.clone(), resolved_tokens));
@@ -2596,32 +2673,6 @@ fn piper_compat_cache_dir_in(cache_root: &Path, onnx_path: &Path) -> PathBuf {
         .join("thiruvalluvar-ai")
         .join("piper-compat")
         .join(slug)
-}
-
-fn discover_espeak_data_dir(onnx_dir: &Path, models_dir: &Path) -> Option<PathBuf> {
-    let mut candidates = vec![onnx_dir.join("espeak-ng-data")];
-    if let Some(parent) = onnx_dir.parent() {
-        candidates.push(parent.join("espeak-ng-data"));
-    }
-    candidates.push(models_dir.join("tts").join("espeak-ng-data"));
-    candidates.push(models_dir.join("espeak-ng-data"));
-    candidates.extend(
-        [
-            "/usr/share/espeak-ng-data",
-            "/usr/local/share/espeak-ng-data",
-            "/usr/lib/x86_64-linux-gnu/espeak-ng-data",
-            "/usr/lib/aarch64-linux-gnu/espeak-ng-data",
-            "/usr/lib/espeak-ng-data",
-            "/usr/lib64/espeak-ng-data",
-            "/opt/homebrew/share/espeak-ng-data",
-        ]
-        .into_iter()
-        .map(PathBuf::from),
-    );
-
-    candidates.into_iter().find(|dir| {
-        dir.is_dir() && (dir.join("phontab").is_file() || dir.join("phonindex").is_file())
-    })
 }
 
 // --- Pure-Rust ONNX ModelProto.metadata_props (field 14) scanner & patcher ---
@@ -2857,12 +2908,16 @@ fn append_onnx_metadata_props(onnx_bytes: &[u8], props: &[(String, String)]) -> 
     out
 }
 
-fn prosody_params_for_language(lang: Language) -> (f32, f32, f32) {
+fn prosody_params_from_config(lang: Language, ai_cfg: &AiConfig) -> (f32, f32, f32) {
     let length_scale = match lang {
-        Language::Tamil => VITS_LENGTH_SCALE_TAMIL,
+        Language::Tamil => ai_cfg.tts_length_scale,
         Language::English => VITS_LENGTH_SCALE_ENGLISH,
     };
-    (VITS_NOISE_SCALE, VITS_NOISE_W, length_scale)
+    (
+        ai_cfg.tts_noise_scale,
+        ai_cfg.tts_noise_scale_w,
+        length_scale,
+    )
 }
 
 fn default_espeak_voice(lang: Language) -> &'static str {
@@ -2961,14 +3016,14 @@ fn score_piper_candidate(dir_lower: &str, fname_lower: &str, lang: Language) -> 
             if is_en_marker || (!is_ta_marker && !in_ta_dir) {
                 return None;
             }
-            if (combined.contains("valluvarneural") || combined.contains("valluvaneural"))
+            if combined.contains("mms-tam") || combined.contains("mms_tam") {
+                Some(100)
+            } else if (combined.contains("valluvarneural") || combined.contains("valluvaneural"))
                 && combined.contains("medium")
             {
-                Some(100)
+                Some(75)
             } else if combined.contains("valluva") || combined.contains("medium") {
-                Some(85)
-            } else if combined.contains("mms-tam") || combined.contains("mms_tam") {
-                Some(55)
+                Some(60)
             } else {
                 Some(25)
             }
@@ -3963,14 +4018,15 @@ mod tests {
 
     #[test]
     fn prosody_tuning_and_vits_model_priority_favor_human_grade_models() {
-        let (ta_ns, ta_nw, ta_len) = prosody_params_for_language(Language::Tamil);
-        assert!((ta_ns - 0.667).abs() < 1e-6);
-        assert!((ta_nw - 0.8).abs() < 1e-6);
-        assert!((ta_len - 1.06).abs() < 1e-6);
+        let defaults = AiConfig::default();
+        let (ta_ns, ta_nw, ta_len) = prosody_params_from_config(Language::Tamil, &defaults);
+        assert!((ta_ns - 0.42).abs() < 1e-6);
+        assert!((ta_nw - 0.55).abs() < 1e-6);
+        assert!((ta_len - 1.08).abs() < 1e-6);
 
-        let (en_ns, en_nw, en_len) = prosody_params_for_language(Language::English);
-        assert!((en_ns - 0.667).abs() < 1e-6);
-        assert!((en_nw - 0.8).abs() < 1e-6);
+        let (en_ns, en_nw, en_len) = prosody_params_from_config(Language::English, &defaults);
+        assert!((en_ns - 0.42).abs() < 1e-6);
+        assert!((en_nw - 0.55).abs() < 1e-6);
         assert!((en_len - 1.00).abs() < 1e-6);
 
         let dir = TempDir::new().expect("tempdir");
@@ -3997,12 +4053,7 @@ mod tests {
         );
 
         let ta_pick = discover_piper_files(dir.path(), Language::Tamil).expect("ta pick");
-        assert!(
-            ta_pick
-                .onnx_path
-                .to_string_lossy()
-                .contains("ValluvarNeural-medium")
-        );
+        assert!(ta_pick.onnx_path.to_string_lossy().contains("mms-tam"));
     }
 
     #[test]
@@ -4141,5 +4192,26 @@ mod tests {
                 .is_none()
         );
         assert_eq!(engine.active_language(), Language::Tamil);
+    }
+
+    #[test]
+    fn direct_vits_tamil_text_preparation_and_normalization_work_cleanly() {
+        let valid: HashSet<char> = [
+            'அ', 'க', 'ர', 'ம', 'ு', 'த', 'ல', 'ஒ', 'ள', 'வ', 'ை', ' ', 'a',
+        ]
+        .into_iter()
+        .collect();
+        let filtered = prepare_direct_vits_text("  ஔவை, அகர\u{200D}  முதல். A  ", &valid);
+        assert_eq!(filtered, "ஒளவை அகர முதல a");
+
+        // Full Tamil normalization strips markdown/emojis/zero-width chars and keeps NFC.
+        let norm = normalize_spoken_text(
+            "  **குறள் #423**:\u{200D} க\u{0BC6}\u{0BBE}டு 🔥!! ",
+            Language::Tamil,
+        );
+        assert!(is_nfc(&norm));
+        assert_eq!(norm, "குறள் நானூற்று இருபத்து மூன்று: கொடு!");
+        let sentences = split_tts_sentences("முதல் வாக்கியம்.\nஇரண்டாம் வாக்கியம்!");
+        assert_eq!(sentences, vec!["முதல் வாக்கியம்.", "இரண்டாம் வாக்கியம்!"]);
     }
 }

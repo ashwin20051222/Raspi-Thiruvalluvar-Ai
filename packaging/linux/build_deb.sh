@@ -124,10 +124,7 @@ if [[ "${DO_BUILD}" -eq 1 ]]; then
                 export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=cortex-a72"
                 cargo build --release --target aarch64-unknown-linux-gnu \
                     --bin raspi-thiruvalluvar \
-                    --bin audio_test \
-                    --bin ai_cli \
-                    --bin kural_cli \
-                    --bin index_embeddings
+                    --bin audio_test
             )
             BIN_DIR="${CARGO_TARGET_DIR}/aarch64-unknown-linux-gnu/release"
         else
@@ -168,7 +165,7 @@ AI_CLI_BIN="${BIN_DIR}/ai_cli"
 KURAL_CLI_BIN="${BIN_DIR}/kural_cli"
 INDEX_EMB_BIN="${BIN_DIR}/index_embeddings"
 
-for req_bin in "${MAIN_BIN}" "${AUDIO_BIN}" "${AI_CLI_BIN}"; do
+for req_bin in "${MAIN_BIN}" "${AUDIO_BIN}"; do
     if [[ ! -x "${req_bin}" ]]; then
         printf 'ERROR: missing required executable: %s\n' "${req_bin}" >&2
         exit 1
@@ -200,7 +197,7 @@ for req_file in \
     fi
 done
 
-TMP_ROOT="$(mktemp -d "/tmp/kural-deb-${DEB_ARCH}.XXXXXX")"
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/kural-deb-${DEB_ARCH}.XXXXXX")"
 trap 'rm -rf "${TMP_ROOT}"' EXIT
 
 STAGE_DIR="${TMP_ROOT}/pkg"
@@ -219,8 +216,10 @@ mkdir -p \
 install -m 0755 "${MAIN_BIN}" "${STAGE_DIR}/usr/bin/raspi-thiruvalluvar"
 ln -s raspi-thiruvalluvar "${STAGE_DIR}/usr/bin/kural-app"
 install -m 0755 "${AUDIO_BIN}" "${STAGE_DIR}/usr/bin/raspi-thiruvalluvar-audio-test"
-install -m 0755 "${AI_CLI_BIN}" "${STAGE_DIR}/usr/bin/raspi-thiruvalluvar-cli"
 
+if [[ -x "${AI_CLI_BIN}" ]]; then
+    install -m 0755 "${AI_CLI_BIN}" "${STAGE_DIR}/usr/bin/raspi-thiruvalluvar-cli"
+fi
 if [[ -x "${KURAL_CLI_BIN}" ]]; then
     install -m 0755 "${KURAL_CLI_BIN}" "${STAGE_DIR}/usr/bin/kural-cli"
 fi
@@ -264,9 +263,27 @@ install -m 0644 "${ROOT_DIR}/packaging/linux/icons/256x256.png" "${STAGE_DIR}/us
 if [[ "${WITH_MODELS}" -eq 1 ]] && [[ -d "${ROOT_DIR}/models" ]] \
     && [[ -n "$(find "${ROOT_DIR}/models" -type f -print -quit 2>/dev/null)" ]]; then
     mkdir -p "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/models"
-    cp -a "${ROOT_DIR}/models/." "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/models/"
+    for mitem in manifest.json llm stt_en stt_ta tts vad embeddings reranker; do
+        if [[ -e "${ROOT_DIR}/models/${mitem}" ]]; then
+            cp -aL "${ROOT_DIR}/models/${mitem}" "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/models/"
+        fi
+    done
     find "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/models" -type d -exec chmod 0755 {} +
     find "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/models" -type f -exec chmod 0644 {} +
+
+    if [[ -n "${KURAL_LLAMA_BIN_DIR:-}" ]]; then
+        LLAMA_BIN_DIR="${KURAL_LLAMA_BIN_DIR}"
+    elif [[ "${DEB_ARCH}" == "amd64" ]] && [[ -x "${ROOT_DIR}/models/bin/x86_64/llama-server" ]]; then
+        LLAMA_BIN_DIR="${ROOT_DIR}/models/bin/x86_64"
+    else
+        LLAMA_BIN_DIR="${ROOT_DIR}/models/bin/${DEB_ARCH}"
+    fi
+    if [[ -x "${LLAMA_BIN_DIR}/llama-server" ]]; then
+        mkdir -p "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/bin"
+        cp -a "${LLAMA_BIN_DIR}/." "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/bin/"
+        find "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/bin" -type f -exec chmod 0755 {} +
+        log "Bundled offline llama-server from ${LLAMA_BIN_DIR}."
+    fi
     log "Bundled offline models into package."
 fi
 
@@ -289,7 +306,7 @@ Architecture: ${DEB_ARCH}
 Maintainer: Raspi Thiruvalluvar Contributors <https://github.com/ashwin20051222/Raspi-Thiruvalluvar-Ai>
 Homepage: https://github.com/ashwin20051222/Raspi-Thiruvalluvar-Ai
 Installed-Size: ${INSTALLED_KB}
-Depends: libc6, libwebkit2gtk-4.1-0, libgtk-3-0, libasound2t64 | libasound2, espeak-ng, fonts-noto-core, fonts-noto-extra
+Depends: libc6, libgomp1, libwebkit2gtk-4.1-0, libgtk-3-0, libasound2t64 | libasound2, libxdo3, libssl3, espeak-ng, fonts-noto-core, fonts-noto-extra
 Recommends: alsa-utils, cage, libinput-tools
 Description: Offline bilingual Tamil and English Thirukkural companion
  Raspi Thiruvalluvar is a pure-Rust offline desktop and Raspberry Pi kiosk
@@ -447,7 +464,7 @@ else
         DATA_TAR="data.tar.xz"
         (
             cd "${STAGE_DIR}"
-            XZ_OPT="${XZ_OPT:--T0 -6}" tar --numeric-owner --owner=0 --group=0 --exclude='./DEBIAN' -cJf "${AR_WORK_DIR}/${DATA_TAR}" .
+            XZ_OPT="${XZ_OPT:--T0 -2}" tar --numeric-owner --owner=0 --group=0 --exclude='./DEBIAN' -cJf "${AR_WORK_DIR}/${DATA_TAR}" .
         )
     else
         DATA_TAR="data.tar.gz"

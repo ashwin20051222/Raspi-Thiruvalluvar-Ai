@@ -192,7 +192,10 @@ def _stream_sse_completion(
                 chunks.append(tok)
 
     elapsed_s = max(time.perf_counter() - t0, 1e-6)
-    text = "".join(chunks).strip()
+    raw_text = "".join(chunks).strip()
+    # Qwen3.5 non-thinking template emits an empty `<think>\n\n</think>\n\n` prefix before content;
+    # strip empty delimiter markers only so any real reasoning leak still triggers `_THINK_RE`.
+    text = re.sub(r"^(?:<think>\s*</think>\s*)+", "", raw_text, flags=re.IGNORECASE).strip()
     return {
         "text": text,
         "ttft_ms": round(ttft_ms or (elapsed_s * 1000.0), 1),

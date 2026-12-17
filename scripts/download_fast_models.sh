@@ -116,14 +116,15 @@ extract_tar_bz2_once \
     "${MODELS_DIR}/tts/en" \
     0
 
-# 6. Tamil Piper VITS TTS (~64 MB)
-TA_TTS_BASE="https://huggingface.co/Jeyaram-K/piper-tamil-voices/resolve/main/ta_IN-ValluvarNeural-medium"
+# 6. Tamil Native Character VITS TTS (vits-mms-tam, ~109 MB, zero espeak-ng)
+TA_MMS_BASE="https://huggingface.co/willwade/mms-tts-multilingual-models-onnx/resolve/main/tam"
+mkdir -p "${MODELS_DIR}/tts/ta/vits-mms-tam"
 fetch_file \
-    "${TA_TTS_BASE}/ta_IN-ValluvarNeural-medium.onnx" \
-    "${MODELS_DIR}/tts/ta/ta_IN-ValluvarNeural-medium.onnx"
+    "${TA_MMS_BASE}/model.onnx" \
+    "${MODELS_DIR}/tts/ta/vits-mms-tam/model.onnx"
 fetch_file \
-    "${TA_TTS_BASE}/ta_IN-ValluvarNeural-medium.onnx.json" \
-    "${MODELS_DIR}/tts/ta/ta_IN-ValluvarNeural-medium.onnx.json"
+    "${TA_MMS_BASE}/tokens.txt" \
+    "${MODELS_DIR}/tts/ta/vits-mms-tam/tokens.txt"
 
 # 7. Local Bilingual 2B Q4_K_M GGUF LLM (`unsloth/Qwen3.5-2B-GGUF`, ~1.28 GB)
 if [[ "${DOWNLOAD_LLM}" -eq 1 ]]; then

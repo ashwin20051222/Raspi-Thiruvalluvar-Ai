@@ -1,153 +1,452 @@
-//! Optional Raspberry Pi hardware push-button that starts microphone voice capture.
+//! Optional Raspberry Pi hardware push-to-talk button (Input Way #2).
 //!
-//! Wiring: a momentary push button between **BCM GPIO17 (physical Pin 11)** and **GND (Pin 6)**.
-//! Never wire it to 5V. The internal pull-up is enabled, so the line idles high and a press pulls
-//! it low (a falling edge).
+//! Designed for a momentary normally-open SPST switch such as the **Green R13-507** wired between
+//! **BCM GPIO17 (physical Pin 11)** and **GND (Pin 6)**. Never wire to 5V. Internal pull-up is
+//! enabled so the line idles `HIGH` (3.3V) and pulls `LOW` (0V) while physically held down.
 //!
-//! A press dispatches the same commands as the on-screen microphone button:
-//! [`BackendCommand::StartVoiceCommand`] when idle, and [`BackendCommand::CancelVoice`] when a
-//! capture is already in progress (clean toggle). Presses during transcription are ignored.
-//!
-//! The listener uses the Linux GPIO character device (`/dev/gpiochipN`) through the pure-Rust
-//! `gpiocdev` crate (no `unsafe` in this crate). On machines without a Raspberry Pi header chip,
-//! or without permission to open it, it logs once and does nothing.
+//! Behaviour:
+//! - **Boot guard**: if already `LOW` at startup, waits for stable `HIGH` before arming.
+//! - **Press (`HIGH -> LOW`, stable for `gpio_debounce_ms`, default 40 ms)**: if Input Way #1 or
+//!   voice processing does not already own the microphone, starts continuous Push-to-Talk capture
+//!   immediately (interrupting any active TTS playback).
+//! - **Hold (`LOW`)**: records continuously until release or `gpio_max_hold_secs` (default 30 s).
+//! - **Release (`LOW -> HIGH`, stable for `gpio_debounce_ms`)**: stops capture immediately; taps
+//!   shorter than `gpio_min_hold_ms` (default 250 ms) are discarded silently, while valid holds submit
+//!   the `16 kHz` PCM buffer into the shared voice pipeline (Start-screen routing or active-screen
+//!   STT -> LLM -> TTS).
+//! - **Non-Pi fallback**: on laptops or systems lacking a Raspberry Pi header `/dev/gpiochip*`
+//!   (or `gpio` group permissions), logs once and returns `None` so Input Way #1 works normally.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use kural_core::{AudioState, BackendCommand};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// Minimum gap between two accepted presses (software debounce / lockout).
-pub(crate) const BUTTON_LOCKOUT: Duration = Duration::from_millis(250);
-/// Kernel-side contact-bounce filter applied to the GPIO line when the chip supports it.
-const KERNEL_DEBOUNCE: Duration = Duration::from_millis(10);
-/// How often the listener thread wakes to check for a shutdown request.
-const POLL_INTERVAL: Duration = Duration::from_millis(200);
-/// Consecutive read failures tolerated before the listener gives up.
+/// Kernel-side glitch filter applied when the GPIO controller supports hardware debounce.
+const KERNEL_DEBOUNCE: Duration = Duration::from_millis(5);
+/// Idle wait slice when waiting for an interrupt/edge event or periodic shutdown check.
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// Fine poll interval during an active debounce settle or hold duration cap window.
+const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(5);
+/// Active-hold watchdog wake interval so `max_hold` cuts off promptly even without edges.
+const HOLD_WATCHDOG_INTERVAL: Duration = Duration::from_millis(50);
+/// Consecutive GPIO read/wait failures tolerated before disabling the hardware listener cleanly.
 const MAX_CONSECUTIVE_ERRORS: u32 = 5;
 
-/// What a debounced button press should do for the current audio state.
+/// Runtime configuration for the Raspberry Pi GPIO Push-to-Talk switch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ButtonAction {
-    StartVoice,
-    CancelVoice,
-    Ignore,
+pub(crate) struct GpioButtonConfig {
+    pub enabled: bool,
+    pub pin: u16,
+    pub debounce_ms: u64,
+    pub min_hold_ms: u64,
+    pub max_hold_secs: u64,
 }
 
-impl ButtonAction {
-    fn command(self) -> Option<BackendCommand> {
-        match self {
-            Self::StartVoice => Some(BackendCommand::StartVoiceCommand),
-            Self::CancelVoice => Some(BackendCommand::CancelVoice),
-            Self::Ignore => None,
-        }
-    }
-}
-
-/// Map the live audio state onto the button action, mirroring the on-screen mic button.
-pub(crate) fn action_for_audio_state(state: AudioState) -> ButtonAction {
-    match state {
-        AudioState::Listening | AudioState::CapturingSpeech => ButtonAction::CancelVoice,
-        AudioState::Processing => ButtonAction::Ignore,
-        AudioState::Idle | AudioState::PlayingTts | AudioState::Cooldown => {
-            ButtonAction::StartVoice
-        }
-    }
-}
-
-/// Software debounce plus decision gate: a single physical press triggers exactly once.
-#[derive(Debug)]
-pub(crate) struct PressGate {
-    lockout: Duration,
-    last_accepted: Option<Instant>,
-}
-
-impl PressGate {
-    pub(crate) fn new(lockout: Duration) -> Self {
+impl Default for GpioButtonConfig {
+    fn default() -> Self {
         Self {
-            lockout,
-            last_accepted: None,
+            enabled: true,
+            pin: 17,
+            debounce_ms: 40,
+            min_hold_ms: 250,
+            max_hold_secs: 30,
         }
-    }
-
-    /// Decide what to do for a press seen at `now`. Only accepted presses start the lockout,
-    /// so an ignored press (for example while transcribing) never delays the next real one.
-    pub(crate) fn on_press(&mut self, now: Instant, state: AudioState) -> ButtonAction {
-        if let Some(last) = self.last_accepted
-            && now.saturating_duration_since(last) < self.lockout
-        {
-            return ButtonAction::Ignore;
-        }
-        let action = action_for_audio_state(state);
-        if action != ButtonAction::Ignore {
-            self.last_accepted = Some(now);
-        }
-        action
     }
 }
 
-/// Source of button edge events (the real GPIO line, or a fake in tests).
-pub(crate) trait PressSource {
-    /// Block up to `timeout`; `Ok(true)` means an edge event is ready to read.
-    fn wait(&mut self, timeout: Duration) -> Result<bool, String>;
-    /// Read one edge event; `Ok(true)` when it is a press (falling edge to GND).
-    fn read_is_press(&mut self) -> Result<bool, String>;
+/// Physical pin electrical level sampled from the active-low pull-up input line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PinLevel {
+    High,
+    Low,
 }
 
-/// Run the press loop until `stop` is set or the source keeps failing.
-pub(crate) fn run_press_loop<S, D, A>(
+/// Commands emitted by [`PttStateMachine`] into the backend voice controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PttCommand {
+    StartCapture,
+    FinishCapture { hold_ms: u64 },
+    DiscardShortTap { hold_ms: u64 },
+    MaxHoldReached { hold_ms: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PttState {
+    BootWaitingHigh {
+        high_since: Option<Instant>,
+    },
+    Idle,
+    DebouncingPress {
+        since: Instant,
+    },
+    Holding {
+        pressed_at: Instant,
+    },
+    DebouncingRelease {
+        pressed_at: Instant,
+        release_since: Instant,
+    },
+    IgnoredHold {
+        high_since: Option<Instant>,
+    },
+    MaxHoldWaitingRelease {
+        high_since: Option<Instant>,
+    },
+}
+
+/// Deterministic symmetric-debounce Push-to-Talk state machine for an active-low switch.
+#[derive(Debug)]
+pub(crate) struct PttStateMachine {
+    state: PttState,
+    debounce: Duration,
+    min_hold_ms: u64,
+    max_hold: Duration,
+}
+
+impl PttStateMachine {
+    /// Construct a new state machine starting with the sampled boot-time [`PinLevel`].
+    ///
+    /// If the line already reads [`PinLevel::Low`] at startup, it stays unarmed in
+    /// `BootWaitingHigh` until a stable [`PinLevel::High`] release is observed.
+    pub(crate) fn new(initial_level: PinLevel, cfg: GpioButtonConfig) -> Self {
+        let state = match initial_level {
+            PinLevel::High => PttState::Idle,
+            PinLevel::Low => PttState::BootWaitingHigh { high_since: None },
+        };
+        Self {
+            state,
+            debounce: Duration::from_millis(cfg.debounce_ms),
+            min_hold_ms: cfg.min_hold_ms,
+            max_hold: Duration::from_secs(cfg.max_hold_secs.clamp(1, 300)),
+        }
+    }
+
+    /// Return `true` when a Push-to-Talk hold is currently capturing audio.
+    pub(crate) fn is_holding(&self) -> bool {
+        matches!(
+            self.state,
+            PttState::Holding { .. } | PttState::DebouncingRelease { .. }
+        )
+    }
+
+    /// Suggested wait timeout before the next sample at `now`.
+    pub(crate) fn next_poll_timeout(&self, now: Instant) -> Duration {
+        match self.state {
+            PttState::DebouncingPress { since } => {
+                let remaining = self
+                    .debounce
+                    .saturating_sub(now.saturating_duration_since(since));
+                remaining.clamp(Duration::from_millis(1), ACTIVE_POLL_INTERVAL)
+            }
+            PttState::DebouncingRelease { release_since, .. } => {
+                let remaining = self
+                    .debounce
+                    .saturating_sub(now.saturating_duration_since(release_since));
+                remaining.clamp(Duration::from_millis(1), ACTIVE_POLL_INTERVAL)
+            }
+            PttState::BootWaitingHigh {
+                high_since: Some(since),
+            }
+            | PttState::IgnoredHold {
+                high_since: Some(since),
+            }
+            | PttState::MaxHoldWaitingRelease {
+                high_since: Some(since),
+            } => {
+                let remaining = self
+                    .debounce
+                    .saturating_sub(now.saturating_duration_since(since));
+                remaining.clamp(Duration::from_millis(1), ACTIVE_POLL_INTERVAL)
+            }
+            PttState::Holding { pressed_at } => {
+                let remaining = self
+                    .max_hold
+                    .saturating_sub(now.saturating_duration_since(pressed_at));
+                remaining.clamp(Duration::from_millis(1), HOLD_WATCHDOG_INTERVAL)
+            }
+            PttState::Idle
+            | PttState::BootWaitingHigh { high_since: None }
+            | PttState::IgnoredHold { high_since: None }
+            | PttState::MaxHoldWaitingRelease { high_since: None } => IDLE_POLL_INTERVAL,
+        }
+    }
+
+    /// Advance the state machine with the latest sampled pin `level` at `now`.
+    pub(crate) fn step(
+        &mut self,
+        level: PinLevel,
+        now: Instant,
+        is_mic_busy: bool,
+    ) -> Option<PttCommand> {
+        match self.state {
+            PttState::BootWaitingHigh { mut high_since } => {
+                if wait_stable_high(&mut high_since, level, now, self.debounce) {
+                    tracing::info!("GPIO push-to-talk line released after boot; switch armed");
+                    self.state = PttState::Idle;
+                } else {
+                    self.state = PttState::BootWaitingHigh { high_since };
+                }
+                None
+            }
+            PttState::Idle => {
+                if level == PinLevel::Low {
+                    if self.debounce.is_zero() {
+                        return self.begin_hold_or_ignore(now, is_mic_busy);
+                    }
+                    self.state = PttState::DebouncingPress { since: now };
+                }
+                None
+            }
+            PttState::DebouncingPress { since } => match level {
+                PinLevel::High => {
+                    self.state = PttState::Idle;
+                    None
+                }
+                PinLevel::Low => {
+                    if now.saturating_duration_since(since) >= self.debounce {
+                        self.begin_hold_or_ignore(now, is_mic_busy)
+                    } else {
+                        None
+                    }
+                }
+            },
+            PttState::IgnoredHold { mut high_since } => {
+                if wait_stable_high(&mut high_since, level, now, self.debounce) {
+                    self.state = PttState::Idle;
+                } else {
+                    self.state = PttState::IgnoredHold { high_since };
+                }
+                None
+            }
+            PttState::Holding { pressed_at } => {
+                let held = now.saturating_duration_since(pressed_at);
+                if held >= self.max_hold {
+                    self.state = PttState::MaxHoldWaitingRelease { high_since: None };
+                    return Some(PttCommand::MaxHoldReached {
+                        hold_ms: duration_ms_u64(held),
+                    });
+                }
+                if level == PinLevel::High {
+                    if self.debounce.is_zero() {
+                        return Some(self.complete_release(pressed_at, now));
+                    }
+                    self.state = PttState::DebouncingRelease {
+                        pressed_at,
+                        release_since: now,
+                    };
+                }
+                None
+            }
+            PttState::DebouncingRelease {
+                pressed_at,
+                release_since,
+            } => match level {
+                PinLevel::Low => {
+                    let held = now.saturating_duration_since(pressed_at);
+                    if held >= self.max_hold {
+                        self.state = PttState::MaxHoldWaitingRelease { high_since: None };
+                        Some(PttCommand::MaxHoldReached {
+                            hold_ms: duration_ms_u64(held),
+                        })
+                    } else {
+                        self.state = PttState::Holding { pressed_at };
+                        None
+                    }
+                }
+                PinLevel::High => {
+                    if now.saturating_duration_since(release_since) >= self.debounce {
+                        Some(self.complete_release(pressed_at, now))
+                    } else {
+                        None
+                    }
+                }
+            },
+            PttState::MaxHoldWaitingRelease { mut high_since } => {
+                if wait_stable_high(&mut high_since, level, now, self.debounce) {
+                    self.state = PttState::Idle;
+                } else {
+                    self.state = PttState::MaxHoldWaitingRelease { high_since };
+                }
+                None
+            }
+        }
+    }
+
+    fn begin_hold_or_ignore(&mut self, now: Instant, is_mic_busy: bool) -> Option<PttCommand> {
+        if is_mic_busy {
+            tracing::debug!(
+                "Ignoring GPIO push-to-talk press because Input Way #1 or voice processing already owns mic"
+            );
+            self.state = PttState::IgnoredHold { high_since: None };
+            None
+        } else {
+            self.state = PttState::Holding { pressed_at: now };
+            Some(PttCommand::StartCapture)
+        }
+    }
+
+    fn complete_release(&mut self, pressed_at: Instant, now: Instant) -> PttCommand {
+        let hold_ms = duration_ms_u64(now.saturating_duration_since(pressed_at));
+        self.state = PttState::Idle;
+        if hold_ms < self.min_hold_ms {
+            PttCommand::DiscardShortTap { hold_ms }
+        } else {
+            PttCommand::FinishCapture { hold_ms }
+        }
+    }
+}
+
+fn wait_stable_high(
+    high_since: &mut Option<Instant>,
+    level: PinLevel,
+    now: Instant,
+    debounce: Duration,
+) -> bool {
+    match level {
+        PinLevel::High => {
+            let start = *high_since.get_or_insert(now);
+            now.saturating_duration_since(start) >= debounce
+        }
+        PinLevel::Low => {
+            *high_since = None;
+            false
+        }
+    }
+}
+
+fn duration_ms_u64(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Source of GPIO line levels and edge wakeups (the real GPIO line, or a fake in tests).
+pub(crate) trait PttLineSource {
+    /// Block up to `timeout` waiting for an edge interrupt, draining queued kernel events.
+    fn wait_and_drain(&mut self, timeout: Duration) -> Result<(), String>;
+    /// Read the authoritative current electrical pin level (`High` idle pull-up / `Low` pressed).
+    fn read_level(&mut self) -> Result<PinLevel, String>;
+}
+
+/// Run the Push-to-Talk listener loop until `stop` is set or repeated errors occur.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn run_ptt_loop<S, D, B>(
     source: &mut S,
     stop: &AtomicBool,
-    gate: &mut PressGate,
+    cfg: GpioButtonConfig,
     dispatch: &D,
-    audio_state: &A,
+    is_mic_busy: &B,
 ) where
-    S: PressSource,
-    D: Fn(BackendCommand),
-    A: Fn() -> AudioState,
+    S: PttLineSource,
+    D: Fn(PttCommand),
+    B: Fn() -> bool,
 {
+    run_ptt_loop_with_clock(source, stop, cfg, dispatch, is_mic_busy, &Instant::now);
+}
+
+pub(crate) fn run_ptt_loop_with_clock<S, D, B, C>(
+    source: &mut S,
+    stop: &AtomicBool,
+    cfg: GpioButtonConfig,
+    dispatch: &D,
+    is_mic_busy: &B,
+    clock: &C,
+) where
+    S: PttLineSource,
+    D: Fn(PttCommand),
+    B: Fn() -> bool,
+    C: Fn() -> Instant,
+{
+    let initial = match source.read_level() {
+        Ok(level) => level,
+        Err(err) => {
+            tracing::warn!(%err, pin = cfg.pin, "GPIO PTT initial pin read failed; disabling hardware button");
+            return;
+        }
+    };
+    if initial == PinLevel::Low {
+        tracing::warn!(
+            pin = cfg.pin,
+            "GPIO PTT switch already LOW at startup; waiting for HIGH release before arming"
+        );
+    }
+
+    let mut machine = PttStateMachine::new(initial, cfg);
     let mut consecutive_errors = 0_u32;
+
     while !stop.load(Ordering::Acquire) {
-        let ready = match source.wait(POLL_INTERVAL) {
-            Ok(ready) => ready,
-            Err(err) => {
-                consecutive_errors += 1;
-                tracing::warn!(%err, "GPIO button wait failed");
-                if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
-                    tracing::warn!("GPIO button listener stopping after repeated errors");
-                    return;
+        let timeout = machine.next_poll_timeout(clock());
+        if let Err(err) = source.wait_and_drain(timeout) {
+            consecutive_errors += 1;
+            tracing::warn!(%err, "GPIO PTT wait failed");
+            if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+                tracing::warn!("GPIO PTT listener stopping after repeated wait errors");
+                if machine.is_holding() {
+                    dispatch(PttCommand::DiscardShortTap { hold_ms: 0 });
                 }
-                thread::sleep(Duration::from_millis(20));
-                continue;
+                return;
             }
-        };
-        if !ready {
+            thread::sleep(Duration::from_millis(20));
             continue;
         }
-        match source.read_is_press() {
-            Ok(is_press) => {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        match source.read_level() {
+            Ok(level) => {
                 consecutive_errors = 0;
-                if !is_press {
-                    continue;
-                }
-                let action = gate.on_press(Instant::now(), audio_state());
-                tracing::info!(?action, "GPIO push button pressed");
-                if let Some(cmd) = action.command() {
+                if let Some(cmd) = machine.step(level, clock(), is_mic_busy()) {
+                    match cmd {
+                        PttCommand::StartCapture => {
+                            tracing::info!(
+                                pin = cfg.pin,
+                                "GPIO push-to-talk pressed -> capture started"
+                            );
+                        }
+                        PttCommand::FinishCapture { hold_ms } => {
+                            tracing::info!(
+                                pin = cfg.pin,
+                                hold_ms,
+                                "GPIO push-to-talk released -> submitting speech"
+                            );
+                        }
+                        PttCommand::DiscardShortTap { hold_ms } => {
+                            tracing::debug!(
+                                pin = cfg.pin,
+                                hold_ms,
+                                min_hold_ms = cfg.min_hold_ms,
+                                "GPIO short tap discarded silently"
+                            );
+                        }
+                        PttCommand::MaxHoldReached { hold_ms } => {
+                            tracing::info!(
+                                pin = cfg.pin,
+                                hold_ms,
+                                "GPIO push-to-talk max hold reached -> submitting speech"
+                            );
+                        }
+                    }
                     dispatch(cmd);
                 }
             }
             Err(err) => {
                 consecutive_errors += 1;
-                tracing::warn!(%err, "GPIO button read failed");
+                tracing::warn!(%err, "GPIO PTT pin read failed");
                 if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
-                    tracing::warn!("GPIO button listener stopping after repeated errors");
+                    tracing::warn!("GPIO PTT listener stopping after repeated read errors");
+                    if machine.is_holding() {
+                        dispatch(PttCommand::DiscardShortTap { hold_ms: 0 });
+                    }
                     return;
                 }
                 thread::sleep(Duration::from_millis(20));
             }
         }
+    }
+
+    if machine.is_holding() {
+        dispatch(PttCommand::DiscardShortTap { hold_ms: 0 });
     }
 }
 
@@ -185,66 +484,72 @@ pub(crate) fn is_raspberry_pi_header_chip(label: &str) -> bool {
     )
 }
 
-/// Start the button listener if enabled and a Raspberry Pi header GPIO chip is available.
+/// Start the Push-to-Talk GPIO listener if enabled and a Raspberry Pi header GPIO chip is available.
 ///
-/// `dispatch` sends commands to the backend and `audio_state` reads the live audio state.
-/// Returns `None` (after logging) on every non-Pi or unavailable-GPIO situation.
-pub(crate) fn spawn_listener<D, A>(
-    enabled: bool,
-    pin: u16,
+/// `dispatch` sends PTT events to the backend controller and `is_mic_busy` checks whether Input
+/// Way #1 (or active voice processing) already owns the microphone. Returns `None` cleanly on any
+/// non-Pi host or unavailable GPIO configuration.
+pub(crate) fn spawn_listener<D, B>(
+    cfg: GpioButtonConfig,
     dispatch: D,
-    audio_state: A,
+    is_mic_busy: B,
 ) -> Option<GpioButtonListener>
 where
-    D: Fn(BackendCommand) + Send + 'static,
-    A: Fn() -> AudioState + Send + 'static,
+    D: Fn(PttCommand) + Send + 'static,
+    B: Fn() -> bool + Send + 'static,
 {
-    if !enabled {
-        tracing::debug!("GPIO push button disabled in config");
+    if !cfg.enabled {
+        tracing::info!("GPIO push-to-talk button disabled in config");
         return None;
     }
-    spawn_hardware_listener(pin, dispatch, audio_state)
+    spawn_hardware_listener(cfg, dispatch, is_mic_busy)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn spawn_hardware_listener<D, A>(
-    _pin: u16,
+fn spawn_hardware_listener<D, B>(
+    _cfg: GpioButtonConfig,
     _dispatch: D,
-    _audio_state: A,
+    _is_mic_busy: B,
 ) -> Option<GpioButtonListener>
 where
-    D: Fn(BackendCommand) + Send + 'static,
-    A: Fn() -> AudioState + Send + 'static,
+    D: Fn(PttCommand) + Send + 'static,
+    B: Fn() -> bool + Send + 'static,
 {
-    tracing::debug!("GPIO push button unsupported on this OS; skipping");
+    tracing::info!("GPIO push-to-talk unsupported on this OS; disabling hardware button");
     None
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_hardware_listener<D, A>(
-    pin: u16,
+fn spawn_hardware_listener<D, B>(
+    cfg: GpioButtonConfig,
     dispatch: D,
-    audio_state: A,
+    is_mic_busy: B,
 ) -> Option<GpioButtonListener>
 where
-    D: Fn(BackendCommand) + Send + 'static,
-    A: Fn() -> AudioState + Send + 'static,
+    D: Fn(PttCommand) + Send + 'static,
+    B: Fn() -> bool + Send + 'static,
 {
-    let (mut source, chip_name) = match hardware::open(pin) {
+    let (mut source, chip_name) = match hardware::open(cfg.pin) {
         hardware::Opened::Armed { source, chip_name } => (source, chip_name),
         hardware::Opened::NoHeaderChip => {
-            tracing::debug!("No Raspberry Pi GPIO header chip found; push button disabled");
+            tracing::info!(
+                "No Raspberry Pi GPIO header chip found; hardware push-to-talk disabled"
+            );
             return None;
         }
         hardware::Opened::Unavailable(reason) => {
-            tracing::warn!(pin, %reason, "GPIO push button unavailable; continuing without it");
+            tracing::warn!(pin = cfg.pin, %reason, "GPIO push-to-talk unavailable; continuing with on-screen mic only");
             return None;
         }
     };
     tracing::info!(
-        pin,
+        pin = cfg.pin,
+        debounce_ms = cfg.debounce_ms,
+        min_hold_ms = cfg.min_hold_ms,
+        max_hold_secs = cfg.max_hold_secs,
         chip = %chip_name,
-        "GPIO push button armed (wire between BCM GPIO{pin} and GND)"
+        "GPIO push-to-talk armed (active-LOW pull-up between BCM GPIO{} and GND)",
+        cfg.pin
     );
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -252,14 +557,7 @@ where
     let spawned = thread::Builder::new()
         .name("kural-gpio-button".to_string())
         .spawn(move || {
-            let mut gate = PressGate::new(BUTTON_LOCKOUT);
-            run_press_loop(
-                &mut source,
-                &thread_stop,
-                &mut gate,
-                &dispatch,
-                &audio_state,
-            );
+            run_ptt_loop(&mut source, &thread_stop, cfg, &dispatch, &is_mic_busy);
         });
     match spawned {
         Ok(join) => Some(GpioButtonListener {
@@ -267,7 +565,7 @@ where
             thread: Some(join),
         }),
         Err(err) => {
-            tracing::warn!(%err, "failed to spawn GPIO button thread");
+            tracing::warn!(%err, "failed to spawn GPIO push-to-talk thread");
             None
         }
     }
@@ -275,10 +573,10 @@ where
 
 #[cfg(target_os = "linux")]
 mod hardware {
-    use super::{KERNEL_DEBOUNCE, PressSource, is_raspberry_pi_header_chip};
+    use super::{KERNEL_DEBOUNCE, PinLevel, PttLineSource, is_raspberry_pi_header_chip};
     use gpiocdev::Request;
     use gpiocdev::chip::Chip;
-    use gpiocdev::line::{Bias, EdgeDetection, EdgeKind};
+    use gpiocdev::line::{Bias, EdgeDetection, Value};
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -293,19 +591,31 @@ mod hardware {
 
     pub(super) struct GpioSource {
         request: Request,
+        offset: u32,
     }
 
-    impl PressSource for GpioSource {
-        fn wait(&mut self, timeout: Duration) -> Result<bool, String> {
-            self.request
+    impl PttLineSource for GpioSource {
+        fn wait_and_drain(&mut self, timeout: Duration) -> Result<(), String> {
+            let ready = self
+                .request
                 .wait_edge_event(timeout)
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            if ready {
+                while self.request.has_edge_event().map_err(|e| e.to_string())? {
+                    let _ = self.request.read_edge_event().map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(())
         }
 
-        fn read_is_press(&mut self) -> Result<bool, String> {
+        fn read_level(&mut self) -> Result<PinLevel, String> {
             self.request
-                .read_edge_event()
-                .map(|ev| ev.kind == EdgeKind::Falling)
+                .value(self.offset)
+                .map(|val| match val {
+                    // Active-High polarity: pull-up idle (3.3V) = Active (High), pressed to GND = Inactive (Low).
+                    Value::Active => PinLevel::High,
+                    Value::Inactive => PinLevel::Low,
+                })
                 .map_err(|e| e.to_string())
         }
     }
@@ -370,18 +680,18 @@ mod hardware {
             let mut builder = Request::builder();
             builder
                 .on_chip(chip.path.clone())
-                .with_consumer("thiruvalluvar-ai-button")
+                .with_consumer("raspi-thiruvalluvar-ptt")
                 .with_line(offset)
                 .as_input()
                 .with_bias(Bias::PullUp)
-                .with_edge_detection(EdgeDetection::FallingEdge);
+                .with_edge_detection(EdgeDetection::BothEdges);
             if with_kernel_debounce {
                 builder.with_debounce_period(KERNEL_DEBOUNCE);
             }
             builder.request()
         };
 
-        // Some GPIO drivers reject hardware debounce; the software lockout still protects us.
+        // Some GPIO drivers reject hardware debounce; the 40 ms software state machine still protects us.
         let request = match request_line(true).or_else(|_| request_line(false)) {
             Ok(request) => request,
             Err(err) => {
@@ -395,7 +705,7 @@ mod hardware {
             }
         };
         Opened::Armed {
-            source: GpioSource { request },
+            source: GpioSource { request, offset },
             chip_name: chip.name,
         }
     }
@@ -406,60 +716,233 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicU64;
+
+    fn cfg_default() -> GpioButtonConfig {
+        GpioButtonConfig::default()
+    }
 
     #[test]
-    fn audio_state_maps_to_mic_button_behaviour() {
-        for state in [
-            AudioState::Idle,
-            AudioState::Cooldown,
-            AudioState::PlayingTts,
-        ] {
-            assert_eq!(action_for_audio_state(state), ButtonAction::StartVoice);
-        }
-        for state in [AudioState::Listening, AudioState::CapturingSpeech] {
-            assert_eq!(action_for_audio_state(state), ButtonAction::CancelVoice);
-        }
+    fn boot_while_held_stays_unarmed_until_stable_high_release() {
+        let t0 = Instant::now();
+        let mut ptt = PttStateMachine::new(PinLevel::Low, cfg_default());
+
+        // Still held low at boot -> never emits StartCapture.
         assert_eq!(
-            action_for_audio_state(AudioState::Processing),
-            ButtonAction::Ignore
+            ptt.step(PinLevel::Low, t0 + Duration::from_millis(500), false),
+            None
+        );
+
+        // First High reading starts release debounce, not armed yet.
+        assert_eq!(
+            ptt.step(PinLevel::High, t0 + Duration::from_millis(510), false),
+            None
+        );
+        // Transient bounce back to Low resets boot release debounce.
+        assert_eq!(
+            ptt.step(PinLevel::Low, t0 + Duration::from_millis(530), false),
+            None
+        );
+        assert_eq!(
+            ptt.step(PinLevel::High, t0 + Duration::from_millis(540), false),
+            None
+        );
+        // Still only 30ms high -> not yet armed.
+        assert_eq!(
+            ptt.step(PinLevel::High, t0 + Duration::from_millis(570), false),
+            None
+        );
+        // 40ms stable High -> arms into Idle without firing any capture.
+        assert_eq!(
+            ptt.step(PinLevel::High, t0 + Duration::from_millis(580), false),
+            None
+        );
+
+        // A real press later now debounces cleanly and starts capture.
+        assert_eq!(
+            ptt.step(PinLevel::Low, t0 + Duration::from_millis(600), false),
+            None
+        );
+        assert_eq!(
+            ptt.step(PinLevel::Low, t0 + Duration::from_millis(640), false),
+            Some(PttCommand::StartCapture)
         );
     }
 
     #[test]
-    fn single_press_triggers_once_and_bounce_inside_lockout_is_ignored() {
-        let mut gate = PressGate::new(BUTTON_LOCKOUT);
+    fn contact_bounce_on_press_and_release_is_rejected() {
         let t0 = Instant::now();
+        let mut ptt = PttStateMachine::new(PinLevel::High, cfg_default());
+
+        // Short 20ms press glitch bounces back High before 40ms debounce -> rejected.
+        assert_eq!(ptt.step(PinLevel::Low, t0, false), None);
         assert_eq!(
-            gate.on_press(t0, AudioState::Idle),
-            ButtonAction::StartVoice
+            ptt.step(PinLevel::Low, t0 + Duration::from_millis(20), false),
+            None
         );
-        // Contact bounce / double event 40 ms and 249 ms later is swallowed.
         assert_eq!(
-            gate.on_press(t0 + Duration::from_millis(40), AudioState::Idle),
-            ButtonAction::Ignore
+            ptt.step(PinLevel::High, t0 + Duration::from_millis(25), false),
+            None
         );
         assert_eq!(
-            gate.on_press(t0 + Duration::from_millis(249), AudioState::Idle),
-            ButtonAction::Ignore
+            ptt.step(PinLevel::High, t0 + Duration::from_millis(80), false),
+            None
         );
-        // A deliberate second press after the lockout toggles listening off.
+        assert!(!ptt.is_holding());
+
+        // Real press settles after 40ms.
         assert_eq!(
-            gate.on_press(t0 + Duration::from_millis(250), AudioState::Listening),
-            ButtonAction::CancelVoice
+            ptt.step(PinLevel::Low, t0 + Duration::from_millis(100), false),
+            None
+        );
+        assert_eq!(
+            ptt.step(PinLevel::Low, t0 + Duration::from_millis(140), false),
+            Some(PttCommand::StartCapture)
+        );
+        assert!(ptt.is_holding());
+
+        // Release bounce for 15ms then back Low -> hold stays active!
+        assert_eq!(
+            ptt.step(PinLevel::High, t0 + Duration::from_millis(500), false),
+            None
+        );
+        assert_eq!(
+            ptt.step(PinLevel::Low, t0 + Duration::from_millis(515), false),
+            None
+        );
+        assert!(ptt.is_holding());
+
+        // True release for >= 40ms finishes capture.
+        assert_eq!(
+            ptt.step(PinLevel::High, t0 + Duration::from_millis(600), false),
+            None
+        );
+        assert_eq!(
+            ptt.step(PinLevel::High, t0 + Duration::from_millis(640), false),
+            Some(PttCommand::FinishCapture { hold_ms: 500 })
+        );
+        assert!(!ptt.is_holding());
+    }
+
+    #[test]
+    fn short_tap_under_min_hold_is_discarded_silently() {
+        let t0 = Instant::now();
+        let mut ptt = PttStateMachine::new(PinLevel::High, cfg_default());
+
+        assert_eq!(ptt.step(PinLevel::Low, t0, false), None);
+        assert_eq!(
+            ptt.step(PinLevel::Low, t0 + Duration::from_millis(40), false),
+            Some(PttCommand::StartCapture)
+        );
+        assert_eq!(
+            ptt.step(PinLevel::High, t0 + Duration::from_millis(150), false),
+            None
+        );
+        assert_eq!(
+            ptt.step(PinLevel::High, t0 + Duration::from_millis(190), false),
+            Some(PttCommand::DiscardShortTap { hold_ms: 150 })
         );
     }
 
     #[test]
-    fn ignored_processing_press_does_not_start_lockout() {
-        let mut gate = PressGate::new(BUTTON_LOCKOUT);
+    fn valid_hold_and_release_emits_start_then_finish() {
         let t0 = Instant::now();
+        let mut ptt = PttStateMachine::new(PinLevel::High, cfg_default());
+
+        assert_eq!(ptt.step(PinLevel::Low, t0, false), None);
         assert_eq!(
-            gate.on_press(t0, AudioState::Processing),
-            ButtonAction::Ignore
+            ptt.step(PinLevel::Low, t0 + Duration::from_millis(40), false),
+            Some(PttCommand::StartCapture)
         );
         assert_eq!(
-            gate.on_press(t0 + Duration::from_millis(10), AudioState::Idle),
-            ButtonAction::StartVoice
+            ptt.step(PinLevel::Low, t0 + Duration::from_millis(800), false),
+            None
+        );
+        assert_eq!(
+            ptt.step(PinLevel::High, t0 + Duration::from_millis(1200), false),
+            None
+        );
+        assert_eq!(
+            ptt.step(PinLevel::High, t0 + Duration::from_millis(1240), false),
+            Some(PttCommand::FinishCapture { hold_ms: 1200 })
+        );
+    }
+
+    #[test]
+    fn max_hold_cutoff_finishes_capture_and_waits_for_release() {
+        let t0 = Instant::now();
+        let mut cfg = cfg_default();
+        cfg.max_hold_secs = 2;
+        let mut ptt = PttStateMachine::new(PinLevel::High, cfg);
+
+        assert_eq!(ptt.step(PinLevel::Low, t0, false), None);
+        assert_eq!(
+            ptt.step(PinLevel::Low, t0 + Duration::from_millis(40), false),
+            Some(PttCommand::StartCapture)
+        );
+        // Reaching 2s cap cuts off capture immediately.
+        assert_eq!(
+            ptt.step(PinLevel::Low, t0 + Duration::from_millis(2040), false),
+            Some(PttCommand::MaxHoldReached { hold_ms: 2000 })
+        );
+        assert!(!ptt.is_holding());
+        // Still held Low -> never restarts or emits second Finish.
+        assert_eq!(
+            ptt.step(PinLevel::Low, t0 + Duration::from_millis(2500), false),
+            None
+        );
+        // Released stably -> re-arms without extra command.
+        assert_eq!(
+            ptt.step(PinLevel::High, t0 + Duration::from_millis(2600), false),
+            None
+        );
+        assert_eq!(
+            ptt.step(PinLevel::High, t0 + Duration::from_millis(2640), false),
+            None
+        );
+
+        // Subsequent press works cleanly.
+        assert_eq!(
+            ptt.step(PinLevel::Low, t0 + Duration::from_millis(2700), false),
+            None
+        );
+        assert_eq!(
+            ptt.step(PinLevel::Low, t0 + Duration::from_millis(2740), false),
+            Some(PttCommand::StartCapture)
+        );
+    }
+
+    #[test]
+    fn mutual_exclusion_ignores_press_and_release_while_input_way_1_busy() {
+        let t0 = Instant::now();
+        let mut ptt = PttStateMachine::new(PinLevel::High, cfg_default());
+
+        // Input Way #1 owns the mic (`is_mic_busy == true`).
+        assert_eq!(ptt.step(PinLevel::Low, t0, true), None);
+        assert_eq!(
+            ptt.step(PinLevel::Low, t0 + Duration::from_millis(40), true),
+            None
+        );
+        assert!(!ptt.is_holding());
+
+        // Even if Input Way #1 finishes mid-hold, releasing that ignored hold must not emit Finish.
+        assert_eq!(
+            ptt.step(PinLevel::High, t0 + Duration::from_millis(500), false),
+            None
+        );
+        assert_eq!(
+            ptt.step(PinLevel::High, t0 + Duration::from_millis(540), false),
+            None
+        );
+
+        // Next press once idle works normally.
+        assert_eq!(
+            ptt.step(PinLevel::Low, t0 + Duration::from_millis(600), false),
+            None
+        );
+        assert_eq!(
+            ptt.step(PinLevel::Low, t0 + Duration::from_millis(640), false),
+            Some(PttCommand::StartCapture)
         );
     }
 
@@ -468,123 +951,167 @@ mod tests {
         assert!(is_raspberry_pi_header_chip("pinctrl-rp1"));
         assert!(is_raspberry_pi_header_chip("pinctrl-bcm2711"));
         assert!(is_raspberry_pi_header_chip("pinctrl-bcm2835\n"));
-        // Pi 5 SoC chip does not drive the header; desktop/laptop chips must never match.
         assert!(!is_raspberry_pi_header_chip("pinctrl-bcm2712"));
         assert!(!is_raspberry_pi_header_chip("INT34C5:00"));
         assert!(!is_raspberry_pi_header_chip("pinctrl-sunxi"));
         assert!(!is_raspberry_pi_header_chip(""));
     }
 
-    enum Step {
-        Idle,
-        Edge(bool),
-        WaitError,
-        ReadError,
+    struct SimStep {
+        advance_ms: u64,
+        level: Result<PinLevel, &'static str>,
+        wait_err: Option<&'static str>,
     }
 
-    struct FakeSource {
-        steps: VecDeque<Step>,
-        pending_edge: Option<bool>,
+    struct FakeLineSource {
+        initial: PinLevel,
+        initial_read: bool,
+        steps: VecDeque<SimStep>,
+        clock_ms: Arc<AtomicU64>,
         stop: Arc<AtomicBool>,
+        last_level: PinLevel,
     }
 
-    impl FakeSource {
-        fn new(steps: Vec<Step>, stop: Arc<AtomicBool>) -> Self {
+    impl FakeLineSource {
+        fn new(
+            initial: PinLevel,
+            steps: Vec<SimStep>,
+            clock_ms: Arc<AtomicU64>,
+            stop: Arc<AtomicBool>,
+        ) -> Self {
             Self {
+                initial,
+                initial_read: false,
                 steps: steps.into(),
-                pending_edge: None,
+                clock_ms,
                 stop,
+                last_level: initial,
             }
         }
     }
 
-    impl PressSource for FakeSource {
-        fn wait(&mut self, _timeout: Duration) -> Result<bool, String> {
-            match self.steps.pop_front() {
+    impl PttLineSource for FakeLineSource {
+        fn wait_and_drain(&mut self, _timeout: Duration) -> Result<(), String> {
+            match self.steps.front() {
                 None => {
                     self.stop.store(true, Ordering::Release);
-                    Ok(false)
+                    Ok(())
                 }
-                Some(Step::Idle) => Ok(false),
-                Some(Step::Edge(is_press)) => {
-                    self.pending_edge = Some(is_press);
-                    Ok(true)
-                }
-                Some(Step::WaitError) => Err("wait boom".to_string()),
-                Some(Step::ReadError) => {
-                    self.pending_edge = None;
-                    Ok(true)
+                Some(step) => {
+                    self.clock_ms.fetch_add(step.advance_ms, Ordering::Relaxed);
+                    if let Some(err) = step.wait_err {
+                        self.steps.pop_front();
+                        return Err(err.to_string());
+                    }
+                    Ok(())
                 }
             }
         }
 
-        fn read_is_press(&mut self) -> Result<bool, String> {
-            self.pending_edge
-                .take()
-                .ok_or_else(|| "read boom".to_string())
+        fn read_level(&mut self) -> Result<PinLevel, String> {
+            if !self.initial_read {
+                self.initial_read = true;
+                return Ok(self.initial);
+            }
+            if let Some(step) = self.steps.pop_front() {
+                match step.level {
+                    Ok(lvl) => {
+                        self.last_level = lvl;
+                        Ok(lvl)
+                    }
+                    Err(err) => Err(err.to_string()),
+                }
+            } else {
+                Ok(self.last_level)
+            }
         }
     }
 
-    fn drive(steps: Vec<Step>, state: AudioState) -> Vec<BackendCommand> {
+    #[test]
+    fn loop_drives_fake_line_source_and_gives_up_after_repeated_errors() {
+        let base = Instant::now();
+        let clock_ms = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
-        let mut source = FakeSource::new(steps, Arc::clone(&stop));
-        let mut gate = PressGate::new(BUTTON_LOCKOUT);
-        let sent: Mutex<Vec<BackendCommand>> = Mutex::new(Vec::new());
-        run_press_loop(
+        let steps = vec![
+            SimStep {
+                advance_ms: 0,
+                level: Ok(PinLevel::Low),
+                wait_err: None,
+            },
+            SimStep {
+                advance_ms: 40,
+                level: Ok(PinLevel::Low),
+                wait_err: None,
+            },
+            SimStep {
+                advance_ms: 400,
+                level: Ok(PinLevel::High),
+                wait_err: None,
+            },
+            SimStep {
+                advance_ms: 40,
+                level: Ok(PinLevel::High),
+                wait_err: None,
+            },
+        ];
+        let mut source = FakeLineSource::new(
+            PinLevel::High,
+            steps,
+            Arc::clone(&clock_ms),
+            Arc::clone(&stop),
+        );
+        let cmds: Mutex<Vec<PttCommand>> = Mutex::new(Vec::new());
+        run_ptt_loop_with_clock(
             &mut source,
             &stop,
-            &mut gate,
-            &|cmd| sent.lock().expect("lock").push(cmd),
-            &|| state,
+            cfg_default(),
+            &|cmd| cmds.lock().expect("lock").push(cmd),
+            &|| false,
+            &|| base + Duration::from_millis(clock_ms.load(Ordering::Relaxed)),
         );
-        sent.into_inner().expect("into_inner")
-    }
-
-    #[test]
-    fn press_loop_dispatches_start_voice_command_for_each_isolated_press_only() {
-        // Release edges are ignored; back-to-back presses collapse into one trigger.
-        let sent = drive(
-            vec![
-                Step::Idle,
-                Step::Edge(false),
-                Step::Edge(true),
-                Step::Edge(true),
-                Step::Idle,
-            ],
-            AudioState::Idle,
-        );
-        assert_eq!(sent, vec![BackendCommand::StartVoiceCommand]);
-    }
-
-    #[test]
-    fn press_loop_cancels_when_already_listening_and_ignores_during_processing() {
         assert_eq!(
-            drive(vec![Step::Edge(true)], AudioState::Listening),
-            vec![BackendCommand::CancelVoice]
+            cmds.into_inner().expect("cmds"),
+            vec![
+                PttCommand::StartCapture,
+                PttCommand::FinishCapture { hold_ms: 440 },
+            ]
         );
-        assert!(drive(vec![Step::Edge(true)], AudioState::Processing).is_empty());
-    }
 
-    #[test]
-    fn press_loop_gives_up_after_repeated_errors_without_dispatching() {
-        let wait_errors = (0..MAX_CONSECUTIVE_ERRORS)
-            .map(|_| Step::WaitError)
+        let err_clock = Arc::new(AtomicU64::new(0));
+        let err_stop = Arc::new(AtomicBool::new(false));
+        let err_steps = (0..MAX_CONSECUTIVE_ERRORS)
+            .map(|_| SimStep {
+                advance_ms: 0,
+                level: Ok(PinLevel::High),
+                wait_err: Some("wait boom"),
+            })
             .collect();
-        assert!(drive(wait_errors, AudioState::Idle).is_empty());
-        let read_errors = (0..MAX_CONSECUTIVE_ERRORS)
-            .map(|_| Step::ReadError)
-            .collect();
-        assert!(drive(read_errors, AudioState::Idle).is_empty());
+        let mut err_source = FakeLineSource::new(
+            PinLevel::High,
+            err_steps,
+            Arc::clone(&err_clock),
+            Arc::clone(&err_stop),
+        );
+        let err_cmds: Mutex<Vec<PttCommand>> = Mutex::new(Vec::new());
+        run_ptt_loop_with_clock(
+            &mut err_source,
+            &err_stop,
+            cfg_default(),
+            &|cmd| err_cmds.lock().expect("lock").push(cmd),
+            &|| false,
+            &|| base + Duration::from_millis(err_clock.load(Ordering::Relaxed)),
+        );
+        assert!(err_cmds.into_inner().expect("err_cmds").is_empty());
     }
 
     #[test]
     fn disabled_or_absent_gpio_is_a_clean_noop() {
-        // Disabled in config: never touches hardware.
-        assert!(spawn_listener(false, 17, |_| {}, || AudioState::Idle).is_none());
-        // Enabled on a machine without a Raspberry Pi header chip: also a clean no-op.
-        let listener = spawn_listener(true, 17, |_| {}, || AudioState::Idle);
+        let mut disabled_cfg = cfg_default();
+        disabled_cfg.enabled = false;
+        assert!(spawn_listener(disabled_cfg, |_| {}, || false).is_none());
+
+        let listener = spawn_listener(cfg_default(), |_| {}, || false);
         if let Some(mut listener) = listener {
-            // Only possible on a real Pi; make sure it shuts down promptly.
             listener.stop();
         }
     }

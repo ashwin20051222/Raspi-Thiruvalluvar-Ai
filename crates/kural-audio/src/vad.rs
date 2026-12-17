@@ -218,15 +218,31 @@ impl UtteranceFramer {
 
         match self.mode {
             CaptureMode::FixedAgeSample { duration_ms } => {
-                self.feed_fixed_age_sample(clean_frame, is_voiced, duration_ms)
+                self.feed_continuous_window(clean_frame, is_voiced, duration_ms)
             }
             CaptureMode::VadCommand { max_duration_ms } => {
                 self.feed_vad_command(clean_frame, is_voiced, max_duration_ms)
             }
+            CaptureMode::PushToTalk { max_duration_ms } => {
+                self.feed_continuous_window(clean_frame, is_voiced, max_duration_ms)
+            }
         }
     }
 
-    fn feed_fixed_age_sample(
+    /// Finish an active capture immediately (used when a Push-to-Talk button is released),
+    /// appending any remaining `< 512`-sample finite tail before computing acoustic metrics.
+    pub fn finish_now_with_tail(&mut self, tail: &[f32]) -> CapturedAudio {
+        if !tail.is_empty() && !self.finished {
+            self.samples_16k.reserve(tail.len());
+            for &sample in tail {
+                self.samples_16k.push(sanitize_sample(sample));
+            }
+        }
+        self.finished = true;
+        self.finalize_capture()
+    }
+
+    fn feed_continuous_window(
         &mut self,
         frame: &[f32],
         is_voiced: bool,
@@ -928,5 +944,68 @@ mod tests {
             "expected steady loud background noise to stay below 8 dB, got {:.2} dB",
             captured.snr_db
         );
+    }
+
+    #[test]
+    fn push_to_talk_ignores_silence_and_completes_on_release_or_max_cap() {
+        struct ZeroVad;
+        impl VadBackend for ZeroVad {
+            fn reset(&mut self) {}
+            fn speech_probability(&mut self, _frame_512_16k: &[f32]) -> Result<f32, AudioError> {
+                Ok(0.0)
+            }
+        }
+
+        let mut vad = ZeroVad;
+        let mut framer = UtteranceFramer::new(
+            CaptureMode::PushToTalk {
+                max_duration_ms: 5 * FRAME_DURATION_MS,
+            },
+            0.5,
+            64,
+            96,
+        );
+
+        // Even with zero-prob silence past listening_timeout_ms (64ms) and trailing_silence_ms (96ms),
+        // PushToTalk must continue recording until released or max_duration_ms.
+        for idx in 0..4 {
+            let frame = sine_frame(220.0, 0.25, idx);
+            assert_eq!(
+                framer.feed_512_frame(&frame, &mut vad).unwrap(),
+                FrameAction::KeepWaiting
+            );
+        }
+
+        // Release early with a 120-sample tail.
+        let tail = vec![0.1_f32; 120];
+        let captured = framer.finish_now_with_tail(&tail);
+        assert_eq!(captured.samples_16k.len(), 4 * FRAME_SAMPLES_16K + 120);
+
+        // If held continuously to max_duration_ms, PushToTalk auto-completes on the cap frame.
+        let mut capped_framer = UtteranceFramer::new(
+            CaptureMode::PushToTalk {
+                max_duration_ms: 3 * FRAME_DURATION_MS,
+            },
+            0.5,
+            32,
+            32,
+        );
+        for idx in 0..2 {
+            assert_eq!(
+                capped_framer
+                    .feed_512_frame(&sine_frame(220.0, 0.2, idx), &mut vad)
+                    .unwrap(),
+                FrameAction::KeepWaiting
+            );
+        }
+        match capped_framer
+            .feed_512_frame(&sine_frame(220.0, 0.2, 2), &mut vad)
+            .unwrap()
+        {
+            FrameAction::CaptureComplete(c) => {
+                assert_eq!(c.samples_16k.len(), 3 * FRAME_SAMPLES_16K);
+            }
+            other => panic!("expected CaptureComplete at max_duration_ms, got {other:?}"),
+        }
     }
 }

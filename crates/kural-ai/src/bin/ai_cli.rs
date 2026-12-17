@@ -401,7 +401,7 @@ fn cmd_download() -> Result<()> {
     );
     println!("  models/stt_ta/      -> indicconformer-ta int8 (model.int8.onnx + tokens.txt)");
     println!("  models/tts/en/      -> vits-piper-en_US-lessac-medium (.onnx + .onnx.json)");
-    println!("  models/tts/ta/      -> ta_IN-ValluvarNeural-medium (.onnx + .onnx.json)");
+    println!("  models/tts/ta/      -> vits-mms-tam/ (model.onnx + tokens.txt)");
     println!(
         "  models/embeddings/  -> potion-multilingual-128M-int8 (optional corpus search embeddings)"
     );

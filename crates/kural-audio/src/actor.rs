@@ -3,8 +3,8 @@ use crate::devices::{
     find_input_device, find_output_device, is_default_pattern, query_output_device_format,
 };
 use crate::dsp::{
-    AudioConditioner, OUTPUT_FADE_MS, OutputPcmConditioner, Resampler16k, TARGET_SAMPLE_RATE_HZ,
-    apply_raised_cosine_fade, compute_rms, condition_output_pcm,
+    AudioConditioner, OutputPcmConditioner, Resampler16k, TARGET_SAMPLE_RATE_HZ, compute_rms,
+    condition_output_pcm,
 };
 use crate::earcon::{EARCON_SAMPLE_RATE_HZ, EarconBank};
 use crate::error::AudioError;
@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
 
 const ACTOR_TICK_MS: u64 = 16;
+const STREAM_ACTIVE_TICK_MS: u64 = 4;
 const COMMAND_QUEUE_CAP: usize = 64;
 const TRAILING_SILENCE_MS: u32 = 1450;
 const DEFAULT_TTS_CACHE_MAX_ENTRIES: usize = 16;
@@ -32,8 +33,8 @@ const REOPEN_BACKOFF_MS: [u64; 3] = [500, 1000, 2000];
 const MAX_TICKS_RING_DRAIN_CHUNKS: usize = 16;
 /// Pre-buffer window (`250 ms`) held before starting streaming playback to prevent Pi 4 underruns.
 pub const STREAM_PREBUFFER_MS: u64 = 250;
-const OUTPUT_RING_CAPACITY_SECS: usize = 4;
-const MAX_STREAM_FRAMES_PER_TICK: usize = 768;
+const OUTPUT_RING_CAPACITY_SECS: usize = 6;
+const MAX_STREAM_FRAMES_PER_TICK: usize = 256;
 
 /// Sub-phases of the strict half-duplex Echo Guard state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +193,26 @@ impl EchoGuardState {
         }
     }
 
+    /// Begin a Push-to-Talk capture immediately (entering `Listening` with zero ListenStart earcon
+    /// delay so speech at button press is never clipped). Rejects overlapping captures with
+    /// `AudioError::CaptureInProgress` and reports `true` if active TTS playback must be aborted.
+    pub fn begin_push_to_talk_capture(&mut self) -> Result<bool, AudioError> {
+        if matches!(
+            self.phase,
+            EchoGuardPhase::ListenEarconPlaying
+                | EchoGuardPhase::ListenEarconGuard { .. }
+                | EchoGuardPhase::Listening
+                | EchoGuardPhase::CapturingSpeech
+                | EchoGuardPhase::Processing
+        ) {
+            return Err(AudioError::CaptureInProgress);
+        }
+        let abort_existing_playback = matches!(self.phase, EchoGuardPhase::PlayingTts);
+        self.cooldown_floor = None;
+        self.phase = EchoGuardPhase::Listening;
+        Ok(abort_existing_playback)
+    }
+
     /// Advance time-driven and sink-driven Echo Guard transitions.
     pub fn advance(&mut self, now: Instant, sink_empty: bool) -> GuardTransition {
         match self.phase {
@@ -247,14 +268,17 @@ impl EchoGuardState {
         }
     }
 
-    /// Return from `Listening` / `CapturingSpeech` / `Processing` to `Idle`.
+    /// Return from an active or pending capture phase to `Idle`.
     pub fn finish_capture(&mut self) {
         if matches!(
             self.phase,
-            EchoGuardPhase::Listening
+            EchoGuardPhase::ListenEarconPlaying
+                | EchoGuardPhase::ListenEarconGuard { .. }
+                | EchoGuardPhase::Listening
                 | EchoGuardPhase::CapturingSpeech
                 | EchoGuardPhase::Processing
         ) {
+            self.cooldown_floor = None;
             self.phase = EchoGuardPhase::Idle;
         }
     }
@@ -381,6 +405,9 @@ enum ActorCommand {
     StartCapture {
         mode: CaptureMode,
         reply: oneshot::Sender<Result<CapturedAudio, AudioError>>,
+    },
+    FinishCapture {
+        reply: oneshot::Sender<Result<(), AudioError>>,
     },
     CancelCapture {
         reply: oneshot::Sender<Result<(), AudioError>>,
@@ -560,6 +587,29 @@ impl AudioHandle {
     /// `earcon_guard_ms`.
     pub async fn start_capture(&self, mode: CaptureMode) -> Result<CapturedAudio, AudioError> {
         self.call(|reply| ActorCommand::StartCapture { mode, reply })
+            .await
+    }
+
+    /// Enqueue `StartCapture` synchronously onto the actor FIFO channel and return a `'static`
+    /// future resolving to its result. Prevents synchronous follow-ups (`finish_capture_nowait`)
+    /// from overtaking `StartCapture` across `tokio::spawn`.
+    pub fn start_capture_queued(
+        &self,
+        mode: CaptureMode,
+    ) -> impl std::future::Future<Output = Result<CapturedAudio, AudioError>> + Send + 'static {
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd_nowait(ActorCommand::StartCapture { mode, reply: tx });
+        async move {
+            rx.await.map_err(|_| {
+                AudioError::StreamError("audio actor dropped capture reply channel".to_string())
+            })?
+        }
+    }
+
+    /// Finish an active capture immediately (used by hardware Push-to-Talk on button release),
+    /// returning the accumulated `16 kHz` audio on the pending `start_capture` call.
+    pub async fn finish_capture(&self) -> Result<(), AudioError> {
+        self.call(|reply| ActorCommand::FinishCapture { reply })
             .await
     }
 
@@ -746,6 +796,11 @@ impl AudioHandle {
         self.enqueue_nowait(|reply| ActorCommand::StopPlayback { reply });
     }
 
+    /// Immediately enqueue `finish_capture` in FIFO order without spawning a racy task.
+    pub fn finish_capture_nowait(&self) {
+        self.enqueue_nowait(|reply| ActorCommand::FinishCapture { reply });
+    }
+
     /// Immediately enqueue `cancel_capture` in FIFO order without spawning a racy task.
     pub fn cancel_capture_nowait(&self) {
         self.enqueue_nowait(|reply| ActorCommand::CancelCapture { reply });
@@ -805,12 +860,8 @@ impl AudioHandle {
         }
     }
 
-    fn enqueue_nowait<T: Send + 'static>(
-        &self,
-        build: impl FnOnce(oneshot::Sender<Result<T, AudioError>>) -> ActorCommand + Send + 'static,
-    ) {
-        let (tx, _rx) = oneshot::channel();
-        match self.inner.cmd_tx.try_send(build(tx)) {
+    fn send_cmd_nowait(&self, cmd: ActorCommand) {
+        match self.inner.cmd_tx.try_send(cmd) {
             Ok(()) => self.inner.actor_thread.unpark(),
             Err(mpsc::error::TrySendError::Full(cmd)) => {
                 let tx_chan = self.inner.cmd_tx.clone();
@@ -825,6 +876,14 @@ impl AudioHandle {
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
+    }
+
+    fn enqueue_nowait<T: Send + 'static>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<Result<T, AudioError>>) -> ActorCommand + Send + 'static,
+    ) {
+        let (tx, _rx) = oneshot::channel();
+        self.send_cmd_nowait(build(tx));
     }
 
     async fn call<T>(
@@ -959,6 +1018,7 @@ impl SimulatedOutputHandle {
 
 struct RingBufPlaybackWriter {
     prod: HeapProd<f32>,
+    channels: usize,
     pending: VecDeque<f32>,
     finished: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
@@ -983,8 +1043,20 @@ impl RingBufPlaybackWriter {
         if self.pending.is_empty() {
             return 0;
         }
+        let ch = self.channels.max(1);
+        let vacant = self.prod.vacant_len();
+        let aligned_vacant = (vacant / ch) * ch;
+        if aligned_vacant == 0 {
+            return self.pending.len();
+        }
         let slice = self.pending.make_contiguous();
-        let pushed = self.prod.push_slice(slice);
+        let aligned_len = (slice.len() / ch) * ch;
+        let to_push = aligned_len.min(aligned_vacant);
+        let pushed = if to_push > 0 {
+            self.prod.push_slice(&slice[..to_push])
+        } else {
+            0
+        };
         if pushed > 0 {
             self.pending.drain(..pushed);
         }
@@ -993,6 +1065,10 @@ impl RingBufPlaybackWriter {
 
     fn has_pending(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    fn can_push_frame(&self) -> bool {
+        self.prod.vacant_len() >= self.channels.max(1)
     }
 
     fn mark_finished(&mut self) {
@@ -1022,31 +1098,45 @@ struct RingBufPlaybackSource {
     finished: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
     underruns: Arc<AtomicU64>,
+    channel_phase: usize,
+    frame_buf: Vec<f32>,
 }
 
 impl Iterator for RingBufPlaybackSource {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
+        let ch = usize::from(self.channels.get()).max(1);
         if self.stopped.load(Ordering::Acquire) {
             return None;
         }
-        if !self.prebuffered {
-            let ready = self.cons.occupied_len() >= self.prebuffer_samples
-                || self.finished.load(Ordering::Acquire);
-            if !ready {
-                return Some(0.0);
+        if self.channel_phase == 0 {
+            if !self.prebuffered {
+                let ready = self.cons.occupied_len() >= self.prebuffer_samples
+                    || self.finished.load(Ordering::Acquire);
+                if !ready {
+                    self.frame_buf[..ch].fill(0.0);
+                    let sample = self.frame_buf[0];
+                    self.channel_phase = if ch > 1 { 1 } else { 0 };
+                    return Some(sample);
+                }
+                self.prebuffered = true;
             }
-            self.prebuffered = true;
+            if self.cons.occupied_len() >= ch {
+                let _ = self.cons.pop_slice(&mut self.frame_buf[..ch]);
+            } else if self.finished.load(Ordering::Acquire) {
+                return None;
+            } else {
+                self.underruns.fetch_add(1, Ordering::Relaxed);
+                self.frame_buf[..ch].fill(0.0);
+            }
         }
-        if let Some(sample) = self.cons.try_pop() {
-            return Some(sample);
+        let sample = self.frame_buf[self.channel_phase];
+        self.channel_phase += 1;
+        if self.channel_phase >= ch {
+            self.channel_phase = 0;
         }
-        if self.finished.load(Ordering::Acquire) {
-            return None;
-        }
-        self.underruns.fetch_add(1, Ordering::Relaxed);
-        Some(0.0)
+        Some(sample)
     }
 }
 
@@ -1087,11 +1177,12 @@ fn create_ringbuf_playback_pair(
     let ch_usize = usize::from(channels);
     let prebuffer_frames = ((u64::from(sample_rate_hz) * prebuffer_ms) / 1000) as usize;
     let prebuffer_samples = prebuffer_frames.saturating_mul(ch_usize);
-    let cap = (sample_rate_hz as usize)
+    let raw_cap = (sample_rate_hz as usize)
         .saturating_mul(ch_usize)
         .saturating_mul(OUTPUT_RING_CAPACITY_SECS)
         .max(prebuffer_samples.saturating_mul(2))
         .max(4096);
+    let cap = raw_cap.div_ceil(ch_usize).saturating_mul(ch_usize);
 
     let rb = HeapRb::<f32>::new(cap);
     let (prod, cons) = rb.split();
@@ -1101,6 +1192,7 @@ fn create_ringbuf_playback_pair(
 
     let writer = RingBufPlaybackWriter {
         prod,
+        channels: ch_usize,
         pending: VecDeque::new(),
         finished: Arc::clone(&finished),
         stopped: Arc::clone(&stopped),
@@ -1116,6 +1208,8 @@ fn create_ringbuf_playback_pair(
         finished,
         stopped,
         underruns,
+        channel_phase: 0,
+        frame_buf: vec![0.0_f32; ch_usize],
     };
     Ok((writer, source))
 }
@@ -1233,6 +1327,16 @@ impl OutputSink {
                 .as_deref()
                 .is_some_and(RingBufPlaybackWriter::has_pending),
             _ => false,
+        }
+    }
+
+    fn can_push_ring_frame(&self) -> bool {
+        match self {
+            Self::Hardware {
+                ring_writer: Some(writer),
+                ..
+            } => writer.can_push_frame(),
+            _ => true,
         }
     }
 
@@ -1435,7 +1539,6 @@ struct ActivePlaybackJob {
     cache_on_complete: bool,
     played_any_audio: bool,
     prebuffer_mono: Vec<f32>,
-    prebuffer_started: bool,
     stream_conditioner: Option<OutputPcmConditioner>,
     reply: Option<PlaybackReply>,
 }
@@ -1576,7 +1679,8 @@ impl AudioActor {
     }
 
     fn run_loop(&mut self) {
-        let tick_dur = Duration::from_millis(ACTOR_TICK_MS);
+        let idle_tick_dur = Duration::from_millis(ACTOR_TICK_MS);
+        let stream_tick_dur = Duration::from_millis(STREAM_ACTIVE_TICK_MS);
         loop {
             if self.shutdown_requested.load(Ordering::Acquire) {
                 self.fail_pending_on_shutdown();
@@ -1599,24 +1703,33 @@ impl AudioActor {
                 self.fail_pending_on_shutdown();
                 break;
             }
-            let elapsed = tick_start.elapsed();
-            if elapsed < tick_dur && !self.has_pending_stream_work() {
-                thread::park_timeout(tick_dur - elapsed);
+            if !self.has_immediate_stream_work() {
+                let target_tick =
+                    if self.active_playback.is_some() || self.output.has_pending_ring() {
+                        stream_tick_dur
+                    } else {
+                        idle_tick_dur
+                    };
+                let elapsed = tick_start.elapsed();
+                if elapsed < target_tick {
+                    thread::park_timeout(target_tick - elapsed);
+                }
             }
         }
     }
 
-    fn has_pending_stream_work(&self) -> bool {
-        if self.output.has_pending_ring() {
-            return true;
+    fn has_immediate_stream_work(&self) -> bool {
+        if !self.output.can_push_ring_frame() {
+            return false;
         }
         let Some(job) = self.active_playback.as_ref() else {
             return false;
         };
         if job.stream_finished {
-            return !job.prebuffer_mono.is_empty() || job.stream_conditioner.is_some();
+            !job.prebuffer_mono.is_empty() || job.stream_conditioner.is_some()
+        } else {
+            !job.prebuffer_mono.is_empty()
         }
-        job.prebuffer_started && !job.prebuffer_mono.is_empty()
     }
 
     fn drain_commands(&mut self, now: Instant) -> bool {
@@ -1625,6 +1738,10 @@ impl AudioActor {
                 ActorCommand::Shutdown => return false,
                 ActorCommand::StartCapture { mode, reply } => {
                     self.handle_start_capture(mode, reply, now);
+                }
+                ActorCommand::FinishCapture { reply } => {
+                    self.handle_finish_capture();
+                    let _ = reply.send(Ok(()));
                 }
                 ActorCommand::CancelCapture { reply } => {
                     self.handle_cancel_capture();
@@ -1772,6 +1889,36 @@ impl AudioActor {
             return;
         }
 
+        if matches!(mode, CaptureMode::PushToTalk { .. }) {
+            let abort_existing = match self.echo_guard.begin_push_to_talk_capture() {
+                Ok(abort) => abort,
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    return;
+                }
+            };
+            if abort_existing {
+                self.abort_active_playback_without_caching();
+                self.output.stop_and_clear();
+            }
+            self.vad.reset();
+            let framer = UtteranceFramer::new(
+                mode,
+                self.config.vad_threshold,
+                self.config.listening_timeout_ms,
+                TRAILING_SILENCE_MS,
+            );
+            self.active_capture = Some(ActiveCaptureJob {
+                mode,
+                framer: Some(framer),
+                reply,
+                pending_16k: Vec::new(),
+            });
+            self.publish_rms(0.0);
+            self.publish_state();
+            return;
+        }
+
         let has_output = self.output.is_available();
         let action = match self.echo_guard.begin_capture(now, has_output) {
             Ok(action) => action,
@@ -1834,6 +1981,30 @@ impl AudioActor {
         self.publish_state();
     }
 
+    fn handle_finish_capture(&mut self) {
+        // Drain any already-captured ALSA samples before snapshotting on Push-to-Talk release.
+        self.process_capture_stream();
+        let was_earcon = matches!(self.echo_guard.phase(), EchoGuardPhase::ListenEarconPlaying);
+        if let Some(mut job) = self.active_capture.take() {
+            if was_earcon {
+                self.output.stop_and_clear();
+            }
+            self.echo_guard.finish_capture();
+            let mut framer = job.framer.take().unwrap_or_else(|| {
+                UtteranceFramer::new(
+                    job.mode,
+                    self.config.vad_threshold,
+                    self.config.listening_timeout_ms,
+                    TRAILING_SILENCE_MS,
+                )
+            });
+            let captured = framer.finish_now_with_tail(&job.pending_16k);
+            let _ = job.reply.send(Ok(captured));
+            self.publish_rms(0.0);
+            self.publish_state();
+        }
+    }
+
     fn handle_cancel_capture(&mut self) {
         let was_earcon = matches!(self.echo_guard.phase(), EchoGuardPhase::ListenEarconPlaying);
         if self.echo_guard.cancel_capture() {
@@ -1872,7 +2043,6 @@ impl AudioActor {
             cache_on_complete: true,
             played_any_audio: false,
             prebuffer_mono: Vec::new(),
-            prebuffer_started: false,
             stream_conditioner: None,
             reply: Some(PlaybackReply::Unit(reply)),
         });
@@ -1938,7 +2108,6 @@ impl AudioActor {
             cache_on_complete,
             played_any_audio: true,
             prebuffer_mono: Vec::new(),
-            prebuffer_started: true,
             stream_conditioner: None,
             reply: Some(PlaybackReply::Unit(reply)),
         });
@@ -1974,7 +2143,6 @@ impl AudioActor {
             cache_on_complete: false,
             played_any_audio: true,
             prebuffer_mono: Vec::new(),
-            prebuffer_started: true,
             stream_conditioner: None,
             reply: Some(PlaybackReply::Unit(reply)),
         });
@@ -2061,7 +2229,6 @@ impl AudioActor {
             cache_on_complete: false,
             played_any_audio: true,
             prebuffer_mono: Vec::new(),
-            prebuffer_started: true,
             stream_conditioner: None,
             reply: Some(PlaybackReply::Hit(reply)),
         });
@@ -2096,7 +2263,6 @@ impl AudioActor {
             cache_on_complete: false,
             played_any_audio: true,
             prebuffer_mono: Vec::new(),
-            prebuffer_started: true,
             stream_conditioner: None,
             reply: Some(PlaybackReply::Unit(reply)),
         });
@@ -2185,7 +2351,6 @@ impl AudioActor {
             cache_on_complete: false,
             played_any_audio: true,
             prebuffer_mono: Vec::new(),
-            prebuffer_started: true,
             stream_conditioner: None,
             reply: Some(PlaybackReply::Unit(reply)),
         });
@@ -2494,24 +2659,16 @@ impl AudioActor {
                                         let prev_cond = job.stream_conditioner.take();
                                         rate_changed_flush = Some((prev_rate, pending, prev_cond));
                                         job.sample_rate_hz = Some(chunk.sample_rate_hz);
-                                        job.prebuffer_started = false;
                                     }
                                 } else {
                                     job.sample_rate_hz = Some(chunk.sample_rate_hz);
                                 }
                                 job.cache_accum.extend_from_slice(&chunk.samples);
-                                let mut mono_f32: Vec<f32> = chunk
+                                let mono_f32: Vec<f32> = chunk
                                     .samples
                                     .iter()
                                     .map(|&s| f32::from(s) / 32_768.0)
                                     .collect();
-                                if chunk.samples.iter().any(|&s| s != 0) {
-                                    apply_raised_cosine_fade(
-                                        &mut mono_f32,
-                                        chunk.sample_rate_hz,
-                                        OUTPUT_FADE_MS,
-                                    );
-                                }
                                 job.prebuffer_mono.extend(mono_f32);
                             }
                             if chunk.is_final {
@@ -2554,45 +2711,34 @@ impl AudioActor {
                 }
             }
 
-            if fatal_err.is_none() {
-                let src_rate = job.sample_rate_hz;
-                let prebuffer_threshold = src_rate.map_or(0, |r| {
-                    ((r as usize) * (STREAM_PREBUFFER_MS as usize)) / 1000
-                });
-                let ready_to_stream = job.stream_finished
-                    || job.prebuffer_started
-                    || (src_rate.is_some() && job.prebuffer_mono.len() >= prebuffer_threshold);
-
-                if ready_to_stream
-                    && (!job.prebuffer_mono.is_empty() || job.stream_conditioner.is_some())
-                {
-                    job.prebuffer_started = true;
-                    let rate = src_rate.unwrap_or(22_050);
-                    let take_len = job.prebuffer_mono.len().min(MAX_STREAM_FRAMES_PER_TICK);
-                    let mono: Vec<f32> = job.prebuffer_mono.drain(..take_len).collect();
-                    let finish_now = job.stream_finished && job.prebuffer_mono.is_empty();
-                    let existing_cond = job.stream_conditioner.take();
-                    match flush_stream_segment(
-                        mono,
-                        rate,
-                        dst_rate,
-                        dst_channels,
-                        existing_cond,
-                        finish_now,
-                    ) {
-                        Ok((out, next_cond)) => {
-                            job.stream_conditioner = next_cond;
-                            if !out.is_empty() {
-                                if let Err(err) = self.output.push_stream_conditioned_f32(out, now)
-                                {
-                                    fatal_err = Some((err, false));
-                                } else {
-                                    job.played_any_audio = true;
-                                }
+            if fatal_err.is_none()
+                && (!job.prebuffer_mono.is_empty()
+                    || (job.stream_finished && job.stream_conditioner.is_some()))
+            {
+                let rate = job.sample_rate_hz.unwrap_or(22_050);
+                let take_len = job.prebuffer_mono.len().min(MAX_STREAM_FRAMES_PER_TICK);
+                let mono: Vec<f32> = job.prebuffer_mono.drain(..take_len).collect();
+                let finish_now = job.stream_finished && job.prebuffer_mono.is_empty();
+                let existing_cond = job.stream_conditioner.take();
+                match flush_stream_segment(
+                    mono,
+                    rate,
+                    dst_rate,
+                    dst_channels,
+                    existing_cond,
+                    finish_now,
+                ) {
+                    Ok((out, next_cond)) => {
+                        job.stream_conditioner = next_cond;
+                        if !out.is_empty() {
+                            if let Err(err) = self.output.push_stream_conditioned_f32(out, now) {
+                                fatal_err = Some((err, false));
+                            } else {
+                                job.played_any_audio = true;
                             }
                         }
-                        Err(err) => fatal_err = Some((err, true)),
                     }
+                    Err(err) => fatal_err = Some((err, true)),
                 }
             }
         }
@@ -3148,7 +3294,7 @@ mod tests {
             .unwrap();
 
         // Wait until actor enters PlayingTts
-        for _ in 0..20 {
+        for _ in 0..100 {
             if *state_rx.borrow() == AudioState::PlayingTts {
                 break;
             }
@@ -3238,8 +3384,15 @@ mod tests {
         assert_eq!(*handle.subscribe_state().borrow(), AudioState::Idle);
 
         // Replay must succeed cleanly using cached clip
+        let count_before_replay = sim_out.appended_count();
+        assert!(count_before_replay >= 1);
         handle.replay_last().await.unwrap();
-        assert_eq!(sim_out.appended_count(), 2);
+        assert_eq!(sim_out.appended_count(), count_before_replay + 1);
+        // 40 ms @ 48 kHz stereo = 1_920 * 2 = 3_840 samples
+        assert_eq!(
+            sim_out.appended_meta().last().copied(),
+            Some((3_840, 48_000, 1.0))
+        );
 
         // Volume & mute propagation
         handle.set_volume(0.42).await.unwrap();
@@ -3454,7 +3607,7 @@ mod tests {
                     .await
             }
         });
-        for _ in 0..20 {
+        for _ in 0..100 {
             if *state_rx.borrow() == AudioState::PlayingTts {
                 break;
             }
@@ -3479,7 +3632,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn actor_stream_prebuffers_250ms_and_conditions_output_to_hardware_format() {
+    async fn actor_stream_conditions_immediately_without_double_prebuffer_or_double_fade() {
         assert_eq!(STREAM_PREBUFFER_MS, 250);
         let cfg = AudioConfig {
             echo_cooldown_ms: 40,
@@ -3510,31 +3663,10 @@ mod tests {
                 .await
         });
 
-        // Chunk 1: 160 ms @ 16 kHz (2560 samples < 250 ms threshold) must stay buffered.
+        // Chunk 1: 160 ms @ 16 kHz -> conditions & emits directly (single prebuffer lives in RingBufPlaybackSource).
         pcm_tx
             .send(PcmChunk {
-                samples: vec![2000_i16; 2_560],
-                sample_rate_hz: 16_000,
-                is_final: false,
-            })
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(45)).await;
-        assert_eq!(
-            sim_out.appended_count(),
-            0,
-            "160 ms chunk should be held until >= 250 ms is buffered"
-        );
-        assert_eq!(
-            *state_rx.borrow(),
-            AudioState::PlayingTts,
-            "Echo Guard must stay in PlayingTts while pre-buffering"
-        );
-
-        // Chunk 2: +100 ms @ 16 kHz (total 260 ms >= 250 ms) flushes conditioned 48 kHz stereo at 1.0x.
-        pcm_tx
-            .send(PcmChunk {
-                samples: vec![2000_i16; 1_600],
+                samples: vec![4000_i16; 2_560],
                 sample_rate_hz: 16_000,
                 is_final: false,
             })
@@ -3546,15 +3678,31 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(sim_out.appended_count() >= 1);
+        assert!(
+            sim_out.appended_count() >= 1,
+            "Chunk 1 should stream immediately into conditioner/ring without double prebuffer hold"
+        );
+        assert_eq!(
+            *state_rx.borrow(),
+            AudioState::PlayingTts,
+            "Echo Guard must stay in PlayingTts while streaming"
+        );
         assert_eq!(sim_out.appended_meta()[0].1, 48_000);
         assert_eq!(sim_out.appended_meta()[0].2, 1.0);
         assert_eq!(sim_out.appended_channels()[0], 2);
 
-        // Final chunk: +40 ms @ 16 kHz -> flushes remaining tail cleanly and completes playback.
+        // Chunk 2 + Final chunk: +140 ms @ 16 kHz -> flushes remaining tail cleanly and completes playback.
         pcm_tx
             .send(PcmChunk {
-                samples: vec![2000_i16; 640],
+                samples: vec![4000_i16; 1_600],
+                sample_rate_hz: 16_000,
+                is_final: false,
+            })
+            .await
+            .unwrap();
+        pcm_tx
+            .send(PcmChunk {
+                samples: vec![4000_i16; 640],
                 sample_rate_hz: 16_000,
                 is_final: true,
             })
@@ -3568,6 +3716,15 @@ mod tests {
             assert_eq!(speed, 1.0);
         }
 
+        // Verify boundary fade applied once: first sample ~ 0.0, last sample ~ 0.0.
+        let appended = {
+            let st = sim_out.state.lock().expect("sim lock");
+            st.appended_samples.clone()
+        };
+        assert!(appended.first().unwrap()[0].abs() < 1e-6);
+        let tail = appended.last().unwrap();
+        assert!(tail[tail.len() - 1].abs() < 1e-6);
+
         // Wait for Echo Guard cooldown -> Idle, then verify replay uses full 300 ms clip.
         tokio::time::sleep(Duration::from_millis(70)).await;
         assert_eq!(*state_rx.borrow(), AudioState::Idle);
@@ -3577,6 +3734,61 @@ mod tests {
         assert_eq!(last_meta, (28_800, 48_000, 1.0));
 
         handle.shutdown();
+    }
+
+    #[test]
+    fn ringbuf_enforces_stereo_frame_alignment_on_partial_capacity_and_underrun() {
+        // 1. Odd scalar capacity in HeapRb must never cause RingBufPlaybackWriter to write a half-frame.
+        let rb = HeapRb::<f32>::new(5); // 2 stereo frames + 1 odd slot
+        let (prod, cons) = rb.split();
+        let finished = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let underruns = Arc::new(AtomicU64::new(0));
+        let mut writer = RingBufPlaybackWriter {
+            prod,
+            channels: 2,
+            pending: VecDeque::new(),
+            finished: Arc::clone(&finished),
+            stopped: Arc::clone(&stopped),
+            underruns: Arc::clone(&underruns),
+        };
+        let mut source = RingBufPlaybackSource {
+            cons,
+            sample_rate_hz: NonZero::new(48_000).unwrap(),
+            channels: NonZero::new(2).unwrap(),
+            prebuffer_samples: 0,
+            prebuffered: true,
+            finished,
+            stopped,
+            underruns,
+            channel_phase: 0,
+            frame_buf: vec![0.0_f32; 2],
+        };
+
+        // Push 3 distinct stereo frames: L > 0, R < 0.
+        writer.push_interleaved(&[0.2, -0.2, 0.4, -0.4, 0.6, -0.6]);
+        // Only 2 whole frames (4 samples) fit in 5-slot ring; 3rd frame stays queued in pending.
+        assert_eq!(writer.pending.len(), 2);
+
+        // Drain first 2 stereo frames (L positive, R negative) and verify channel identity.
+        assert_eq!(source.next(), Some(0.2));
+        assert_eq!(source.next(), Some(-0.2));
+        assert_eq!(source.next(), Some(0.4));
+        assert_eq!(source.next(), Some(-0.4));
+
+        // 2. Pop Left half of an underrun frame, flush 3rd frame, verify underrun stays frame-aligned!
+        // Since ring is now empty, calling next() once starts a zero-filled underrun stereo frame.
+        assert_eq!(source.next(), Some(0.0)); // Underrun L
+        assert_eq!(writer.underruns(), 1);
+        // Producer pushes 3rd frame mid-stereo-frame:
+        assert_eq!(writer.flush_pending(), 0);
+        // Source MUST finish the zero-filled R sample before popping the queued [0.6, -0.6] frame!
+        assert_eq!(source.next(), Some(0.0)); // Underrun R (no L/R swap!)
+        assert_eq!(source.next(), Some(0.6)); // Clean L
+        assert_eq!(source.next(), Some(-0.6)); // Clean R
+
+        writer.mark_finished();
+        assert_eq!(source.next(), None);
     }
 
     #[test]
@@ -3736,7 +3948,7 @@ mod tests {
             })
             .await
             .unwrap();
-        for _ in 0..20 {
+        for _ in 0..100 {
             if *state_rx.borrow() == AudioState::PlayingTts {
                 break;
             }
@@ -3808,6 +4020,80 @@ mod tests {
         handle.cancel_capture().await.unwrap();
         assert_eq!(cap2_task.await.unwrap(), Err(AudioError::Cancelled));
 
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn push_to_talk_aborts_tts_immediately_and_finishes_on_release() {
+        let cfg = AudioConfig::default();
+        let sim_out = SimulatedOutputHandle::new();
+        let rb = HeapRb::<f32>::new(32_000);
+        let (mut prod, cons) = rb.split();
+
+        let handle = AudioHandle::spawn_with_backend(
+            &cfg,
+            Some(Box::new(AlwaysSilenceVad)),
+            1024 * 1024,
+            BackendMode::Simulated {
+                input_cons: Some(cons),
+                input_rate_hz: 16_000,
+                input_channels: 1,
+                output: Some(sim_out.clone()),
+            },
+        );
+
+        let state_rx = handle.subscribe_state();
+        let (pcm_tx, pcm_rx) = mpsc::channel(4);
+        let play_handle = handle.clone();
+        let play_task =
+            tokio::spawn(async move { play_handle.play_pcm_stream(pcm_rx, None).await });
+        pcm_tx
+            .send(PcmChunk {
+                samples: vec![3000_i16; 32_000],
+                sample_rate_hz: 16_000,
+                is_final: false,
+            })
+            .await
+            .unwrap();
+        for _ in 0..40 {
+            if *state_rx.borrow() == AudioState::PlayingTts {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(*state_rx.borrow(), AudioState::PlayingTts);
+
+        let ptt_handle = handle.clone();
+        let ptt_task = tokio::spawn(async move {
+            ptt_handle
+                .start_capture(CaptureMode::PushToTalk {
+                    max_duration_ms: 30_000,
+                })
+                .await
+        });
+
+        assert_eq!(play_task.await.unwrap(), Err(AudioError::Cancelled));
+        assert!(sim_out.cleared_count() >= 1);
+        for _ in 0..40 {
+            if *state_rx.borrow() == AudioState::Listening {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(*state_rx.borrow(), AudioState::Listening);
+
+        let audio = vec![0.15_f32; 2200];
+        let _ = prod.push_slice(&audio);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        handle.finish_capture().await.unwrap();
+        let captured = ptt_task.await.unwrap().expect("ptt should capture");
+        assert!(
+            captured.samples_16k.len() >= 1024,
+            "expected continuous 16k samples across PushToTalk release, got {}",
+            captured.samples_16k.len()
+        );
+        assert_eq!(*state_rx.borrow(), AudioState::Idle);
         handle.shutdown();
     }
 }

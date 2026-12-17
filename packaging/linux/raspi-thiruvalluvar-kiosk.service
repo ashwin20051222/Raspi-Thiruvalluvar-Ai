@@ -8,7 +8,7 @@ Wants=sound.target
 Type=simple
 User=pi
 Group=pi
-SupplementaryGroups=audio video input render
+SupplementaryGroups=audio video input render gpio
 PAMName=login
 TTYPath=/dev/tty1
 StandardInput=tty-force
@@ -32,8 +32,8 @@ Restart=always
 RestartSec=2
 TimeoutStopSec=5
 
-MemoryHigh=700M
-MemoryMax=850M
+MemoryHigh=2800M
+MemoryMax=3400M
 
 [Install]
 WantedBy=graphical.target

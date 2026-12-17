@@ -1,6 +1,6 @@
 # Maintainer: Raspi Thiruvalluvar Contributors <https://github.com/ashwin20051222/Raspi-Thiruvalluvar-Ai>
 pkgname=raspi-thiruvalluvar
-pkgver=0.1.0
+pkgver=1.0.0
 pkgrel=1
 pkgdesc="Raspi Thiruvalluvar — 100% offline bilingual Tamil & English Thirukkural companion with voice interaction"
 arch=('x86_64' 'aarch64')
@@ -97,9 +97,32 @@ package() {
         && [[ -d "${src_root}/models" ]] \
         && [[ -n "$(find "${src_root}/models" -type f -print -quit 2>/dev/null)" ]]; then
         install -dm755 "${pkgdir}/usr/share/raspi-thiruvalluvar/models"
-        cp -a "${src_root}/models/." "${pkgdir}/usr/share/raspi-thiruvalluvar/models/"
+        local mitem
+        for mitem in manifest.json llm stt_en stt_ta tts vad embeddings reranker; do
+            if [[ -e "${src_root}/models/${mitem}" ]]; then
+                cp -aL "${src_root}/models/${mitem}" "${pkgdir}/usr/share/raspi-thiruvalluvar/models/"
+            fi
+        done
         find "${pkgdir}/usr/share/raspi-thiruvalluvar/models" -type d -exec chmod 0755 {} +
         find "${pkgdir}/usr/share/raspi-thiruvalluvar/models" -type f -exec chmod 0644 {} +
+
+        local target_arch llama_bin_dir
+        target_arch="${CARCH:-$(uname -m)}"
+        if [[ -n "${KURAL_LLAMA_BIN_DIR:-}" ]]; then
+            llama_bin_dir="${KURAL_LLAMA_BIN_DIR}"
+        elif [[ -x "${src_root}/models/bin/${target_arch}/llama-server" ]]; then
+            llama_bin_dir="${src_root}/models/bin/${target_arch}"
+        elif [[ "${target_arch}" == "aarch64" ]] && [[ -x "${src_root}/models/bin/arm64/llama-server" ]]; then
+            llama_bin_dir="${src_root}/models/bin/arm64"
+        else
+            llama_bin_dir="${src_root}/models/bin/${target_arch}"
+        fi
+        if [[ -x "${llama_bin_dir}/llama-server" ]]; then
+            install -dm755 "${pkgdir}/usr/share/raspi-thiruvalluvar/bin"
+            cp -a "${llama_bin_dir}/." "${pkgdir}/usr/share/raspi-thiruvalluvar/bin/"
+            find "${pkgdir}/usr/share/raspi-thiruvalluvar/bin" -type f -exec chmod 0755 {} +
+        fi
+        chown -R 0:0 "${pkgdir}/usr/share/raspi-thiruvalluvar"
     fi
 
     # Defensive Phase 5 isolation guard: shipping packages must remain 100% Pure Rust

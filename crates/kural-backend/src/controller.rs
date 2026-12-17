@@ -29,6 +29,7 @@ use kural_voice_cmd::{
     is_likely_question, parse_quiz_choice, resolve_start_spoken_language,
     validate_voice_transcript,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
@@ -45,6 +46,10 @@ const TEXT_SEARCH_LIMIT: usize = 24;
 
 enum ControllerMsg {
     Command(BackendCommand),
+    PttStart,
+    PttFinish {
+        discard: bool,
+    },
     SimulateStartVoice {
         pcm_16k: Vec<f32>,
         primary_transcript: Option<String>,
@@ -66,6 +71,52 @@ struct BilingualMsg {
 enum LlmTurnKind {
     Voice { session_id: u64, nav_epoch: u64 },
     Text { ai_epoch: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceCaptureOwner {
+    UiButton,
+    GpioPtt,
+}
+
+struct VoiceTaskGuard {
+    internal_tx: mpsc::Sender<InternalMsg>,
+    session_id: u64,
+    nav_epoch: u64,
+    cancel: CancellationToken,
+    disarmed: bool,
+}
+
+impl VoiceTaskGuard {
+    fn new(
+        internal_tx: &mpsc::Sender<InternalMsg>,
+        session_id: u64,
+        nav_epoch: u64,
+        cancel: &CancellationToken,
+    ) -> Self {
+        Self {
+            internal_tx: internal_tx.clone(),
+            session_id,
+            nav_epoch,
+            cancel: cancel.clone(),
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for VoiceTaskGuard {
+    fn drop(&mut self) {
+        if !self.disarmed && !self.cancel.is_cancelled() {
+            let _ = self.internal_tx.try_send(InternalMsg::VoiceTaskEnded {
+                session_id: self.session_id,
+                nav_epoch: self.nav_epoch,
+            });
+        }
+    }
 }
 
 struct LlmTurnLaunch {
@@ -229,6 +280,10 @@ enum InternalMsg {
         captured_user_16k: Option<Arc<[f32]>>,
         transcript: Result<String, BilingualMsg>,
         caps: Option<SpeechCapabilities>,
+    },
+    VoiceTaskEnded {
+        session_id: u64,
+        nav_epoch: u64,
     },
     VoiceAiDone {
         session_id: u64,
@@ -455,8 +510,14 @@ impl BackendHandle {
             let _ = boot_audio.set_muted(boot_muted).await;
         });
 
-        let gpio_enabled = config.audio.gpio_button_enabled;
-        let gpio_pin = config.audio.gpio_button_pin;
+        let gpio_cfg = crate::gpio_button::GpioButtonConfig {
+            enabled: config.audio.gpio_button_enabled,
+            pin: config.audio.gpio_button_pin,
+            debounce_ms: config.audio.gpio_debounce_ms,
+            min_hold_ms: config.audio.gpio_min_hold_ms,
+            max_hold_secs: config.audio.gpio_max_hold_secs,
+        };
+        let mic_busy_for_ptt = Arc::new(AtomicBool::new(false));
         let trace_sink = if config.telemetry.trace_enabled {
             match TraceSinkHandle::spawn(
                 config.resolved_trace_path(),
@@ -490,6 +551,7 @@ impl BackendHandle {
             pool,
             speech_caps.tts_model_fingerprint,
             trace_sink,
+            Arc::clone(&mic_busy_for_ptt),
         );
 
         rt.spawn(async move {
@@ -498,18 +560,24 @@ impl BackendHandle {
         });
 
         let btn_cmd_tx = cmd_tx.clone();
-        let btn_state_rx = audio.subscribe_state();
         let gpio_button = crate::gpio_button::spawn_listener(
-            gpio_enabled,
-            gpio_pin,
+            gpio_cfg,
             move |cmd| {
-                if let Err(mpsc::error::TrySendError::Full(msg)) =
-                    btn_cmd_tx.try_send(ControllerMsg::Command(cmd))
-                {
-                    let _ = btn_cmd_tx.blocking_send(msg);
+                let msg = match cmd {
+                    crate::gpio_button::PttCommand::StartCapture => ControllerMsg::PttStart,
+                    crate::gpio_button::PttCommand::FinishCapture { .. }
+                    | crate::gpio_button::PttCommand::MaxHoldReached { .. } => {
+                        ControllerMsg::PttFinish { discard: false }
+                    }
+                    crate::gpio_button::PttCommand::DiscardShortTap { .. } => {
+                        ControllerMsg::PttFinish { discard: true }
+                    }
+                };
+                if let Err(mpsc::error::TrySendError::Full(queued)) = btn_cmd_tx.try_send(msg) {
+                    let _ = btn_cmd_tx.blocking_send(queued);
                 }
             },
-            move || *btn_state_rx.borrow(),
+            move || mic_busy_for_ptt.load(Ordering::Acquire),
         );
 
         Ok(Self {
@@ -689,6 +757,8 @@ struct BackendController {
     pending_loop_rearm: Option<u64>,
     consecutive_silence_timeouts: u8,
     active_voice_task: Option<(JoinHandle<()>, CancellationToken)>,
+    active_voice_owner: Option<VoiceCaptureOwner>,
+    mic_busy_for_ptt: Arc<AtomicBool>,
     active_tts_task: Option<(JoinHandle<()>, CancellationToken)>,
     listening_entered_at: Option<Instant>,
     prefs_dirty_deadline: Option<tokio::time::Instant>,
@@ -724,6 +794,7 @@ impl BackendController {
         pool: Vec<u16>,
         active_tts_model_fingerprint: u64,
         trace_sink: TraceSinkHandle,
+        mic_busy_for_ptt: Arc<AtomicBool>,
     ) -> Self {
         let (internal_tx, internal_rx) = mpsc::channel(INTERNAL_QUEUE_CAP);
         Self {
@@ -752,6 +823,8 @@ impl BackendController {
             pending_loop_rearm: None,
             consecutive_silence_timeouts: 0,
             active_voice_task: None,
+            active_voice_owner: None,
+            mic_busy_for_ptt,
             active_tts_task: None,
             listening_entered_at: None,
             prefs_dirty_deadline: None,
@@ -783,6 +856,12 @@ impl BackendController {
                     match maybe_msg {
                         Some(ControllerMsg::Command(cmd)) => {
                             self.handle_command(cmd);
+                        }
+                        Some(ControllerMsg::PttStart) => {
+                            self.handle_ptt_start();
+                        }
+                        Some(ControllerMsg::PttFinish { discard }) => {
+                            self.handle_ptt_finish(discard);
                         }
                         Some(ControllerMsg::SimulateStartVoice {
                             pcm_16k,
@@ -851,6 +930,7 @@ impl BackendController {
                                 self.state.playback_status = AudioPlaybackStatus::Playing;
                             }
                             self.state.system_health.audio_ok = self.audio.is_healthy();
+                            self.sync_mic_busy();
                             self.publish_snapshot();
                             if new_state == AudioState::Idle
                                 && let Some(expected_tts_epoch) = self.pending_loop_rearm.take()
@@ -1232,6 +1312,8 @@ impl BackendController {
                     return;
                 }
                 self.active_voice_task = None;
+                self.active_voice_owner = None;
+                self.sync_mic_busy();
                 match transcript {
                     Ok(raw) => self.route_recognized_voice(
                         raw,
@@ -1271,6 +1353,16 @@ impl BackendController {
                             message_en: err_msg.en,
                         });
                     }
+                }
+            }
+            InternalMsg::VoiceTaskEnded {
+                session_id,
+                nav_epoch,
+            } => {
+                if session_id == self.voice_session_id && nav_epoch == self.nav_epoch {
+                    self.active_voice_task = None;
+                    self.active_voice_owner = None;
+                    self.sync_mic_busy();
                 }
             }
             InternalMsg::VoiceAiDone {
@@ -1532,7 +1624,57 @@ impl BackendController {
             token.cancel();
             handle.abort();
         }
+        self.active_voice_owner = None;
+        self.sync_mic_busy();
         self.audio.cancel_capture_nowait();
+    }
+
+    fn sync_mic_busy(&self) {
+        let busy = self.active_voice_task.is_some()
+            || matches!(
+                self.state.audio_state,
+                AudioState::Listening | AudioState::CapturingSpeech | AudioState::Processing
+            );
+        self.mic_busy_for_ptt.store(busy, Ordering::Release);
+    }
+
+    fn handle_ptt_start(&mut self) {
+        if self.active_voice_task.is_some()
+            || matches!(
+                self.state.audio_state,
+                AudioState::Listening | AudioState::CapturingSpeech | AudioState::Processing
+            )
+        {
+            tracing::debug!(
+                owner = ?self.active_voice_owner,
+                audio_state = ?self.state.audio_state,
+                "Ignoring GPIO push-to-talk press while Input Way #1 or voice task is active"
+            );
+            self.sync_mic_busy();
+            return;
+        }
+        self.cancel_active_tts();
+        self.disarm_voice_loop();
+        let max_duration_ms =
+            (self.config.audio.gpio_max_hold_secs.clamp(1, 300) as u32).saturating_mul(1000);
+        let mode = CaptureMode::PushToTalk { max_duration_ms };
+        if self.state.screen == AppScreen::Start {
+            self.start_voice_age_detect_with_mode(false, mode, VoiceCaptureOwner::GpioPtt);
+        } else {
+            self.start_voice_command_with_mode(mode, VoiceCaptureOwner::GpioPtt);
+        }
+    }
+
+    fn handle_ptt_finish(&mut self, discard: bool) {
+        if self.active_voice_owner != Some(VoiceCaptureOwner::GpioPtt) {
+            return;
+        }
+        if discard {
+            self.cancel_active_capture();
+            self.publish_snapshot();
+            return;
+        }
+        self.audio.finish_capture_nowait();
     }
 
     fn cancel_active_tts(&mut self) {
@@ -1699,6 +1841,20 @@ impl BackendController {
     }
 
     fn start_voice_age_detect(&mut self, auto_triggered: bool) {
+        let max_duration_ms = self.config.audio.max_command_duration_ms;
+        self.start_voice_age_detect_with_mode(
+            auto_triggered,
+            CaptureMode::VadCommand { max_duration_ms },
+            VoiceCaptureOwner::UiButton,
+        );
+    }
+
+    fn start_voice_age_detect_with_mode(
+        &mut self,
+        auto_triggered: bool,
+        capture_mode: CaptureMode,
+        owner: VoiceCaptureOwner,
+    ) {
         self.cancel_active_tts();
         self.cancel_active_capture();
         self.nav_epoch = self.nav_epoch.wrapping_add(1);
@@ -1706,10 +1862,9 @@ impl BackendController {
         let nav_epoch = self.nav_epoch;
         let lang = self.state.prefs.lang;
 
-        let audio = self.audio.clone();
+        let capture_fut = self.audio.start_capture_queued(capture_mode);
         let clf = self.age_classifier.clone();
         let age_ai_cfg = self.config.age_ai.clone();
-        let max_duration_ms = self.config.audio.max_command_duration_ms;
         let inference_timeout = Duration::from_millis(self.config.ai.inference_timeout_ms);
         let ai_worker = self.ai_worker.clone();
         let internal_tx = self.internal_tx.clone();
@@ -1717,16 +1872,16 @@ impl BackendController {
         let task_cancel = cancel.clone();
 
         let handle = tokio::spawn(async move {
-            let captured = match audio
-                .start_capture(CaptureMode::VadCommand { max_duration_ms })
-                .await
-            {
+            let mut task_guard =
+                VoiceTaskGuard::new(&internal_tx, session_id, nav_epoch, &task_cancel);
+            let captured = match capture_fut.await {
                 Ok(c) => c,
                 Err(AudioError::Cancelled | AudioError::CaptureInProgress) => return,
                 Err(AudioError::Timeout) => {
                     if task_cancel.is_cancelled() {
                         return;
                     }
+                    task_guard.disarm();
                     let _ = internal_tx
                         .send(InternalMsg::StartVoiceAutoRouteDone {
                             session_id,
@@ -1746,6 +1901,7 @@ impl BackendController {
                     if auto_triggered || task_cancel.is_cancelled() {
                         return;
                     }
+                    task_guard.disarm();
                     let _ = internal_tx
                         .send(InternalMsg::StartVoiceAutoRouteDone {
                             session_id,
@@ -1766,6 +1922,7 @@ impl BackendController {
                     if auto_triggered || task_cancel.is_cancelled() {
                         return;
                     }
+                    task_guard.disarm();
                     let _ = internal_tx
                         .send(InternalMsg::StartVoiceAutoRouteDone {
                             session_id,
@@ -1927,6 +2084,7 @@ impl BackendController {
             if task_cancel.is_cancelled() {
                 return;
             }
+            task_guard.disarm();
             let _ = internal_tx
                 .send(InternalMsg::StartVoiceAutoRouteDone {
                     session_id,
@@ -1943,6 +2101,8 @@ impl BackendController {
         });
 
         self.active_voice_task = Some((handle, cancel));
+        self.active_voice_owner = Some(owner);
+        self.sync_mic_busy();
     }
 
     fn apply_auto_detected_language(&mut self, target_lang: kural_core::Language) {
@@ -2009,16 +2169,18 @@ impl BackendController {
     }
 
     fn handle_start_voice_auto_route_done(&mut self, data: StartVoiceAutoRouteData) {
-        if data.session_id != self.voice_session_id
-            || data.nav_epoch != self.nav_epoch
-            || self.state.screen != AppScreen::Start
-        {
+        if data.session_id != self.voice_session_id || data.nav_epoch != self.nav_epoch {
+            return;
+        }
+        self.active_voice_task = None;
+        self.active_voice_owner = None;
+        self.sync_mic_busy();
+        if self.state.screen != AppScreen::Start {
             return;
         }
         if let Some(c) = data.caps {
             self.apply_speech_caps(c);
         }
-        self.active_voice_task = None;
 
         let resolved_lang = data.detected_language.unwrap_or_else(|| {
             data.transcript
@@ -2118,6 +2280,18 @@ impl BackendController {
     }
 
     fn start_voice_command(&mut self) {
+        let max_duration_ms = self.config.audio.max_command_duration_ms;
+        self.start_voice_command_with_mode(
+            CaptureMode::VadCommand { max_duration_ms },
+            VoiceCaptureOwner::UiButton,
+        );
+    }
+
+    fn start_voice_command_with_mode(
+        &mut self,
+        capture_mode: CaptureMode,
+        owner: VoiceCaptureOwner,
+    ) {
         self.cancel_active_tts();
         self.cancel_active_capture();
         self.nav_epoch = self.nav_epoch.wrapping_add(1);
@@ -2133,23 +2307,23 @@ impl BackendController {
             muted: self.state.prefs.muted,
         };
 
+        let capture_fut = self.audio.start_capture_queued(capture_mode);
         let audio = self.audio.clone();
-        let max_duration_ms = self.config.audio.max_command_duration_ms;
         let internal_tx = self.internal_tx.clone();
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
         let ai_worker = self.ai_worker.clone();
 
         let handle = tokio::spawn(async move {
-            let captured = match audio
-                .start_capture(CaptureMode::VadCommand { max_duration_ms })
-                .await
-            {
+            let mut task_guard =
+                VoiceTaskGuard::new(&internal_tx, session_id, nav_epoch, &task_cancel);
+            let captured = match capture_fut.await {
                 Ok(c) => c,
-                Err(AudioError::Cancelled) => return,
+                Err(AudioError::Cancelled | AudioError::CaptureInProgress) => return,
                 Err(AudioError::Timeout) => {
                     let retry = retry_copy(RetryReason::TooShort);
                     let _ = audio.play_earcon(EarconKind::RetryTone).await;
+                    task_guard.disarm();
                     let _ = internal_tx
                         .send(InternalMsg::VoiceCmdTranscribed {
                             session_id,
@@ -2168,6 +2342,7 @@ impl BackendController {
                 }
                 Err(AudioError::DeviceUnavailable(_)) => {
                     let retry = retry_copy(RetryReason::HardwareUnavailable);
+                    task_guard.disarm();
                     let _ = internal_tx
                         .send(InternalMsg::VoiceCmdTranscribed {
                             session_id,
@@ -2185,6 +2360,7 @@ impl BackendController {
                     return;
                 }
                 Err(e) => {
+                    task_guard.disarm();
                     let _ = internal_tx
                         .send(InternalMsg::VoiceCmdTranscribed {
                             session_id,
@@ -2239,6 +2415,7 @@ impl BackendController {
                     } else {
                         txt
                     };
+                    task_guard.disarm();
                     let _ = internal_tx
                         .send(InternalMsg::VoiceCmdTranscribed {
                             session_id,
@@ -2252,6 +2429,7 @@ impl BackendController {
                         .await;
                 }
                 Err(AiError::Timeout { timeout_ms, .. }) => {
+                    task_guard.disarm();
                     let _ = internal_tx
                         .send(InternalMsg::VoiceCmdTranscribed {
                             session_id,
@@ -2265,6 +2443,7 @@ impl BackendController {
                         .await;
                 }
                 Err(err) => {
+                    task_guard.disarm();
                     let _ = internal_tx
                         .send(InternalMsg::VoiceCmdTranscribed {
                             session_id,
@@ -2284,6 +2463,8 @@ impl BackendController {
         });
 
         self.active_voice_task = Some((handle, cancel));
+        self.active_voice_owner = Some(owner);
+        self.sync_mic_busy();
     }
 
     fn route_recognized_voice(
@@ -4380,6 +4561,7 @@ mod tests {
             pool,
             speech_caps.tts_model_fingerprint,
             TraceSinkHandle::noop(),
+            Arc::new(AtomicBool::new(false)),
         );
         (ctrl, snapshot_rx, event_rx, audio, ai_worker)
     }
@@ -5829,5 +6011,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn ptt_respects_input_way_1_ownership_and_short_tap_discards_silently() {
+        let dir = TempDir::new().unwrap();
+        let cfg = test_config(&dir);
+        let (mut ctrl, _snap_rx, mut events, audio, ai) = spawn_test_controller(&cfg);
+
+        // Input Way #1 starts a voice command on Kids screen; PTT press/release must not disturb it.
+        ctrl.handle_command(BackendCommand::SelectAge(AgeGroup::Kids));
+        ctrl.handle_command(BackendCommand::StartVoiceCommand);
+        assert_eq!(ctrl.active_voice_owner, Some(VoiceCaptureOwner::UiButton));
+        assert!(ctrl.mic_busy_for_ptt.load(Ordering::Acquire));
+
+        let session_before = ctrl.voice_session_id;
+        ctrl.handle_ptt_start();
+        assert_eq!(ctrl.active_voice_owner, Some(VoiceCaptureOwner::UiButton));
+        assert_eq!(ctrl.voice_session_id, session_before);
+
+        ctrl.handle_ptt_finish(true);
+        assert_eq!(ctrl.active_voice_owner, Some(VoiceCaptureOwner::UiButton));
+        assert!(ctrl.active_voice_task.is_some());
+
+        ctrl.cancel_active_capture();
+        assert_eq!(ctrl.active_voice_owner, None);
+        assert!(!ctrl.mic_busy_for_ptt.load(Ordering::Acquire));
+
+        // Now PTT owns the mic: short tap discard cancels cleanly with zero error toast.
+        while events.try_recv().is_ok() {}
+        ctrl.handle_ptt_start();
+        assert_eq!(ctrl.active_voice_owner, Some(VoiceCaptureOwner::GpioPtt));
+        assert!(ctrl.mic_busy_for_ptt.load(Ordering::Acquire));
+
+        ctrl.handle_ptt_finish(true);
+        assert_eq!(ctrl.active_voice_owner, None);
+        assert!(!ctrl.mic_busy_for_ptt.load(Ordering::Acquire));
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, UiTransientEvent::ErrorToast { .. }),
+                "short tap discard must be silent, got {ev:?}"
+            );
+        }
+
+        // Immediate PTT start -> finish(false) without yielding must preserve FIFO order and
+        // never leave mic_busy_for_ptt wedged when headless audio fails with DeviceUnavailable.
+        ctrl.handle_ptt_start();
+        assert_eq!(ctrl.active_voice_owner, Some(VoiceCaptureOwner::GpioPtt));
+        assert!(ctrl.mic_busy_for_ptt.load(Ordering::Acquire));
+        ctrl.handle_ptt_finish(false);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(msg) = ctrl.internal_rx.recv().await {
+                ctrl.handle_internal(msg);
+                if ctrl.active_voice_owner.is_none() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("audio actor should complete queued capture promptly");
+        assert_eq!(ctrl.active_voice_owner, None);
+        assert!(!ctrl.mic_busy_for_ptt.load(Ordering::Acquire));
+
+        audio.shutdown();
+        ai.shutdown();
     }
 }

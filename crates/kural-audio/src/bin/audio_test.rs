@@ -1,8 +1,11 @@
 use clap::Parser;
-use kural_audio::{AudioDeviceInfo, AudioError, AudioHandle, EarconKind, list_audio_devices};
+use kural_audio::{
+    AudioDeviceInfo, AudioError, AudioHandle, EarconKind, condition_output_pcm, list_audio_devices,
+};
 use kural_core::{AppConfig, AudioState, CaptureMode};
+use std::fs;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -39,6 +42,10 @@ struct Cli {
     /// Skip earcons and captured clip speaker echo playback
     #[arg(long)]
     no_playback: bool,
+
+    /// Condition & resample an input WAV to 48 kHz stereo PCM (`<IN_WAV> <OUT_WAV>`) and exit
+    #[arg(long, num_args = 2, value_names = ["IN_WAV", "OUT_WAV"])]
+    condition_wav: Option<Vec<PathBuf>>,
 }
 
 struct ThreadWaker(Thread);
@@ -69,6 +76,9 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     if cli.list {
         return run_list();
+    }
+    if let Some(paths) = cli.condition_wav.as_deref() {
+        return run_condition_wav(&paths[0], &paths[1]);
     }
 
     match run_diagnostics(&cli) {
@@ -259,6 +269,130 @@ fn wait_for_idle(handle: &AudioHandle, timeout: Duration) -> Result<(), Diagnost
 
 fn rms_to_dbfs(rms: f32) -> f32 {
     20.0 * rms.max(1e-7).log10()
+}
+
+struct ConditionWavStats {
+    in_sr: u32,
+    in_frames: usize,
+    out_frames: usize,
+    min_s: f32,
+    max_s: f32,
+    rms: f32,
+    clipped: usize,
+}
+
+fn run_condition_wav(in_path: &Path, out_path: &Path) -> ExitCode {
+    match condition_wav_file(in_path, out_path) {
+        Ok(stats) => {
+            println!(
+                "Conditioned {} ({} Hz, {} frames) -> {} (48000 Hz stereo, {} frames) min={:+.4} max={:+.4} rms={:.4} clipped={}",
+                in_path.display(),
+                stats.in_sr,
+                stats.in_frames,
+                out_path.display(),
+                stats.out_frames,
+                stats.min_s,
+                stats.max_s,
+                stats.rms,
+                stats.clipped
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("condition-wav error: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn condition_wav_file(in_path: &Path, out_path: &Path) -> Result<ConditionWavStats, String> {
+    let wav = fs::read(in_path).map_err(|e| format!("reading '{}': {e}", in_path.display()))?;
+    if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return Err("expected RIFF/WAVE PCM input".to_string());
+    }
+    let mut off = 12usize;
+    let mut sr = 0u32;
+    let mut ch = 1u16;
+    let mut pcm_bytes: Option<&[u8]> = None;
+    while off + 8 <= wav.len() {
+        let id = &wav[off..off + 4];
+        let sz =
+            u32::from_le_bytes([wav[off + 4], wav[off + 5], wav[off + 6], wav[off + 7]]) as usize;
+        off += 8;
+        let end = off.saturating_add(sz).min(wav.len());
+        if id == b"fmt " && end - off >= 16 {
+            ch = u16::from_le_bytes([wav[off + 2], wav[off + 3]]).max(1);
+            sr = u32::from_le_bytes([wav[off + 4], wav[off + 5], wav[off + 6], wav[off + 7]]);
+        } else if id == b"data" {
+            pcm_bytes = Some(&wav[off..end]);
+            break;
+        }
+        off = end + (sz & 1);
+    }
+    let data = pcm_bytes.ok_or_else(|| "missing WAV data chunk".to_string())?;
+    if sr == 0 {
+        return Err("invalid WAV sample rate 0".to_string());
+    }
+    let frame_bytes = usize::from(ch) * 2;
+    let usable = (data.len() / frame_bytes) * frame_bytes;
+    let mono: Vec<f32> = data[..usable]
+        .chunks_exact(frame_bytes)
+        .map(|f| {
+            let sum: f32 = f
+                .chunks_exact(2)
+                .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0)
+                .sum();
+            sum / f32::from(ch)
+        })
+        .collect();
+
+    let conditioned = condition_output_pcm(&mono, sr, 48_000, 2).map_err(|e| e.to_string())?;
+    let mut min_s = 0.0_f32;
+    let mut max_s = 0.0_f32;
+    let mut sum_sq = 0.0_f64;
+    let mut clipped = 0_usize;
+    for &s in &conditioned {
+        min_s = min_s.min(s);
+        max_s = max_s.max(s);
+        sum_sq += f64::from(s) * f64::from(s);
+        if s.abs() >= 0.99 {
+            clipped += 1;
+        }
+    }
+    let rms = if conditioned.is_empty() {
+        0.0
+    } else {
+        (sum_sq / (conditioned.len() as f64)).sqrt() as f32
+    };
+
+    let pcm_out = f32_to_i16_pcm(&conditioned);
+    let data_len = u32::try_from(pcm_out.len() * 2).unwrap_or(u32::MAX);
+    let mut out_wav = Vec::with_capacity(44 + pcm_out.len() * 2);
+    out_wav.extend_from_slice(b"RIFF");
+    out_wav.extend_from_slice(&data_len.saturating_add(36).to_le_bytes());
+    out_wav.extend_from_slice(b"WAVEfmt ");
+    out_wav.extend_from_slice(&16_u32.to_le_bytes());
+    out_wav.extend_from_slice(&1_u16.to_le_bytes());
+    out_wav.extend_from_slice(&2_u16.to_le_bytes());
+    out_wav.extend_from_slice(&48_000_u32.to_le_bytes());
+    out_wav.extend_from_slice(&(48_000_u32 * 4).to_le_bytes());
+    out_wav.extend_from_slice(&4_u16.to_le_bytes());
+    out_wav.extend_from_slice(&16_u16.to_le_bytes());
+    out_wav.extend_from_slice(b"data");
+    out_wav.extend_from_slice(&data_len.to_le_bytes());
+    for s in pcm_out {
+        out_wav.extend_from_slice(&s.to_le_bytes());
+    }
+    fs::write(out_path, &out_wav).map_err(|e| format!("writing '{}': {e}", out_path.display()))?;
+    Ok(ConditionWavStats {
+        in_sr: sr,
+        in_frames: mono.len(),
+        out_frames: conditioned.len() / 2,
+        min_s,
+        max_s,
+        rms,
+        clipped,
+    })
 }
 
 fn f32_to_i16_pcm(samples: &[f32]) -> Vec<i16> {

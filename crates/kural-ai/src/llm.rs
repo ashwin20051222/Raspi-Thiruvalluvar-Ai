@@ -65,6 +65,15 @@ pub fn discover_llama_server_bin(models_dir: &Path, ai_cfg: &AiConfig) -> Option
         candidates.push(dir.join("llama-server"));
     }
     candidates.push(models_dir.join("llm").join("llama-server"));
+    candidates.push(
+        models_dir
+            .join("bin")
+            .join(std::env::consts::ARCH)
+            .join("llama-server"),
+    );
+    if std::env::consts::ARCH == "aarch64" {
+        candidates.push(models_dir.join("bin").join("arm64").join("llama-server"));
+    }
     if let Some(share_root) = models_dir.parent() {
         candidates.push(share_root.join("bin").join("llama-server"));
     }
@@ -267,25 +276,7 @@ impl LlamaServerGuard {
             return None;
         };
 
-        let mut cmd = Command::new(&server_bin);
-        cmd.args([
-            "--host",
-            &host,
-            "--port",
-            &port.to_string(),
-            "-m",
-            &model_path.to_string_lossy(),
-            "--threads",
-            &ai_cfg.llm_threads.max(1).to_string(),
-            "--ctx-size",
-            &ai_cfg.llm_ctx_size.to_string(),
-            "--reasoning-budget",
-            "0",
-            "--no-webui",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        let mut cmd = build_llama_server_command(&server_bin, &model_path, &host, port, ai_cfg);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -362,6 +353,50 @@ impl Drop for LlamaServerGuard {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Construct the supervised `llama-server` spawn command with explicit loopback binding and
+/// bundled shared-library search path so sibling `.so` files resolve without `ldconfig`.
+#[must_use]
+pub fn build_llama_server_command(
+    server_bin: &Path,
+    model_path: &Path,
+    host: &str,
+    port: u16,
+    ai_cfg: &AiConfig,
+) -> Command {
+    let mut cmd = Command::new(server_bin);
+    cmd.args([
+        "--host",
+        host,
+        "--port",
+        &port.to_string(),
+        "-m",
+        &model_path.to_string_lossy(),
+        "--threads",
+        &ai_cfg.llm_threads.max(1).to_string(),
+        "--ctx-size",
+        &ai_cfg.llm_ctx_size.to_string(),
+        "--reasoning",
+        "off",
+        "--reasoning-budget",
+        "0",
+        "--no-webui",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+
+    if let Some(bin_dir) = server_bin.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let mut paths = vec![bin_dir.to_path_buf()];
+        if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("LD_LIBRARY_PATH", joined);
+        }
+    }
+    cmd
 }
 
 /// Build a compact (< 90 tokens) bilingual, age-tier-aware Thiruvalluvar system prompt.
@@ -985,6 +1020,47 @@ mod tests {
         assert_eq!(
             picked.file_name().and_then(|n| n.to_str()),
             Some("Qwen3.5-2B-Q4_K_M.gguf")
+        );
+    }
+
+    #[test]
+    fn llama_server_command_binds_loopback_port_and_ld_library_path() {
+        let dir = TempDir::new().expect("tempdir");
+        let bin_dir = dir.path().join("bin").join(std::env::consts::ARCH);
+        fs::create_dir_all(&bin_dir).unwrap();
+        let bin = bin_dir.join("llama-server");
+        fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&bin, perms).unwrap();
+        }
+
+        let cfg = AiConfig::default();
+        let discovered = discover_llama_server_bin(dir.path(), &cfg).expect("discover arch bin");
+        assert_eq!(discovered, bin);
+
+        let model = dir.path().join("llm").join("Qwen3.5-2B-Q4_K_M.gguf");
+        let cmd = build_llama_server_command(&bin, &model, "127.0.0.1", 8081, &cfg);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.windows(2).any(|w| w == ["--host", "127.0.0.1"]));
+        assert!(args.windows(2).any(|w| w == ["--port", "8081"]));
+        assert!(args.windows(2).any(|w| w == ["--reasoning", "off"]));
+        assert!(args.windows(2).any(|w| w == ["--reasoning-budget", "0"]));
+        let ld_env = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "LD_LIBRARY_PATH")
+            .and_then(|(_, v)| v)
+            .expect("LD_LIBRARY_PATH set");
+        assert!(
+            ld_env
+                .to_string_lossy()
+                .contains(&bin_dir.to_string_lossy().into_owned())
         );
     }
 

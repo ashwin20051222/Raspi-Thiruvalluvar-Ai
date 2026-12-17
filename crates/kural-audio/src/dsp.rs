@@ -14,14 +14,17 @@ use crate::AudioError;
 /// Target sample rate (`16 kHz`) used throughout the voice pipeline.
 pub const TARGET_SAMPLE_RATE_HZ: u32 = 16_000;
 
+/// Hard anti-clipping safety clamp applied to all conditioned output samples (`[-0.98, 0.98]`).
+pub const OUTPUT_HARD_CLAMP_CEILING: f32 = 0.98;
+
 /// Smooth soft-limiter ceiling applied to conditioned output PCM so DAC peaks never hard-clip.
 pub const OUTPUT_SOFT_LIMIT_CEILING: f32 = 0.84;
 
 /// Target hardware output sample rate (`48,000 Hz`) matching Raspberry Pi USB audio & PipeWire.
 pub const OUTPUT_TARGET_SAMPLE_RATE_HZ: u32 = 48_000;
 
-/// Raised-cosine boundary fade duration (`10 ms`) for output PCM click/pop elimination.
-pub const OUTPUT_FADE_MS: u32 = 10;
+/// Raised-cosine boundary fade duration (`8 ms`) for output PCM click/pop elimination.
+pub const OUTPUT_FADE_MS: u32 = 8;
 
 /// Linear threshold below which the output soft-limiter is unity gain (`<= 0.70` untouched).
 const OUTPUT_SOFT_LIMIT_KNEE: f32 = 0.70;
@@ -521,8 +524,8 @@ pub fn pcm_i16_to_f32(samples: &[i16]) -> Vec<f32> {
 /// 2. 1-pole DC-blocking high-pass filter (`DC_BLOCKER_POLE = 0.995`),
 /// 3. High-quality `rubato::Async::<f32>::new_sinc` resampling from `src_rate_hz` to `dst_rate_hz`
 ///    (bypassed when `src_rate_hz == dst_rate_hz`),
-/// 4. Smooth `tanh` knee soft-limiter capping output amplitude strictly at `0.84`,
-/// 5. `10 ms` raised-cosine (`0.5 * (1 - cos(pi * t))`) fade-in and fade-out at utterance boundaries,
+/// 4. Smooth `tanh` knee soft-limiter capping output amplitude strictly at `0.84` (and within `±0.98`),
+/// 5. `8 ms` raised-cosine (`0.5 * (1 - cos(pi * t))`) fade-in and fade-out at utterance boundaries,
 /// 6. Clean mono-to-interleaved channel adaptation for `dst_channels`.
 #[derive(Debug)]
 pub struct OutputPcmConditioner {
@@ -557,9 +560,9 @@ impl OutputPcmConditioner {
         let (resampler, trim_delay_remaining, scratch_len) = if src_rate_hz == dst_rate_hz {
             (None, 0, 0)
         } else {
-            let params = SincInterpolationParameters::new(32, WindowFunction::Blackman2)
-                .oversampling_factor(32)
-                .interpolation(SincInterpolationType::Linear);
+            let params = SincInterpolationParameters::new(128, WindowFunction::BlackmanHarris2)
+                .oversampling_factor(256)
+                .interpolation(SincInterpolationType::Cubic);
             let resampler = Async::<f32>::new_sinc(
                 f64::from(dst_rate_hz) / f64::from(src_rate_hz),
                 1.1,
@@ -882,12 +885,14 @@ fn soft_limit_output(sample: f32) -> f32 {
     }
     let abs = sample.abs();
     if abs <= OUTPUT_SOFT_LIMIT_KNEE {
-        return sample;
+        return sample.clamp(-OUTPUT_HARD_CLAMP_CEILING, OUTPUT_HARD_CLAMP_CEILING);
     }
     let headroom = OUTPUT_SOFT_LIMIT_CEILING - OUTPUT_SOFT_LIMIT_KNEE;
     let excess = (abs - OUTPUT_SOFT_LIMIT_KNEE) / headroom;
     let limited = OUTPUT_SOFT_LIMIT_KNEE + headroom * excess.tanh();
-    (sample.signum() * limited).clamp(-OUTPUT_SOFT_LIMIT_CEILING, OUTPUT_SOFT_LIMIT_CEILING)
+    (sample.signum() * limited)
+        .clamp(-OUTPUT_SOFT_LIMIT_CEILING, OUTPUT_SOFT_LIMIT_CEILING)
+        .clamp(-OUTPUT_HARD_CLAMP_CEILING, OUTPUT_HARD_CLAMP_CEILING)
 }
 
 fn raised_cosine_fade_gain(pos: usize, fade_len: usize) -> f32 {
@@ -1351,15 +1356,58 @@ mod tests {
     }
 
     #[test]
-    fn apply_raised_cosine_fade_smooths_10ms_boundaries_and_preserves_middle() {
+    fn apply_raised_cosine_fade_smooths_8ms_boundaries_and_preserves_middle() {
         assert_eq!(OUTPUT_TARGET_SAMPLE_RATE_HZ, 48_000);
-        assert_eq!(OUTPUT_FADE_MS, 10);
+        assert_eq!(OUTPUT_FADE_MS, 8);
         let mut samples = vec![1.0_f32; 4_800]; // 100 ms @ 48 kHz
         apply_raised_cosine_fade(&mut samples, OUTPUT_TARGET_SAMPLE_RATE_HZ, OUTPUT_FADE_MS);
-        // 10 ms @ 48 kHz = 480 samples fade-in & fade-out
+        // 8 ms @ 48 kHz = 384 samples fade-in & fade-out
         assert!(samples[0].abs() < 1e-6);
-        assert!((samples[240] - 0.5).abs() < 0.02);
+        assert!((samples[192] - 0.5).abs() < 0.02);
         assert!((samples[2_400] - 1.0).abs() < 1e-6);
         assert!(samples[samples.len() - 1].abs() < 1e-6);
+    }
+
+    #[test]
+    fn output_conditioner_mono_to_stereo_expansion_and_hard_clamp_envelope() {
+        // Extreme transient spikes & 440 Hz sine wave must stay finite and strictly within
+        // [-0.98, 0.98], with balanced stereo expansion (L == R) and continuous interior.
+        let src_rate = 16_000_u32;
+        let dst_rate = 48_000_u32;
+        let mut cond = OutputPcmConditioner::new(src_rate, dst_rate, 2).expect("cond");
+        let mut chunk1: Vec<f32> = (0..1_600)
+            .map(|i| (2.0 * PI * 440.0 * (i as f64) / f64::from(src_rate)).sin() as f32 * 0.4)
+            .collect();
+        let mut chunk2: Vec<f32> = (1_600..3_200)
+            .map(|i| (2.0 * PI * 440.0 * (i as f64) / f64::from(src_rate)).sin() as f32 * 0.4)
+            .collect();
+        chunk1[200] = 0.25;
+        chunk2[400] = 99.0;
+        chunk2[401] = -99.0;
+
+        let mut out = cond.push_mono(&chunk1).expect("push 1");
+        out.extend(cond.push_mono(&chunk2).expect("push 2"));
+        out.extend(cond.finish().expect("finish"));
+
+        assert_eq!(out.len() % 2, 0);
+        assert!(out[0].abs() < 1e-6);
+        assert!(out[out.len() - 1].abs() < 1e-6);
+        for pair in out.chunks_exact(2) {
+            assert!(pair[0].is_finite() && pair[1].is_finite());
+            assert_eq!(pair[0], pair[1]);
+            assert!(pair[0].abs() <= OUTPUT_HARD_CLAMP_CEILING);
+            assert!(pair[0].abs() <= OUTPUT_SOFT_LIMIT_CEILING);
+        }
+
+        // Verify continuous energy across the chunk boundary (no mid-utterance fade-to-zero dip)
+        let boundary_window = &out[(out.len() / 2) - 480..(out.len() / 2) + 480];
+        let max_abs = boundary_window
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_abs > 0.25,
+            "mid-stream chunk boundary should sustain peak > 0.25, got max_abs={max_abs}"
+        );
     }
 }

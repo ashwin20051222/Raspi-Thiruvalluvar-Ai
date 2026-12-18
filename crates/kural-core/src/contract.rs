@@ -278,6 +278,19 @@ pub enum AudioPlaybackStatus {
     FallbackReady,
 }
 
+/// Live progress stage for voice and AI dialogue turns pushed in [`UiSnapshot`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiTurnStage {
+    #[default]
+    Idle,
+    Listening,
+    Capturing,
+    Transcribing,
+    Searching,
+    Thinking,
+}
+
 /// Microphone capture mode requested from `AudioHandle`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -469,6 +482,10 @@ pub struct BookmarkEntry {
     pub adhikaram_en: String,
     pub line1_ta: String,
     pub created_at: String,
+    #[serde(default)]
+    pub translation_en: String,
+    #[serde(default)]
+    pub couplet_en: String,
 }
 
 /// Unified command channel fed identically by UI touch clicks and voice commands.
@@ -485,6 +502,7 @@ pub enum BackendCommand {
     EnterStartAutoListen,
     StartVoiceAgeDetect,
     StartVoiceCommand,
+    StartModalVoiceCommand,
     CancelVoice,
 
     SubmitTextSearch {
@@ -569,6 +587,10 @@ pub struct UiSnapshot {
     pub voice_to_voice_loop: bool,
     pub active_replay_label: Option<String>,
     pub system_health: SystemHealth,
+    #[serde(default)]
+    pub ai_stage: AiTurnStage,
+    #[serde(default)]
+    pub pending_ai_query: Option<String>,
 }
 
 /// One-shot transient events delivered via bounded `mpsc::Receiver<UiTransientEvent>`.
@@ -703,5 +725,145 @@ mod tests {
         let enc = serde_json::to_string(&summary).unwrap();
         let dec: VoiceTurnSummary = serde_json::from_str(&enc).unwrap();
         assert_eq!(dec, summary);
+    }
+
+    #[test]
+    fn ai_turn_stage_modal_command_bookmark_and_snapshot_backward_compat() {
+        assert_eq!(AiTurnStage::default(), AiTurnStage::Idle);
+        for (stage, expected_json) in [
+            (AiTurnStage::Idle, "\"idle\""),
+            (AiTurnStage::Listening, "\"listening\""),
+            (AiTurnStage::Capturing, "\"capturing\""),
+            (AiTurnStage::Transcribing, "\"transcribing\""),
+            (AiTurnStage::Searching, "\"searching\""),
+            (AiTurnStage::Thinking, "\"thinking\""),
+        ] {
+            let enc = serde_json::to_string(&stage).unwrap();
+            assert_eq!(enc, expected_json);
+            let dec: AiTurnStage = serde_json::from_str(&enc).unwrap();
+            assert_eq!(dec, stage);
+        }
+
+        let modal_cmd = BackendCommand::StartModalVoiceCommand;
+        let cmd_json = serde_json::to_string(&modal_cmd).unwrap();
+        let dec_cmd: BackendCommand = serde_json::from_str(&cmd_json).unwrap();
+        assert_eq!(dec_cmd, modal_cmd);
+
+        let legacy_bookmark_json = r#"{
+            "kural_number": 135,
+            "preferred_scholar": "mu_va",
+            "adhikaram_ta": "அழுக்காறாமை",
+            "adhikaram_en": "Not Envying",
+            "line1_ta": "அழுக்காறு அவாவெகுளி இன்னாச்சொல் நான்கும்",
+            "created_at": "2026-12-18T00:00:00Z"
+        }"#;
+        let legacy_bk: BookmarkEntry =
+            serde_json::from_str(legacy_bookmark_json).expect("legacy bookmark");
+        assert_eq!(legacy_bk.kural_number, 135);
+        assert!(legacy_bk.translation_en.is_empty());
+        assert!(legacy_bk.couplet_en.is_empty());
+
+        let snapshot = UiSnapshot {
+            prefs: UserPrefs::default(),
+            screen: AppScreen::Youth,
+            modal: Some(ModalKind::AiChat {
+                seed_kural: Some(135),
+            }),
+            current_kural: FullKural {
+                kural: crate::KuralCore {
+                    number: 1,
+                    division_id: 1,
+                    iyal_id: 1,
+                    adhikaram_id: 1,
+                    line1_ta: "அகர முதல எழுத்தெல்லாம் ஆதி".into(),
+                    line2_ta: "பகவன் முதற்றே உலகு.".into(),
+                    opening_letter_ta: "அ".into(),
+                    transliteration1: "Akara Mudhala Ezhuththellaam Aadhi".into(),
+                    transliteration2: "Bagavan Mudhatre Ulagu.".into(),
+                    meaning_mu_va: "mu va".into(),
+                    meaning_solomon: "solomon".into(),
+                    meaning_kalaignar: "kalaignar".into(),
+                    meaning_parimel: None,
+                    translation_en: "As the letter A is the first of all letters...".into(),
+                    explanation_en: "explanation".into(),
+                    couplet_en: "A is the starting of the world of sound...".into(),
+                    tts_kural_ta: "அகர முதல".into(),
+                    tts_kural_en: "As the letter A".into(),
+                },
+                division: crate::Division {
+                    id: 1,
+                    name_ta: "அறத்துப்பால்".into(),
+                    alt_name_ta: None,
+                    name_en: "Virtue".into(),
+                    transliteration: "Araththuppaal".into(),
+                    kural_start: 1,
+                    kural_end: 380,
+                },
+                iyal: crate::Iyal {
+                    id: 1,
+                    division_id: 1,
+                    name_ta: "பாயிரவியல்".into(),
+                    alt_name_ta: None,
+                    name_en: "Prologue".into(),
+                    transliteration: "Paayiraviyal".into(),
+                    chapter_start: 1,
+                    chapter_end: 4,
+                },
+                adhikaram: crate::Adhikaram {
+                    id: 1,
+                    division_id: 1,
+                    iyal_id: 1,
+                    name_ta: "கடவுள் வாழ்த்து".into(),
+                    name_en: "The Praise of God".into(),
+                    transliteration: "Kadavul Vaazhththu".into(),
+                    kural_start: 1,
+                    kural_end: 10,
+                },
+                child: None,
+                youth: None,
+                adult: None,
+                tags: Vec::new(),
+            },
+            requested_scholar: Scholar::MuVa,
+            effective_scholar: Scholar::MuVa,
+            active_filter: None,
+            pool_len: 1330,
+            pool_idx: 0,
+            kids_progress: KidsProgress::default(),
+            youth_progress: YouthProgress::default(),
+            bookmarks: vec![legacy_bk],
+            audio_state: AudioState::Idle,
+            playback_status: AudioPlaybackStatus::Idle,
+            has_replay_clip: false,
+            recent_voice_turns: Vec::new(),
+            can_replay_tts: false,
+            can_replay_voice_turn: false,
+            auto_speak_text: true,
+            auto_age_route_on_start: true,
+            voice_to_voice_loop: false,
+            active_replay_label: None,
+            system_health: SystemHealth {
+                db_ok: true,
+                user_state_ok: true,
+                audio_ok: true,
+                embeddings_loaded: true,
+                vad_loaded: true,
+                active_stt_loaded: true,
+                active_tts_loaded: true,
+                degraded_reason: None,
+                governance_verified: Some(true),
+            },
+            ai_stage: AiTurnStage::Thinking,
+            pending_ai_query: Some("Explain Kural 135".into()),
+        };
+
+        let mut legacy_val = serde_json::to_value(&snapshot).unwrap();
+        let obj = legacy_val.as_object_mut().unwrap();
+        obj.remove("ai_stage");
+        obj.remove("pending_ai_query");
+        let legacy_snap: UiSnapshot =
+            serde_json::from_value(legacy_val).expect("legacy UiSnapshot");
+        assert_eq!(legacy_snap.ai_stage, AiTurnStage::Idle);
+        assert_eq!(legacy_snap.pending_ai_query, None);
     }
 }

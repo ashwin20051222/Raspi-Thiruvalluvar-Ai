@@ -72,7 +72,7 @@ pub fn TopHeader() -> Element {
                 }
 
                 if screen == AppScreen::Start {
-                    span { class: "pi-app-name font-bold", "{tr(lang, \"திருவள்ளுவர் AI\", \"Thiruvalluvar AI\")}" }
+                    span { class: "pi-app-name font-bold", "{tr(lang, \"திருவள்ளுவர் அறிவுத்துணை\", \"Thiruvalluvar AI\")}" }
                     span {
                         class: "pi-only {offline_cls}",
                         role: "status",
@@ -98,7 +98,7 @@ pub fn TopHeader() -> Element {
                                 (AppScreen::Youth, Language::English) => "Youth Hub",
                                 (AppScreen::Adult, Language::Tamil) => "திருக்குறள் • பெரியோர்",
                                 (AppScreen::Adult, Language::English) => "Scholarly Mode",
-                                _ => "திருவள்ளுவர் AI",
+                                _ => tr(lang, "திருவள்ளுவர் அறிவுத்துணை", "Thiruvalluvar AI"),
                             }
                         }
                     }
@@ -110,8 +110,8 @@ pub fn TopHeader() -> Element {
                     }
                 }
                 if screen == AppScreen::Youth {
-                    div { class: "streak-pill", title: tr(lang, "தொடர் சாதனை & XP", "Daily Streak & XP"),
-                        span { "🔥 {snap.youth_progress.daily_streak} • {snap.youth_progress.quiz_xp} XP" }
+                    div { class: "streak-pill", title: tr(lang, "தொடர் சாதனை & புள்ளிகள்", "Daily Streak & XP"),
+                        span { "🔥 {snap.youth_progress.daily_streak} • {snap.youth_progress.quiz_xp} {tr(lang, \"புள்ளிகள்\", \"XP\")}" }
                     }
                 }
             }
@@ -119,7 +119,7 @@ pub fn TopHeader() -> Element {
             // Right Cluster: Age Switcher (S2-S4 Desktop), Theme Toggle, Language Toggle
             div { class: "header-cluster",
                 if screen != AppScreen::Start {
-                    nav { aria_label: "Age Group", class: "age-nav desktop-only",
+                    nav { aria_label: tr(lang, "வயதுப் பிரிவு", "Age Group"), class: "age-nav desktop-only",
                         for (age, label_ta, label_en) in [
                             (AgeGroup::Kids, "சிறுவர்", "Child"),
                             (AgeGroup::Youth, "இளைஞர்", "Teen"),

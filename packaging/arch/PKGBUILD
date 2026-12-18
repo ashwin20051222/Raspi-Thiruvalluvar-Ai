@@ -1,6 +1,6 @@
 # Maintainer: Raspi Thiruvalluvar Contributors <https://github.com/ashwin20051222/Raspi-Thiruvalluvar-Ai>
 pkgname=raspi-thiruvalluvar
-pkgver=1.2.0
+pkgver=2.0.0
 pkgrel=1
 pkgdesc="Raspi Thiruvalluvar — 100% offline bilingual Tamil & English Thirukkural companion with voice interaction"
 arch=('x86_64' 'aarch64')
@@ -125,7 +125,7 @@ package() {
         chown -R 0:0 "${pkgdir}/usr/share/raspi-thiruvalluvar"
     fi
 
-    # Defensive v1.2.0 isolation guard: shipping packages must remain 100% Pure Rust
+    # Defensive v2.0.0 isolation guard: shipping packages must remain 100% Pure Rust
     if [[ -e "${pkgdir}/usr/share/raspi-thiruvalluvar/training" ]] \
         || [[ -e "${pkgdir}/usr/share/raspi-thiruvalluvar/training_datasets" ]] \
         || [[ -e "${pkgdir}/usr/share/raspi-thiruvalluvar/eval_lab" ]] \

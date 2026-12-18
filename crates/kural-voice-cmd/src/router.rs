@@ -1,6 +1,6 @@
 use crate::parser::{
     AnchoredNumber, extract_anchored_number, fuzzy_phrase_matches, is_likely_question,
-    normalize_for_matching, parse_quiz_choice, references_active_kural,
+    normalize_for_matching, parse_quiz_choice, references_active_kural, strip_orphaned_stt_filler,
 };
 use kural_core::{
     AgeGroup, AppScreen, BackendCommand, BilingualCopy, CompactTabHint, Language, ModalKind,
@@ -749,9 +749,11 @@ pub fn route_transcript(raw: &str, _lang: Language, ctx: RouterContext) -> Voice
     let (toast_ta, toast_en) = format_voice_toast(&nfc_trimmed);
 
     // Always extract an explicit Kural number BEFORE `is_likely_question` so questions like
-    // `"Explain Kural 50"` or `"குறள் 50 விளக்கம்"` never inherit a stale on-screen Kural.
+    // `"Explain Kural 50"`, `"explain 135"`, or `"குறள் 50 விளக்கம்"` never inherit a stale on-screen Kural.
     let explicit_kural = match extract_anchored_number(&nfc_trimmed) {
-        Some(AnchoredNumber::Kural(n)) if (1..=1330).contains(&n) => Some(n as u16),
+        Some(AnchoredNumber::Kural(n) | AnchoredNumber::Bare(n)) if (1..=1330).contains(&n) => {
+            Some(n as u16)
+        }
         _ => None,
     };
     let resolved_seed_kural = explicit_kural.or_else(|| {
@@ -764,7 +766,7 @@ pub fn route_transcript(raw: &str, _lang: Language, ctx: RouterContext) -> Voice
 
     let fallback = |query: String| VoiceRouteOutcome {
         cmd: BackendCommand::AskAiQuestion {
-            query,
+            query: strip_orphaned_stt_filler(&query),
             seed_kural: resolved_seed_kural,
         },
         compact_tab: None,
@@ -876,6 +878,108 @@ pub fn validate_voice_transcript(
     Ok(route_transcript(raw, lang, ctx))
 }
 
+const fn is_ai_modal_control_action(action: StaticAction) -> bool {
+    matches!(
+        action,
+        StaticAction::CloseModal
+            | StaticAction::StopAudio
+            | StaticAction::ReplayLastTts
+            | StaticAction::ReplayVoiceTurn(_)
+            | StaticAction::SetVoiceToVoiceLoop(_)
+            | StaticAction::StepSpeed(_)
+            | StaticAction::ResetSpeed
+            | StaticAction::ToggleMute
+            | StaticAction::Unmute
+            | StaticAction::AdjustVolume(_)
+            | StaticAction::SetLanguage(_)
+            | StaticAction::SetTheme(_)
+    )
+}
+
+/// Route a voice transcript captured while `AiChatModal` is open.
+///
+/// Explicit Kural utterances (e.g. `"Kural 135"`, `"குறள் 135"`, `"135"`, `"135வது குறள்"`,
+/// `"tell me kural 135"`) stay inside the AI dialogue by routing to
+/// `BackendCommand::AskAiQuestion { query, seed_kural: Some(n) }` instead of `OpenKural(n)`.
+/// Out-of-range Kural/Adhikaram numbers still return `Err(BilingualCopy)`.
+pub fn route_transcript_in_ai_modal(
+    transcript: &str,
+    ctx: &RouterContext,
+) -> Result<VoiceRouteOutcome, BilingualCopy> {
+    if let Some(err) = check_voice_number_range_error(transcript) {
+        return Err(err);
+    }
+
+    let nfc_trimmed = normalize_nfc_trimmed(transcript);
+    let (toast_ta, toast_en) = format_voice_toast(&nfc_trimmed);
+
+    let explicit_kural = match extract_anchored_number(&nfc_trimmed) {
+        Some(AnchoredNumber::Kural(n) | AnchoredNumber::Bare(n)) if (1..=1330).contains(&n) => {
+            Some(n as u16)
+        }
+        _ => None,
+    };
+    let resolved_seed_kural = explicit_kural.or_else(|| {
+        if references_active_kural(&nfc_trimmed) {
+            Some(ctx.active_kural)
+        } else {
+            None
+        }
+    });
+
+    let ask_ai = |query: &str| VoiceRouteOutcome {
+        cmd: BackendCommand::AskAiQuestion {
+            query: strip_orphaned_stt_filler(query),
+            seed_kural: resolved_seed_kural,
+        },
+        compact_tab: None,
+        toast_ta: toast_ta.clone(),
+        toast_en: toast_en.clone(),
+    };
+
+    if nfc_trimmed.is_empty()
+        || explicit_kural.is_some()
+        || is_likely_question(&nfc_trimmed)
+        || references_active_kural(&nfc_trimmed)
+    {
+        return Ok(ask_ai(&nfc_trimmed));
+    }
+
+    let norm = normalize_for_matching(&nfc_trimmed);
+    let stripped = strip_polite_wrappers(&norm);
+
+    if let Some(action) = find_exact_command(&norm)
+        .or_else(|| find_exact_command(stripped))
+        .filter(|&a| is_ai_modal_control_action(a))
+    {
+        let (cmd, compact_tab) = action.resolve(*ctx);
+        return Ok(VoiceRouteOutcome {
+            cmd,
+            compact_tab,
+            toast_ta,
+            toast_en,
+        });
+    }
+
+    if !matches!(
+        extract_anchored_number(&nfc_trimmed),
+        Some(AnchoredNumber::Adhikaram(_))
+    ) && let Some(action) = find_fuzzy_command(&norm)
+        .or_else(|| find_fuzzy_command(stripped))
+        .filter(|&a| is_ai_modal_control_action(a))
+    {
+        let (cmd, compact_tab) = action.resolve(*ctx);
+        return Ok(VoiceRouteOutcome {
+            cmd,
+            compact_tab,
+            toast_ta,
+            toast_en,
+        });
+    }
+
+    Ok(ask_ai(&nfc_trimmed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -955,9 +1059,10 @@ mod tests {
             ("மூடு", BackendCommand::CloseModal),
         ] {
             let out = route_transcript(input, Language::Tamil, ctx);
+            let (expected_ta, expected_en) = format_voice_toast(input);
             assert_eq!(out.cmd, expected, "input={input}");
-            assert_eq!(out.toast_en, format!("Heard: {input}"));
-            assert_eq!(out.toast_ta, format!("கேட்டது: {input}"));
+            assert_eq!(out.toast_en, expected_en);
+            assert_eq!(out.toast_ta, expected_ta);
         }
     }
 
@@ -1727,5 +1832,138 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn routes_question_anchored_135_and_anaphoric_followups_cleanly() {
+        let ctx = RouterContext {
+            screen: AppScreen::Youth,
+            modal: None,
+            active_kural: 481,
+            active_scholar: Scholar::MuVa,
+            speech_speed: 1.0,
+            muted: false,
+        };
+
+        for q in [
+            "explain 135",
+            "what is 135",
+            "tell me about 135",
+            "135 விளக்கம்",
+            "135 பொருள்",
+            "135வது குறள் என்ன?",
+            "please explain kural 135",
+        ] {
+            let out = route_transcript(q, Language::English, ctx);
+            assert_eq!(
+                out.cmd,
+                BackendCommand::AskAiQuestion {
+                    query: q.to_string(),
+                    seed_kural: Some(135),
+                },
+                "question='{q}'"
+            );
+        }
+
+        for followup in [
+            "Give a life example",
+            "வாழ்க்கை உதாரணம்",
+            "life example",
+            "simple meaning",
+            "எளிய விளக்கம்",
+        ] {
+            let out = route_transcript(followup, Language::English, ctx);
+            assert_eq!(
+                out.cmd,
+                BackendCommand::AskAiQuestion {
+                    query: followup.to_string(),
+                    seed_kural: Some(481),
+                },
+                "followup='{followup}'"
+            );
+        }
+    }
+
+    #[test]
+    fn modal_voice_routing_keeps_explicit_kurals_inside_ai_chat() {
+        let ctx = RouterContext {
+            screen: AppScreen::Adult,
+            modal: Some(ModalKind::AiChat {
+                seed_kural: Some(481),
+            }),
+            active_kural: 481,
+            active_scholar: Scholar::MuVa,
+            speech_speed: 1.0,
+            muted: false,
+        };
+
+        for utterance in [
+            "Kural 135",
+            "குறள் 135",
+            "135",
+            "135வது குறள்",
+            "135ம் குறள்",
+            "குறள்135",
+            "kural:135",
+            "tell me kural 135",
+        ] {
+            let out = route_transcript_in_ai_modal(utterance, &ctx).expect(utterance);
+            assert_eq!(
+                out.cmd,
+                BackendCommand::AskAiQuestion {
+                    query: utterance.to_string(),
+                    seed_kural: Some(135),
+                },
+                "modal utterance='{utterance}'"
+            );
+        }
+
+        let cleaned = route_transcript_in_ai_modal("explain ural 135", &ctx).expect("ural 135");
+        assert_eq!(
+            cleaned.cmd,
+            BackendCommand::AskAiQuestion {
+                query: "explain 135".to_string(),
+                seed_kural: Some(135),
+            }
+        );
+
+        let chip = route_transcript_in_ai_modal("Give a life example", &ctx).expect("chip");
+        assert_eq!(
+            chip.cmd,
+            BackendCommand::AskAiQuestion {
+                query: "Give a life example".to_string(),
+                seed_kural: Some(481),
+            }
+        );
+
+        let bio = route_transcript_in_ai_modal("Who is Thiruvalluvar?", &ctx).expect("bio");
+        assert_eq!(
+            bio.cmd,
+            BackendCommand::AskAiQuestion {
+                query: "Who is Thiruvalluvar?".to_string(),
+                seed_kural: None,
+            }
+        );
+
+        assert_eq!(
+            route_transcript_in_ai_modal("close", &ctx).unwrap().cmd,
+            BackendCommand::CloseModal
+        );
+        assert_eq!(
+            route_transcript_in_ai_modal("நிறுத்து", &ctx).unwrap().cmd,
+            BackendCommand::StopAudio
+        );
+        assert_eq!(
+            route_transcript_in_ai_modal("Kural 1500", &ctx),
+            Err(VOICE_KURAL_RANGE_ERROR)
+        );
+        assert_eq!(
+            route_transcript_in_ai_modal("0", &ctx),
+            Err(VOICE_KURAL_RANGE_ERROR)
+        );
+        assert_eq!(
+            route_transcript_in_ai_modal("adhikaram 134", &ctx),
+            Err(VOICE_ADHIKARAM_RANGE_ERROR)
+        );
     }
 }

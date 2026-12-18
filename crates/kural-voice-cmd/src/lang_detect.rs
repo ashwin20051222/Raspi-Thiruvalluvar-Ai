@@ -4,7 +4,10 @@
 //! Tamil-script phonetic loanword vs. genuine Tamil lexical scoring, Tanglish
 //! heuristics, and dual-STT comparison while keeping neutral/mixed fallback safe.
 
-use kural_core::{Language, normalize_nfc_trimmed};
+use kural_core::{AgeGroup, Language, normalize_nfc_trimmed};
+use strsim::normalized_levenshtein;
+
+const WAKE_LANGUAGE_FUZZY_THRESHOLD: f64 = 0.76;
 
 /// Diagnostic classification source for a home-screen language detection decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,17 +347,49 @@ fn tokenize(raw: &str) -> Vec<String> {
     tokens
 }
 
+fn fuzzy_keyword_matches(tok: &str, candidates: &[&str], threshold: f64) -> bool {
+    if tok.chars().count() < 4 {
+        return false;
+    }
+    candidates
+        .iter()
+        .any(|&cand| cand.chars().count() >= 4 && normalized_levenshtein(tok, cand) >= threshold)
+}
+
 fn match_explicit_language_keyword(tok: &str) -> Option<Language> {
     if matches!(
         tok,
-        "tamil" | "tamizh" | "thamizh" | "thamil" | "tamilil" | "tamizhil"
+        "tamil"
+            | "tamizh"
+            | "thamizh"
+            | "thamil"
+            | "tamilil"
+            | "tamizhil"
+            | "tamel"
+            | "tamare"
+            | "tameel"
+            | "tamul"
+            | "tamir"
+            | "tamilu"
     ) || tok.starts_with("தமிழ்")
         || tok.starts_with("தமிழி")
     {
         return Some(Language::Tamil);
     }
-    if matches!(tok, "english" | "inglish" | "eng")
-        || tok.starts_with("ஆங்கில")
+    if matches!(
+        tok,
+        "english"
+            | "inglish"
+            | "eng"
+            | "engulas"
+            | "ingulas"
+            | "angulas"
+            | "englis"
+            | "inglis"
+            | "englesh"
+            | "anglish"
+            | "angilam"
+    ) || tok.starts_with("ஆங்கில")
         || tok.starts_with("இங்கிலீ")
         || tok.starts_with("இங்க்லீ")
         || tok.starts_with("இங்க்லி")
@@ -362,12 +397,142 @@ fn match_explicit_language_keyword(tok: &str) -> Option<Language> {
     {
         return Some(Language::English);
     }
+
+    const TAMIL_FUZZY_TARGETS: &[&str] = &["tamil", "tamizh", "thamizh", "thamil", "தமிழ்"];
+    if fuzzy_keyword_matches(tok, TAMIL_FUZZY_TARGETS, WAKE_LANGUAGE_FUZZY_THRESHOLD) {
+        return Some(Language::Tamil);
+    }
+
+    const ENGLISH_FUZZY_TARGETS: &[&str] = &["english", "inglish", "ஆங்கிலம்", "இங்கிலீஷ்"];
+    if fuzzy_keyword_matches(tok, ENGLISH_FUZZY_TARGETS, WAKE_LANGUAGE_FUZZY_THRESHOLD) {
+        return Some(Language::English);
+    }
+
     None
 }
 
 fn is_neutral_domain_token(tok: &str) -> bool {
     NEUTRAL_LATIN_TOKENS.contains(&tok)
-        || matches!(tok, "திருவள்ளுவர்" | "திருக்குறள்" | "குறள்" | "வள்ளுவர்")
+        || matches!(
+            tok,
+            "திருவள்ளுவர்"
+                | "திருக்குறள்"
+                | "குறள்"
+                | "வள்ளுவர்"
+                | "ஏஐ"
+        )
+}
+
+fn has_wake_context(tokens: &[String]) -> bool {
+    for (idx, tok) in tokens.iter().enumerate() {
+        let t = tok.as_str();
+        if is_neutral_domain_token(t)
+            || matches!(t, "ay" | "valuvar" | "thiruvaluvar")
+            || fuzzy_keyword_matches(
+                t,
+                &["thiruvalluvar", "valluvar", "திருவள்ளுவர்", "வள்ளுவர்"],
+                WAKE_LANGUAGE_FUZZY_THRESHOLD,
+            )
+        {
+            return true;
+        }
+        if t == "a" && tokens.get(idx + 1).map(String::as_str) == Some("i") {
+            return true;
+        }
+        if t == "ஏ" && tokens.get(idx + 1).map(String::as_str) == Some("ஐ") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Match an age-mode keyword or phrase (`Kids`, `Youth`, `Adult`), tolerating mild ASR noise
+/// such as `"ts mood"` (`"kids mode"`), `"uth mood"` (`"youth mode"`), or Tamil/English typos.
+#[must_use]
+pub fn match_age_keyword_fuzzy(transcript: &str) -> Option<AgeGroup> {
+    let tokens = tokenize(transcript);
+    if tokens.is_empty() {
+        return None;
+    }
+
+    for pair in tokens.windows(2) {
+        match (pair[0].as_str(), pair[1].as_str()) {
+            ("ts" | "kids" | "kid" | "child" | "children", "mood" | "mode") => {
+                return Some(AgeGroup::Kids);
+            }
+            ("uth" | "youth" | "teen" | "teens", "mood" | "mode") => {
+                return Some(AgeGroup::Youth);
+            }
+            ("adult" | "adults" | "scholar", "mood" | "mode") => {
+                return Some(AgeGroup::Adult);
+            }
+            _ => {}
+        }
+    }
+
+    for tok in &tokens {
+        let t = tok.as_str();
+        if matches!(
+            t,
+            "child" | "children" | "kids" | "kid" | "kidz" | "kiddo" | "கிட்ஸ்"
+        ) || t.starts_with("சிறுவர்")
+            || t.starts_with("குழந்தை")
+        {
+            return Some(AgeGroup::Kids);
+        }
+        if matches!(
+            t,
+            "teen"
+                | "teens"
+                | "teenager"
+                | "teenagers"
+                | "youth"
+                | "youths"
+                | "yooth"
+                | "yuth"
+                | "student"
+                | "students"
+                | "யூத்"
+        ) || t.starts_with("இளைஞர்")
+            || t.starts_with("மாணவர்")
+        {
+            return Some(AgeGroup::Youth);
+        }
+        if matches!(
+            t,
+            "adult" | "adults" | "adalt" | "scholar" | "scholars" | "elder" | "elders" | "அடல்ட்"
+        ) || t.starts_with("பெரியவர்")
+            || t.starts_with("பெரியோர்")
+            || t.starts_with("அறிஞர்")
+        {
+            return Some(AgeGroup::Adult);
+        }
+
+        if fuzzy_keyword_matches(
+            t,
+            &["children", "குழந்தை", "சிறுவர்"],
+            WAKE_LANGUAGE_FUZZY_THRESHOLD,
+        ) {
+            return Some(AgeGroup::Kids);
+        }
+        if fuzzy_keyword_matches(
+            t,
+            &["teenager", "student", "இளைஞர்", "மாணவர்"],
+            WAKE_LANGUAGE_FUZZY_THRESHOLD,
+        ) {
+            return Some(AgeGroup::Youth);
+        }
+        if fuzzy_keyword_matches(
+            t,
+            &["scholar", "பெரியவர்", "பெரியோர்", "அறிஞர்"],
+            WAKE_LANGUAGE_FUZZY_THRESHOLD,
+        ) || fuzzy_keyword_matches(t, &["adult"], 0.80)
+        {
+            return Some(AgeGroup::Adult);
+        }
+    }
+
+    None
 }
 
 fn is_genuine_tamil_token(tok: &str) -> bool {
@@ -403,11 +568,23 @@ fn analyze_tokens(tokens: &[String]) -> LexicalScores {
         english_hits: 0,
     };
 
-    for tok in tokens {
-        if let Some(lang) = match_explicit_language_keyword(tok) {
-            scores.last_explicit = Some(lang);
+    let mut is_ai_pair = vec![false; tokens.len()];
+    for idx in 0..tokens.len().saturating_sub(1) {
+        if tokens[idx] == "a" && tokens[idx + 1] == "i" {
+            is_ai_pair[idx] = true;
+            is_ai_pair[idx + 1] = true;
         }
+    }
+    let wake_ctx = has_wake_context(tokens);
+
+    for (idx, tok) in tokens.iter().enumerate() {
         let t_str = tok.as_str();
+        if let Some(lang) = match_explicit_language_keyword(t_str) {
+            scores.last_explicit = Some(lang);
+        } else if t_str == "ழில்" && (tokens.len() == 1 || wake_ctx) {
+            scores.last_explicit = Some(Language::Tamil);
+        }
+
         if TAMIL_PHONETIC_ENGLISH_TOKENS.contains(&t_str) {
             scores.phonetic_en_hits += 1;
         } else if is_genuine_tamil_token(t_str) {
@@ -416,11 +593,11 @@ fn analyze_tokens(tokens: &[String]) -> LexicalScores {
         if TANGLISH_LEXICON.contains(&t_str) {
             scores.tanglish_hits += 1;
         }
-        if ENGLISH_LEXICON.contains(&t_str) {
+        if !is_ai_pair[idx] && ENGLISH_LEXICON.contains(&t_str) {
             scores.english_hits += 1;
         }
 
-        let neutral = is_neutral_domain_token(t_str);
+        let neutral = is_ai_pair[idx] || is_neutral_domain_token(t_str);
         for ch in tok.chars() {
             if is_tamil_char(ch) {
                 scores.tamil_letters += 1;
@@ -808,5 +985,97 @@ mod tests {
         );
         assert_eq!(balanced.detected.language, Language::Tamil);
         assert_eq!(balanced.detected.source, LanguageDetectSource::Fallback);
+    }
+
+    #[test]
+    fn fuzzy_wake_variants_and_split_ai_acronym_behave_reliably() {
+        for phrase in [
+            "Thiruvalluvar AI Tamil",
+            "திருவள்ளுவர் ஏஐ தமிழ்",
+            "திருவள்ளுவர் தமிழ்",
+            "valluvar tamil",
+            "U VALUVAR AY TAMEL",
+            "tamel",
+            "tamal",
+            "RIER I TAMARE",
+            "tamare",
+            "Thiruvalluvar AI ழில்",
+            "திருவள்ளுவர் ஏஐ ழில்",
+            "ழில்",
+        ] {
+            let det = detect_spoken_language_from_text(phrase, Language::English);
+            assert_eq!(det.language, Language::Tamil, "phrase={phrase}");
+            assert_eq!(
+                det.source,
+                LanguageDetectSource::ExplicitKeyword,
+                "phrase={phrase}"
+            );
+        }
+
+        for phrase in [
+            "Thiruvalluvar AI English",
+            "திருவள்ளுவர் ஏஐ இங்கிலீஷ்",
+            "valluvar english",
+            "UVAL LEVARD A I ENGLISH",
+            "ER I ENGULAS",
+            "engulas",
+            "inglish",
+            "englis",
+        ] {
+            let det = detect_spoken_language_from_text(phrase, Language::Tamil);
+            assert_eq!(det.language, Language::English, "phrase={phrase}");
+            assert_eq!(
+                det.source,
+                LanguageDetectSource::ExplicitKeyword,
+                "phrase={phrase}"
+            );
+        }
+
+        // Split "A I" must be treated as neutral acronym rather than 2 English words ("a", "i").
+        for fallback in [Language::Tamil, Language::English] {
+            let split_ai = detect_spoken_language_from_text("Thiruvalluvar A I", fallback);
+            assert_eq!(split_ai.language, fallback);
+            assert_eq!(split_ai.source, LanguageDetectSource::Fallback);
+        }
+        let tamil_with_split_ai =
+            detect_spoken_language_from_text("திருக்குறள் A I பற்றி சொல்லுங்கள்", Language::English);
+        assert_eq!(tamil_with_split_ai.language, Language::Tamil);
+        assert_eq!(
+            tamil_with_split_ai.source,
+            LanguageDetectSource::ScriptDominance
+        );
+    }
+
+    #[test]
+    fn match_age_keyword_fuzzy_handles_exact_and_asr_noisy_forms() {
+        for (input, expected) in [
+            ("kids", AgeGroup::Kids),
+            ("child", AgeGroup::Kids),
+            ("ts mood", AgeGroup::Kids),
+            ("kids mode", AgeGroup::Kids),
+            ("children", AgeGroup::Kids),
+            ("குழந்தை", AgeGroup::Kids),
+            ("குழந்தைகள்", AgeGroup::Kids),
+            ("youth", AgeGroup::Youth),
+            ("teen", AgeGroup::Youth),
+            ("uth mood", AgeGroup::Youth),
+            ("youth mode", AgeGroup::Youth),
+            ("இளைஞர்", AgeGroup::Youth),
+            ("இளைஞர்கள்", AgeGroup::Youth),
+            ("adult", AgeGroup::Adult),
+            ("adalt", AgeGroup::Adult),
+            ("பெரியவர்", AgeGroup::Adult),
+            ("பெரியவர்கள்", AgeGroup::Adult),
+        ] {
+            assert_eq!(
+                match_age_keyword_fuzzy(input),
+                Some(expected),
+                "input={input}"
+            );
+        }
+
+        for non_age in ["hello world", "south", "chill", "ts", ""] {
+            assert_eq!(match_age_keyword_fuzzy(non_age), None, "non_age={non_age}");
+        }
     }
 }

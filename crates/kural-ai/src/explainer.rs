@@ -232,6 +232,8 @@ const ANAPHORIC_INTENT_TOKENS: &[&str] = &[
     "moral",
     "commentary",
     "explanation",
+    "example",
+    "takeaway",
     "விளக்கு",
     "விளக்குக",
     "விளக்கம்",
@@ -241,6 +243,7 @@ const ANAPHORIC_INTENT_TOKENS: &[&str] = &[
     "கருத்து",
     "நீதி",
     "உரை",
+    "உதாரணம்",
 ];
 
 const ANAPHORIC_COMPANION_TOKENS: &[&str] = &[
@@ -310,6 +313,12 @@ const ANAPHORIC_COMPANION_TOKENS: &[&str] = &[
     "moral",
     "commentary",
     "explanation",
+    "example",
+    "life",
+    "real",
+    "practical",
+    "simply",
+    "takeaway",
     "இந்தக்",
     "இந்த",
     "குறள்",
@@ -331,6 +340,11 @@ const ANAPHORIC_COMPANION_TOKENS: &[&str] = &[
     "கருத்து",
     "நீதி",
     "உரை",
+    "உதாரணம்",
+    "வாழ்க்கை",
+    "சுருக்கமாக",
+    "சுருக்கமான",
+    "எளிமையாக",
     "என்ன",
     "கூறு",
     "கூறுக",
@@ -339,6 +353,7 @@ const ANAPHORIC_COMPANION_TOKENS: &[&str] = &[
     "சொல்லுங்கள்",
     "பற்றி",
     "தரவும்",
+    "தருக",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1150,11 +1165,16 @@ fn prepare_search_query(norm_query: &str) -> Option<PreparedQuery> {
     if non_numeric.is_empty() {
         return None;
     }
+    if non_numeric.iter().all(|t| {
+        matches!(
+            t.as_str(),
+            "weather" | "forecast" | "today" | "tomorrow" | "yesterday"
+        )
+    }) {
+        return None;
+    }
     if non_numeric.len() == 1 {
         let tok = non_numeric[0].as_str();
-        if matches!(tok, "today" | "tomorrow" | "yesterday") {
-            return None;
-        }
         if had_unanchored_number && GENERIC_TEMPORAL_OR_UNIT_WORDS.contains(&tok) {
             return None;
         }
@@ -1272,8 +1292,11 @@ fn detect_anchored_target(norm_query: &str) -> Option<AnchoredTarget> {
     }
 
     // Case 3: Spoken Tamil or English Kural / Adhikaram numbers (e.g. "குறள் நூற்று இருபத்தெட்டு",
-    // "kural one twenty eight", "நூற்று இருபத்தெட்டு").
-    match kural_voice_cmd::extract_anchored_number(norm_query)? {
+    // "kural one twenty eight", "நூற்று இருபத்தெட்டு", or orphaned Whisper filler like "explain ural 135").
+    let stt_cleaned = kural_voice_cmd::strip_orphaned_stt_filler(norm_query);
+    let anchored = kural_voice_cmd::extract_anchored_number(norm_query)
+        .or_else(|| kural_voice_cmd::extract_anchored_number(&stt_cleaned))?;
+    match anchored {
         kural_voice_cmd::AnchoredNumber::Kural(val)
         | kural_voice_cmd::AnchoredNumber::Bare(val) => {
             Some(if (KURAL_MIN..=KURAL_MAX).contains(&val) {
@@ -1360,6 +1383,9 @@ fn is_anaphoric_seed_query(norm_query: &str) -> bool {
         "meaning of ",
         "moral of ",
         "commentary on ",
+        "example of ",
+        "example about ",
+        "example for ",
     ];
     for pat in non_anaphoric_targets {
         if let Some(pos) = lower.find(pat) {
@@ -1373,7 +1399,7 @@ fn is_anaphoric_seed_query(norm_query: &str) -> bool {
         }
     }
 
-    if kural_voice_cmd::references_active_kural(norm_query) {
+    if kural_voice_cmd::is_anaphoric_followup(norm_query) {
         return true;
     }
 
@@ -1843,6 +1869,11 @@ mod tests {
                 .chars()
                 .all(|c| !('\u{0B80}'..='\u{0BFF}').contains(&c))
         );
+        assert!(
+            !kids.answer_ta.chars().any(|c| c.is_ascii_alphabetic()),
+            "kids.answer_ta leaked ASCII Latin: {}",
+            kids.answer_ta
+        );
         assert!(is_nfc(&kids.answer_ta));
         let budget_ms = if cfg!(debug_assertions) { 80 } else { 20 };
         assert!(
@@ -1970,6 +2001,8 @@ mod tests {
             ("நூற்று இருபத்தெட்டு", 128u16),
             ("kural one twenty eight", 128u16),
             ("one hundred twenty eight", 128u16),
+            ("Cura 135", 135u16),
+            ("explain ural 135", 135u16),
         ];
 
         for (query, expected_kural) in cases {
@@ -2059,6 +2092,11 @@ mod tests {
             "விளக்கம்",
             "கதை",
             "கருத்து",
+            "Give a life example",
+            "வாழ்க்கை உதாரணம்",
+            "Tell me a life example",
+            "வாழ்க்கை உதாரணம் சொல்லுங்கள்",
+            "எளிய விளக்கம்",
         ];
         for q in anaphoric_queries {
             let ans = explainer
@@ -2076,6 +2114,7 @@ mod tests {
             "Tell me Python quicksort",
             "Tell me a story about trains",
             "What is the meaning of quantum physics?",
+            "Give an example of quantum physics",
         ] {
             let ans = explainer
                 .ask_question(oos, AgeGroup::Youth, Language::English, Some(1))

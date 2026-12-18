@@ -4,12 +4,15 @@
 
 use crate::components::ContentPlaybackButton;
 use crate::components::icons::{MicIcon, ReplayIcon, SearchIcon, SpeakerIcon, StopSquareIcon};
-use crate::copy::{mask_game_blank, paginate_sentences, tr};
+use crate::copy::{
+    english_couplet_display, is_script_pure_for_lang, mask_game_blank, paginate_sentences,
+    search_hit_preview_text, search_hit_speak_text, tr,
+};
 use crate::state::{AppContext, is_voice_active, is_voice_cancellable};
 use dioxus::prelude::*;
 use kural_core::{
-    AudioPlaybackStatus, AudioState, BackendCommand, Language, ModalKind, SearchTab, SpeakTarget,
-    VoiceReplayMode,
+    ActiveFilter, AiTurnStage, AudioPlaybackStatus, AudioState, BackendCommand, Language,
+    ModalKind, SearchTab, SpeakTarget, VoiceReplayMode,
 };
 
 #[component]
@@ -88,7 +91,8 @@ fn ModalHeader(title: String, #[props(default)] badge: Option<String>) -> Elemen
 #[component]
 fn SearchModal(initial_tab: SearchTab) -> Element {
     let ctx = use_context::<AppContext>();
-    let lang = ctx.lang();
+    let snap = ctx.snapshot.read().clone();
+    let lang = snap.prefs.lang;
 
     let mut active_tab = use_signal(|| initial_tab);
     let mut query_text = use_signal(String::new);
@@ -97,8 +101,39 @@ fn SearchModal(initial_tab: SearchTab) -> Element {
     let mut selected_div: Signal<Option<u8>> = use_signal(|| None);
     let mut selected_adh: Signal<Option<u8>> = use_signal(|| None);
 
+    let mut last_search_reset_key = use_signal(|| (snap.screen, initial_tab));
+    use_effect(move || {
+        let snap_now = ctx.snapshot.read();
+        let is_search_open = matches!(snap_now.modal, Some(ModalKind::Search { .. }));
+        let next_tab = match snap_now.modal {
+            Some(ModalKind::Search { initial_tab: t }) => t,
+            _ => initial_tab,
+        };
+        let key = (snap_now.screen, next_tab);
+        if !is_search_open || *last_search_reset_key.peek() != key {
+            last_search_reset_key.set(key);
+            selected_div.set(None);
+            selected_adh.set(None);
+            active_tab.set(next_tab);
+            res_page.set(0);
+            div_page.set(0);
+        }
+    });
+
     let outcome = ctx.search_outcome.read().clone();
     let catalog = ctx.backend.read().catalog().clone();
+
+    let active_div_filter = (*selected_div.read()).or_else(|| match snap.active_filter {
+        Some(ActiveFilter::Division(d)) => Some(d),
+        _ => None,
+    });
+    let active_div_label = active_div_filter.and_then(|div_id| {
+        catalog
+            .divisions
+            .iter()
+            .find(|d| d.id == div_id)
+            .map(|d| tr(lang, &d.name_ta, &d.name_en).to_string())
+    });
 
     let submit_label = tr(lang, "இதைக் கருதினீர்களா:", "Did you mean:");
 
@@ -111,6 +146,8 @@ fn SearchModal(initial_tab: SearchTab) -> Element {
                     class: if *active_tab.read() == SearchTab::Query { "modal-tab-btn active" } else { "modal-tab-btn" },
                     onclick: move |_| {
                         active_tab.set(SearchTab::Query);
+                        selected_div.set(None);
+                        selected_adh.set(None);
                         res_page.set(0);
                     },
                     "{tr(lang, \"தேடல்\", \"Search\")}"
@@ -120,6 +157,8 @@ fn SearchModal(initial_tab: SearchTab) -> Element {
                     class: if *active_tab.read() == SearchTab::Divisions { "modal-tab-btn active" } else { "modal-tab-btn" },
                     onclick: move |_| {
                         active_tab.set(SearchTab::Divisions);
+                        selected_div.set(None);
+                        selected_adh.set(None);
                         div_page.set(0);
                     },
                     "{tr(lang, \"பால்கள் & அதிகாரம்\", \"Paals & Chapters\")}"
@@ -136,21 +175,43 @@ fn SearchModal(initial_tab: SearchTab) -> Element {
                         oninput: move |e| query_text.set(e.value()),
                         onkeydown: move |e| {
                             if e.key() == Key::Enter {
-                                run_search(ctx, res_page, *selected_div.read(), query_text.read().clone());
+                                run_search(ctx, res_page, active_div_filter, query_text.read().clone());
                             }
                         },
                     }
                     button {
                         r#type: "button",
                         class: "royal-btn action-pill-btn action-pill-primary",
-                        onclick: move |_| run_search(ctx, res_page, *selected_div.read(), query_text.read().clone()),
+                        onclick: move |_| run_search(ctx, res_page, active_div_filter, query_text.read().clone()),
                         SearchIcon {}
                         span { "{tr(lang, \"தேடு\", \"Go\")}" }
                     }
                 }
 
+                if let Some(div_name) = active_div_label {
+                    div { style: "display:flex; align-items:center; gap:6px; flex-wrap:wrap;",
+                        button {
+                            id: "search-div-filter-chip",
+                            r#type: "button",
+                            class: "filter-banner-chip",
+                            aria_label: tr(lang, "பிரிவு வடிகட்டியை நீக்கு", "Clear division filter"),
+                            onclick: move |_| {
+                                selected_div.set(None);
+                                if matches!(snap.active_filter, Some(ActiveFilter::Division(_))) {
+                                    ctx.dispatch(BackendCommand::ClearFilter);
+                                }
+                                let q = query_text.read().clone();
+                                if !q.trim().is_empty() {
+                                    run_search(ctx, res_page, None, q);
+                                }
+                            },
+                            "{div_name} ×"
+                        }
+                    }
+                }
+
                 if let Some(out) = outcome {
-                    if let Some(suggest) = out.did_you_mean.clone() {
+                    if let Some(suggest) = out.did_you_mean.clone().filter(|s| is_script_pure_for_lang(lang, s)) {
                         {
                             let suggest_click = suggest.clone();
                             rsx! {
@@ -159,7 +220,7 @@ fn SearchModal(initial_tab: SearchTab) -> Element {
                                     class: "tag-chip",
                                     onclick: move |_| {
                                         query_text.set(suggest_click.clone());
-                                        run_search(ctx, res_page, *selected_div.read(), suggest_click.clone());
+                                        run_search(ctx, res_page, active_div_filter, suggest_click.clone());
                                     },
                                     "{submit_label} {suggest}"
                                 }
@@ -173,7 +234,7 @@ fn SearchModal(initial_tab: SearchTab) -> Element {
                         }
                     } else {
                         {
-                            let per_page = if out.did_you_mean.is_some() { 2_usize } else { 3_usize };
+                            let per_page = if out.did_you_mean.as_deref().is_some_and(|s| is_script_pure_for_lang(lang, s)) { 2_usize } else { 3_usize };
                             let total_pages = out.hits.len().div_ceil(per_page).max(1);
                             let safe = (*res_page.read()).min(total_pages - 1);
                             let slice = &out.hits[safe * per_page..((safe + 1) * per_page).min(out.hits.len())];
@@ -183,16 +244,10 @@ fn SearchModal(initial_tab: SearchTab) -> Element {
                                         {
                                             let num = hit.kural.number;
                                             let adh = tr(lang, &hit.kural.adhikaram_ta, &hit.kural.adhikaram_en);
-                                            let speak_text = match lang {
-                                                Language::Tamil => format!("{} {}", hit.kural.line1_ta, hit.kural.line2_ta),
-                                                Language::English => {
-                                                    if hit.kural.translation_en.trim().is_empty() {
-                                                        format!("{} {}", hit.kural.line1_ta, hit.kural.line2_ta)
-                                                    } else {
-                                                        hit.kural.translation_en.clone()
-                                                    }
-                                                }
-                                            };
+                                            let preview = search_hit_preview_text(&hit.kural, lang);
+                                            let preview_cls = if lang == Language::English { "" } else { "font-kural" };
+                                            let preview_lang = if lang == Language::English { "en" } else { "ta" };
+                                            let speak_text = search_hit_speak_text(&hit.kural, lang);
                                             rsx! {
                                                 div {
                                                     key: "{num}",
@@ -206,7 +261,7 @@ fn SearchModal(initial_tab: SearchTab) -> Element {
                                                         },
                                                         span { class: "truncate",
                                                             strong { "#{num} " }
-                                                            span { class: "font-kural", lang: "ta", "{hit.kural.line1_ta}" }
+                                                            span { class: "{preview_cls}", lang: "{preview_lang}", "{preview}" }
                                                         }
                                                         span { class: "tag-chip", style: "flex-shrink:0;", "{adh}" }
                                                     }
@@ -296,16 +351,10 @@ fn SearchModal(initial_tab: SearchTab) -> Element {
                                 for k in slice {
                                     {
                                         let num = k.number;
-                                        let speak_text = match lang {
-                                            Language::Tamil => format!("{} {}", k.line1_ta, k.line2_ta),
-                                            Language::English => {
-                                                if k.translation_en.trim().is_empty() {
-                                                    format!("{} {}", k.line1_ta, k.line2_ta)
-                                                } else {
-                                                    k.translation_en.clone()
-                                                }
-                                            }
-                                        };
+                                        let preview = search_hit_preview_text(k, lang);
+                                        let preview_cls = if lang == Language::English { "" } else { "font-kural" };
+                                        let preview_lang = if lang == Language::English { "en" } else { "ta" };
+                                        let speak_text = search_hit_speak_text(k, lang);
                                         rsx! {
                                             div {
                                                 key: "{num}",
@@ -319,7 +368,7 @@ fn SearchModal(initial_tab: SearchTab) -> Element {
                                                     },
                                                     span { class: "truncate",
                                                         strong { "#{num} " }
-                                                        span { class: "font-kural", lang: "ta", "{k.line1_ta}" }
+                                                        span { class: "{preview_cls}", lang: "{preview_lang}", "{preview}" }
                                                     }
                                                 }
                                                 button {
@@ -502,19 +551,36 @@ fn AiChatModal(seed_kural: Option<u16>) -> Element {
     let voice_cancellable = is_voice_cancellable(snap.audio_state);
     let is_speaking = snap.audio_state == AudioState::PlayingTts;
     let answer = ctx.ai_answer.read().clone();
+    let ai_stage = snap.ai_stage;
 
     let mut prompt = use_signal(String::new);
     let mut ans_page = use_signal(|| 0_usize);
-    let mut last_ans_len = use_signal(|| 0_usize);
+    let mut last_reset_key = use_signal(|| (seed_kural, lang, 0_u64, 0_usize, 0_usize));
     use_effect(move || {
-        let len = ctx
-            .ai_answer
-            .read()
+        let snap_now = ctx.snapshot.read();
+        let active_seed = match snap_now.modal {
+            Some(ModalKind::AiChat { seed_kural: s }) => s,
+            _ => seed_kural,
+        };
+        let ans_sig = ctx.ai_answer.read();
+        let ans_len = ans_sig
             .as_ref()
-            .map(|a| a.answer_ta.len() + a.answer_en.len())
+            .map(|a| a.answer_ta.len() ^ a.answer_en.len().rotate_left(7))
             .unwrap_or(0);
-        if *last_ans_len.peek() != len {
-            last_ans_len.set(len);
+        let turn_key = snap_now
+            .recent_voice_turns
+            .last()
+            .map(|t| (t.id, t.ai_text.len()))
+            .unwrap_or((0, 0));
+        let key = (
+            active_seed,
+            snap_now.prefs.lang,
+            turn_key.0,
+            turn_key.1,
+            ans_len,
+        );
+        if *last_reset_key.peek() != key {
+            last_reset_key.set(key);
             ans_page.set(0);
         }
     });
@@ -524,7 +590,7 @@ fn AiChatModal(seed_kural: Option<u16>) -> Element {
         ("வாழ்க்கை உதாரணம்", "Give a life example"),
         ("திருவள்ளுவர் யார்?", "Who is Thiruvalluvar?"),
     ];
-    let has_answer = answer.is_some();
+    let has_answer = answer.is_some() || ai_stage != AiTurnStage::Idle;
     let auto_speak_on = snap.auto_speak_text;
     let voice_loop_on = snap.voice_to_voice_loop;
     let latest_turn = snap.recent_voice_turns.last().cloned();
@@ -549,14 +615,18 @@ fn AiChatModal(seed_kural: Option<u16>) -> Element {
     } else {
         tr(lang, "🎙️ தொடர்: இல்", "🎙️ Loop: OFF")
     };
+    let replay_badge = snap
+        .active_replay_label
+        .clone()
+        .filter(|s| is_script_pure_for_lang(lang, s));
 
     rsx! {
         ModalHeader {
             title: match seed_kural {
-                Some(n) => format!("{} (#{n})", tr(lang, "வள்ளுவர் AI உரையாடல்", "Ask Valluvar AI")),
-                None => tr(lang, "வள்ளுவர் AI உரையாடல்", "Ask Valluvar AI").to_string(),
+                Some(n) => format!("{} (#{n})", tr(lang, "வள்ளுவர் அறிவுத்துணை", "Ask Valluvar AI")),
+                None => tr(lang, "வள்ளுவர் அறிவுத்துணை", "Ask Valluvar AI").to_string(),
             },
-            badge: snap.active_replay_label.clone(),
+            badge: replay_badge,
         }
         div { class: if has_answer { "modal-body ai-modal-has-answer" } else { "modal-body" },
             div { class: "ai-input-bar",
@@ -572,7 +642,7 @@ fn AiChatModal(seed_kural: Option<u16>) -> Element {
                         if voice_cancellable {
                             ctx.dispatch(BackendCommand::CancelVoice);
                         } else {
-                            ctx.dispatch(BackendCommand::StartVoiceCommand);
+                            ctx.dispatch(BackendCommand::StartModalVoiceCommand);
                         }
                     },
                     MicIcon { size: 22 }
@@ -639,26 +709,73 @@ fn AiChatModal(seed_kural: Option<u16>) -> Element {
                 }
             }
 
-            if let Some(ans) = answer {
+            if ai_stage != AiTurnStage::Idle {
                 {
-                    let body = crate::state::resolve_visible_answer_body(lang, &ans);
+                    let stage_label = match ai_stage {
+                        AiTurnStage::Listening => tr(lang, "கேட்கிறேன்… பேசுங்கள்", "Listening… Speak now"),
+                        AiTurnStage::Capturing => tr(lang, "குரல் பதிவாகிறது…", "Capturing speech…"),
+                        AiTurnStage::Transcribing => tr(lang, "பேச்சை எழுத்தாக்குகிறேன்…", "Transcribing…"),
+                        AiTurnStage::Searching => tr(lang, "குறள்களில் தேடுகிறேன்…", "Searching Kurals…"),
+                        AiTurnStage::Thinking => tr(lang, "பதில் உருவாக்குகிறேன்…", "Thinking…"),
+                        AiTurnStage::Idle => "",
+                    };
+                    let pending_q = snap
+                        .pending_ai_query
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && is_script_pure_for_lang(lang, s))
+                        .map(ToOwned::to_owned);
+                    rsx! {
+                        div {
+                            id: "ai-live-stage",
+                            class: "royal-subcard",
+                            role: "status",
+                            aria_live: "polite",
+                            style: "display:flex; flex-direction:column; gap:4px; padding:8px 12px;",
+                            p { style: "font-size:13.5px; font-weight:800; color:var(--primary); margin:0;",
+                                "{stage_label}"
+                            }
+                            if let Some(pq) = pending_q {
+                                p { class: "truncate", style: "font-size:12.5px; opacity:0.82; margin:0;",
+                                    "“{pq}”"
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some(ans) = answer {
+                {
+                    let raw_body = crate::state::resolve_visible_answer_body(lang, &ans);
+                    let body = if raw_body.trim().is_empty() {
+                        tr(
+                            lang,
+                            "இந்தக் கேள்விக்குத் தமிழ் பதில் இல்லை — மீண்டும் கேட்கவும்.",
+                            "No English answer for this turn yet — please ask again.",
+                        )
+                    } else {
+                        raw_body
+                    };
                     let pages = paginate_sentences(body, 90);
                     let safe = (*ans_page.read()).min(pages.len().saturating_sub(1));
                     let speak_body = body.trim().to_string();
                     let speak_label = seed_kural.map(|n| format!("#{n}"));
-                    let heard_text = latest_turn
+                    let heard_entry = latest_turn
                         .as_ref()
-                        .map(|t| t.user_text.trim().to_string())
-                        .filter(|t| !t.is_empty());
+                        .filter(|t| {
+                            !t.ai_text.trim().is_empty()
+                                && !t.user_text.trim().is_empty()
+                                && is_script_pure_for_lang(lang, &t.user_text)
+                        })
+                        .map(|t| (t.has_user_audio, t.user_text.trim().to_string()));
                     rsx! {
                         div {
                             class: if ans.out_of_scope { "royal-fallback-banner ai-answer-card" } else { "royal-subcard ai-answer-card" },
                             style: "flex:1; min-height:0; display:flex; flex-direction:column; justify-content:space-between; gap:6px;",
-                            if let Some(heard) = heard_text {
+                            if let Some((is_voice_turn, heard)) = heard_entry {
                                 p {
                                     class: "desktop-only truncate",
                                     style: "font-size:12px; opacity:0.72; margin:0;",
-                                    "🎤 {heard}"
+                                    if is_voice_turn { "🎤 {heard}" } else { "💬 {heard}" }
                                 }
                             }
                             p { style: "font-size:14px; line-height:1.45;", "{pages[safe]}" }
@@ -667,7 +784,16 @@ fn AiChatModal(seed_kural: Option<u16>) -> Element {
                                     for cited in &ans.cited_kurals {
                                         {
                                             let num = cited.kural.number;
-                                            let snippet = cited.kural.line1_ta.clone();
+                                            let snippet = match lang {
+                                                Language::Tamil => cited.kural.line1_ta.clone(),
+                                                Language::English => english_couplet_display(cited),
+                                            };
+                                            let snippet_cls = if lang == Language::English {
+                                                "truncate desktop-only"
+                                            } else {
+                                                "font-kural truncate desktop-only"
+                                            };
+                                            let snippet_lang = if lang == Language::English { "en" } else { "ta" };
                                             rsx! {
                                                 button {
                                                     key: "{num}",
@@ -679,7 +805,7 @@ fn AiChatModal(seed_kural: Option<u16>) -> Element {
                                                         ctx.dispatch(BackendCommand::CloseModal);
                                                     },
                                                     span { "#{num} " }
-                                                    span { class: "font-kural truncate desktop-only", lang: "ta", style: "max-width:150px;", "{snippet}" }
+                                                    span { class: "{snippet_cls}", lang: "{snippet_lang}", style: "max-width:150px;", "{snippet}" }
                                                 }
                                             }
                                         }
@@ -785,13 +911,13 @@ fn AiChatModal(seed_kural: Option<u16>) -> Element {
                                     r#type: "button",
                                     class: "voice-replay-btn",
                                     disabled: !has_ai,
-                                    aria_label: tr(lang, "AI பதிலை மீண்டும் போடு", "Replay AI Reply"),
+                                    aria_label: tr(lang, "அறிவுத்துணை பதிலை மீண்டும் போடு", "Replay AI Reply"),
                                     onclick: move |_| ctx.dispatch(BackendCommand::ReplayVoiceTurn {
                                         turn_id: Some(turn_id),
                                         mode: VoiceReplayMode::AiReplyOnly,
                                     }),
                                     SpeakerIcon {}
-                                    span { class: "desktop-only", "{tr(lang, \"AI பதில்\", \"AI Reply\")}" }
+                                    span { class: "desktop-only", "{tr(lang, \"அறிவுத்துணை பதில்\", \"AI Reply\")}" }
                                     span { class: "pi-only", "{tr(lang, \"பதில்\", \"AI\")}" }
                                 }
                                 button {
@@ -932,19 +1058,28 @@ fn KidsWordGameModal() -> Element {
         &full.kural.line2_ta,
         &c.game_blank_word_ta,
     );
+    let prompt_en = if c.simple_meaning_en.trim().is_empty() {
+        "Tap the matching meaning below."
+    } else {
+        c.simple_meaning_en.trim()
+    };
 
     rsx! {
         ModalHeader { title: tr(lang, "🎮 சொல் நிரப்பு விளையாட்டு", "🎮 Word Fill Game").to_string() }
         div { class: "modal-body", style: "justify-content:space-between;",
             div { style: "text-align:center;",
-                p { class: "font-kural", style: "font-size:15px; line-height:1.45; font-weight:700;", lang: "ta",
-                    "{masked_1}"
-                    br {}
-                    "{masked_2}"
-                }
-                if lang == kural_core::Language::English {
-                    p { style: "font-size:12px; color:var(--text-muted); margin-top:2px;",
-                        "{c.simple_meaning_en}"
+                if lang == Language::English {
+                    p { style: "font-size:12px; color:var(--text-muted); font-weight:700;", lang: "en",
+                        "Choose the matching English meaning"
+                    }
+                    p { style: "font-size:14px; line-height:1.38; font-weight:800; margin-top:2px;", lang: "en",
+                        "{prompt_en}"
+                    }
+                } else {
+                    p { class: "font-kural", style: "font-size:15px; line-height:1.45; font-weight:700;", lang: "ta",
+                        "{masked_1}"
+                        br {}
+                        "{masked_2}"
                     }
                 }
             }
@@ -971,9 +1106,10 @@ fn KidsWordGameModal() -> Element {
                                         choice_idx: i,
                                     });
                                 },
-                                span { class: "font-kural", lang: "ta", "{opt_ta}" }
-                                if lang == kural_core::Language::English {
-                                    span { style: "font-size:11px; opacity:0.8;", "{opt_en}" }
+                                if lang == Language::English {
+                                    span { class: "line-clamp-2", style: "font-size:12px;", lang: "en", "{opt_en}" }
+                                } else {
+                                    span { class: "font-kural", lang: "ta", "{opt_ta}" }
                                 }
                             }
                         }
@@ -1055,7 +1191,7 @@ fn YouthQuizModal() -> Element {
             if let Some(e) = eval {
                 p { style: "text-align:center; font-size:12.5px; font-weight:800;",
                     if e.correct {
-                        "🔥 {tr(lang, \"சரி!\", \"Correct!\")} +20 XP • {snap.youth_progress.quiz_xp} XP"
+                        "🔥 {tr(lang, \"சரி!\", \"Correct!\")} +20 {tr(lang, \"புள்ளிகள்\", \"XP\")} • {snap.youth_progress.quiz_xp} {tr(lang, \"புள்ளிகள்\", \"XP\")}"
                     } else {
                         "{tr(lang, \"சரியான விடையைப் பாருங்கள்.\", \"Check the highlighted answer.\")}"
                     }
@@ -1144,7 +1280,7 @@ fn YouthDeepDiveModal() -> Element {
                     onclick: move |_| ctx.dispatch(BackendCommand::OpenModal(ModalKind::AiChat {
                         seed_kural: Some(kural_num),
                     })),
-                    "🤖 {tr(lang, \"AI கேள்\", \"Ask AI\")}"
+                    "🤖 {tr(lang, \"அறிவுத்துணை\", \"Ask AI\")}"
                 }
             }
         }

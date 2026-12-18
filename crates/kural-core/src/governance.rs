@@ -12,8 +12,8 @@ use std::path::{Component, Path, PathBuf};
 /// Governance schema version recorded in `models/manifest.json` and SQLite `db_meta`.
 pub const GOVERNANCE_SCHEMA_VERSION: u32 = 1;
 
-/// Configuration schema version for `config.toml` and release packages (`v1.2.0`).
-pub const CONFIG_SCHEMA_VERSION: &str = "1.2.0";
+/// Configuration schema version for `config.toml` and release packages (`v2.0.0`).
+pub const CONFIG_SCHEMA_VERSION: &str = "2.0.0";
 
 /// Canonical scholar & open-weight attribution notice recorded in SQLite `db_meta`.
 pub const SCHOLAR_ATTRIBUTION_NOTICE: &str = "Classical Tamil & English Thirukkural commentaries (Mu. Va., Solomon Pappiah, Kalaignar M. Karunanidhi, Parimelazhagar) and offline Sherpa-ONNX / Model2Vec open weights; inspect models/manifest.json for full provenance.";

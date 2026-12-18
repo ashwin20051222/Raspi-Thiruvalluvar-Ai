@@ -36,24 +36,74 @@ const fn is_tamil_combining_sign(c: char) -> bool {
     matches!(c, '\u{0BBE}'..='\u{0BCD}')
 }
 
-/// Normalize an arbitrary utterance into NFC lowercase, replacing `-` and `.` separators cleanly
-/// while preserving Tamil script and collapsing consecutive duplicate Tamil combining vowel signs
+/// Check whether `c` is an ASCII or Tamil decimal digit (`0..=9` or `௦..=௯`).
+#[inline]
+const fn is_digit_char(c: char) -> bool {
+    c.is_ascii_digit() || matches!(c, '\u{0BE6}'..='\u{0BEF}')
+}
+
+/// Check whether `c` is a non-digit letter or Tamil character preserved in tokens.
+#[inline]
+fn is_letter_char(c: char) -> bool {
+    is_token_char(c) && !is_digit_char(c)
+}
+
+/// Check whether a digit-adjacent letter suffix is an English/Tamil ordinal marker that should
+/// remain attached to its number token (e.g. `"481st"`, `"135வது"`, `"135ம்"`).
+fn is_attached_ordinal_suffix(run: &str) -> bool {
+    matches!(run, "st" | "nd" | "rd" | "th" | "வது" | "ஆவது" | "ஆம்" | "ம்")
+}
+
+/// Collect the contiguous letter run starting at `chars[start]`, collapsing duplicate Tamil
+/// combining vowel signs to match normalized token output.
+fn collect_letter_run(chars: &[char], start: usize) -> String {
+    let mut run = String::new();
+    let mut prev: Option<char> = None;
+    for &ch in &chars[start..] {
+        if !is_letter_char(ch) {
+            break;
+        }
+        if is_tamil_combining_sign(ch) && prev == Some(ch) {
+            continue;
+        }
+        run.push(ch);
+        prev = Some(ch);
+    }
+    run
+}
+
+/// Normalize an arbitrary utterance into NFC lowercase, replacing `-`, `.`, `_`, `:`, `,`, `/`,
+/// `(`, `)`, `;` with spaces, splitting letter<->digit boundaries (preserving ordinal suffixes like
+/// `"481st"`, `"135வது"`, `"135ம்"`), and collapsing consecutive duplicate Tamil combining vowel signs
 /// (CTC repeated-matra artifacts such as `"டவென்டிி"` -> `"டவென்டி"`).
 pub(crate) fn normalize_for_matching(raw: &str) -> String {
     let nfc = normalize_nfc_trimmed(raw);
-    let mut out = String::with_capacity(nfc.len());
+    let lower_chars: Vec<char> = nfc.chars().flat_map(char::to_lowercase).collect();
+    let mut out = String::with_capacity(nfc.len() + 8);
     let mut prev_space = true;
     let mut prev_ch: Option<char> = None;
 
-    for ch in nfc.chars().flat_map(char::to_lowercase) {
+    for (idx, &ch) in lower_chars.iter().enumerate() {
         if is_token_char(ch) {
+            if !prev_space && let Some(prev) = prev_ch {
+                let split_letter_to_digit = is_letter_char(prev) && is_digit_char(ch);
+                let split_digit_to_letter = is_digit_char(prev)
+                    && is_letter_char(ch)
+                    && !is_attached_ordinal_suffix(&collect_letter_run(&lower_chars, idx));
+                if split_letter_to_digit || split_digit_to_letter {
+                    out.push(' ');
+                }
+            }
             if is_tamil_combining_sign(ch) && prev_ch == Some(ch) {
                 continue;
             }
             out.push(ch);
             prev_ch = Some(ch);
             prev_space = false;
-        } else if (ch.is_whitespace() || ch == '-' || ch == '.' || ch == '_') && !prev_space {
+        } else if (ch.is_whitespace()
+            || matches!(ch, '-' | '.' | '_' | ':' | ',' | '/' | '(' | ')' | ';'))
+            && !prev_space
+        {
             out.push(' ');
             prev_ch = Some(' ');
             prev_space = true;
@@ -144,6 +194,37 @@ pub fn fuzzy_phrase_matches(input: &str, candidate: &str) -> bool {
     false
 }
 
+/// Strip orphaned STT filler tokens (`"ura"`, `"ural"`, `"curl"`, `"cura"`, `"curah"`,
+/// `"cure"`, `"qura"`) ONLY when immediately preceding a number token (e.g., `"explain ural 135"`
+/// -> `"explain 135"`), preserving ordinary prose like `"curl hair"`.
+pub fn strip_orphaned_stt_filler(raw: &str) -> String {
+    let nfc = normalize_nfc_trimmed(raw);
+    if nfc.is_empty() {
+        return nfc;
+    }
+    let raw_words: Vec<&str> = nfc.split_whitespace().collect();
+    let mut kept = Vec::with_capacity(raw_words.len());
+
+    for (idx, &word) in raw_words.iter().enumerate() {
+        let norm_tok = normalize_for_matching(word);
+        let is_filler = matches!(
+            norm_tok.as_str(),
+            "ura" | "ural" | "curl" | "cura" | "curah" | "cure" | "qura"
+        );
+        let followed_by_number = is_filler
+            && raw_words.get(idx + 1).is_some_and(|next| {
+                let next_norm = normalize_for_matching(next);
+                let first_tok = next_norm.split_whitespace().next().unwrap_or("");
+                classify_number_token(first_tok).is_some()
+            });
+        if !followed_by_number {
+            kept.push(word);
+        }
+    }
+
+    if kept.is_empty() { nfc } else { kept.join(" ") }
+}
+
 /// Return `true` when the raw utterance is clearly a general question or explanation request
 /// that must route to `AskAiQuestion` rather than being hijacked by command keywords.
 pub fn is_likely_question(raw: &str) -> bool {
@@ -161,22 +242,83 @@ pub fn is_likely_question(raw: &str) -> bool {
         return false;
     }
 
-    let first = words[0];
     const EN_QUESTION_STARTERS: &[&str] = &[
         "what", "whats", "why", "how", "who", "whose", "whom", "where", "when", "which", "explain",
         "describe", "define", "does", "did", "is", "are", "was", "were",
     ];
+    const PREFIX_FILLERS: &[&str] = &[
+        "please",
+        "kindly",
+        "ok",
+        "okay",
+        "hey",
+        "hi",
+        "hello",
+        "um",
+        "uh",
+        "தயவுசெய்து",
+    ];
+
+    let mut start_idx = 0usize;
+    while start_idx < words.len() {
+        let w = words[start_idx];
+        let is_orphaned_question_filler = matches!(w, "ura" | "ural" | "curl")
+            && words
+                .get(start_idx + 1)
+                .is_some_and(|next| EN_QUESTION_STARTERS.contains(next) || *next == "tell");
+        if PREFIX_FILLERS.contains(&w) || is_orphaned_question_filler {
+            start_idx += 1;
+        } else {
+            break;
+        }
+    }
+
+    let rest_words = &words[start_idx..];
+    if rest_words.is_empty() {
+        return false;
+    }
+
+    let first = rest_words[0];
     if EN_QUESTION_STARTERS.contains(&first) {
         return true;
     }
 
-    if norm.starts_with("tell me about ")
-        || norm.starts_with("can you explain")
-        || norm.starts_with("could you explain")
-        || norm.starts_with("can you tell")
-        || norm.starts_with("could you tell")
-        || norm.starts_with("would you explain")
-        || norm.starts_with("do you know")
+    let rest_norm = rest_words.join(" ");
+    if rest_norm.starts_with("tell me about ")
+        || rest_norm.starts_with("tell me a kural about ")
+        || rest_norm.starts_with("tell me kural about ")
+        || rest_norm.starts_with("tell me a cure about ")
+        || rest_norm.starts_with("tell me a cure all about ")
+        || rest_norm.starts_with("tell me cure all about ")
+        || rest_norm.starts_with("tell me a cura about ")
+        || rest_norm.starts_with("tell me a cural about ")
+        || rest_norm.starts_with("tell me a kural on ")
+        || rest_norm.starts_with("tell me kural on ")
+        || rest_norm.starts_with("tell me a cure on ")
+        || rest_norm.starts_with("tell me more about ")
+        || rest_norm.starts_with("tell me what ")
+        || rest_norm.starts_with("tell me why ")
+        || rest_norm.starts_with("tell me how ")
+        || rest_norm.starts_with("tell me meaning")
+        || rest_norm.starts_with("tell me the meaning")
+        || rest_norm.starts_with("kural about ")
+        || rest_norm.starts_with("kurals about ")
+        || rest_norm.starts_with("cure about ")
+        || rest_norm.starts_with("cura about ")
+        || rest_norm.starts_with("thirukkural about ")
+        || rest_norm.starts_with("couplet about ")
+        || rest_norm.starts_with("verse about ")
+        || rest_norm.starts_with("kural on ")
+        || rest_norm.starts_with("kurals on ")
+        || rest_norm.starts_with("thirukkural on ")
+        || rest_norm.starts_with("meaning of ")
+        || rest_norm.starts_with("can you explain")
+        || rest_norm.starts_with("could you explain")
+        || rest_norm.starts_with("can you tell")
+        || rest_norm.starts_with("could you tell")
+        || rest_norm.starts_with("would you explain")
+        || rest_norm.starts_with("would you tell")
+        || rest_norm.starts_with("do you know")
     {
         return true;
     }
@@ -204,6 +346,13 @@ pub fn is_likely_question(raw: &str) -> bool {
         return true;
     }
 
+    if words.len() >= 2
+        && words.contains(&"பொருள்")
+        && !words.iter().any(|w| matches!(*w, "வாசி" | "படி" | "பால்"))
+    {
+        return true;
+    }
+
     if nfc.ends_with('?') && words.len() >= 2 {
         let is_nav = matches!(first, "open" | "show" | "go" | "திற" | "காட்டு");
         if !is_nav {
@@ -221,6 +370,7 @@ fn parse_digit_token(tok: &str) -> Option<u32> {
         .strip_suffix("வது")
         .or_else(|| tok.strip_suffix("ஆவது"))
         .or_else(|| tok.strip_suffix("ஆம்"))
+        .or_else(|| tok.strip_suffix("ம்"))
         .unwrap_or(tok);
 
     for suffix in ["st", "nd", "rd", "th"] {
@@ -787,8 +937,8 @@ fn parse_number_span_with_opts(tokens: &[&str], allow_two_digit_seq: bool) -> Op
             break;
         }
 
-        // Handle trailing standalone Tamil ordinal marker ("481 வது", "10 ஆம்")
-        if saw_value && matches!(tok, "வது" | "ஆவது" | "ஆம்") {
+        // Handle trailing standalone Tamil ordinal marker ("481 வது", "10 ஆம்", "135 ம்")
+        if saw_value && matches!(tok, "வது" | "ஆவது" | "ஆம்" | "ம்") {
             last_non_connector_consumed = idx + 1;
             break;
         }
@@ -1073,15 +1223,18 @@ pub fn parse_quiz_choice(raw: &str) -> Option<u8> {
 fn is_kural_anchor(tok: &str) -> bool {
     const KURAL_ANCHORS: &[&str] = &[
         "kural",
+        "kural's",
         "kurals",
         "couplet",
         "verse",
         "thirukkural",
+        "thirukkural's",
         "thirukural",
         "ural",
         "ura",
         "ure",
         "curl",
+        "curle",
         "curial",
         "coral",
         "koral",
@@ -1091,8 +1244,25 @@ fn is_kural_anchor(tok: &str) -> bool {
         "kuril",
         "gural",
         "quarrel",
+        "cura",
+        "curah",
+        "cure",
+        "qura",
+        "tierra",
+        "q",
         "குறள்",
+        "குறளின்",
+        "குறளுக்கு",
+        "குறளில்",
+        "குறளை",
+        "குறளோ",
+        "குறளா",
         "திருக்குறள்",
+        "திருக்குறளின்",
+        "திருக்குறளுக்கு",
+        "திருக்குறளில்",
+        "திருக்குறளை",
+        "திருக்குறளோ",
         "குரல்",
         "குறல்",
         "குறால்",
@@ -1184,6 +1354,129 @@ fn is_polite_or_connector(tok: &str) -> bool {
     )
 }
 
+fn is_temporal_unit_or_math_word(tok: &str) -> bool {
+    matches!(
+        tok,
+        "year"
+            | "years"
+            | "month"
+            | "months"
+            | "week"
+            | "weeks"
+            | "day"
+            | "days"
+            | "hour"
+            | "hours"
+            | "minute"
+            | "minutes"
+            | "seconds"
+            | "today"
+            | "tomorrow"
+            | "yesterday"
+            | "rupee"
+            | "rupees"
+            | "rs"
+            | "inr"
+            | "usd"
+            | "dollar"
+            | "dollars"
+            | "percent"
+            | "article"
+            | "section"
+            | "page"
+            | "version"
+            | "windows"
+            | "http"
+            | "times"
+            | "plus"
+            | "minus"
+            | "multiplied"
+            | "divided"
+            | "feet"
+            | "ft"
+            | "km"
+            | "kg"
+            | "age"
+            | "ஆண்டு"
+            | "வருடம்"
+            | "மாதம்"
+            | "வாரம்"
+            | "நாள்"
+            | "ரூபாய்"
+            | "சதவீதம்"
+            | "பக்கம்"
+            | "பிரிவு"
+            | "வயது"
+    )
+}
+
+fn is_question_intent_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "explain"
+            | "meaning"
+            | "explanation"
+            | "describe"
+            | "define"
+            | "mean"
+            | "means"
+            | "what"
+            | "whats"
+            | "tell"
+            | "about"
+            | "say"
+            | "says"
+            | "summary"
+            | "moral"
+            | "story"
+            | "example"
+            | "விளக்கம்"
+            | "விளக்கு"
+            | "விளக்குங்கள்"
+            | "விளக்குக"
+            | "பொருள்"
+            | "பற்றி"
+            | "குறித்து"
+            | "என்ன"
+            | "என்றால்"
+            | "அர்த்தம்"
+            | "கருத்து"
+            | "உரை"
+            | "உதாரணம்"
+            | "கதை"
+    )
+}
+
+fn is_question_companion_token(tok: &str) -> bool {
+    is_polite_or_connector(tok)
+        || is_nav_number_anchor(tok)
+        || matches!(
+            tok,
+            "can"
+                | "could"
+                | "would"
+                | "you"
+                | "of"
+                | "for"
+                | "in"
+                | "on"
+                | "is"
+                | "does"
+                | "do"
+                | "a"
+                | "an"
+                | "simple"
+                | "life"
+                | "tamil"
+                | "english"
+                | "எனக்கு"
+                | "எளிய"
+                | "வாழ்க்கை"
+                | "தமிழ்"
+                | "ஆங்கிலம்"
+        )
+}
+
 /// Extract an anchored Kural, anchored Adhikaram, or bare standalone number from `raw`.
 pub fn extract_anchored_number(raw: &str) -> Option<AnchoredNumber> {
     let nfc = normalize_nfc_trimmed(raw);
@@ -1209,11 +1502,18 @@ pub fn extract_anchored_number(raw: &str) -> Option<AnchoredNumber> {
             return Some(AnchoredNumber::Kural(n));
         }
     }
+    let lower_nfc: String = nfc.chars().flat_map(char::to_lowercase).collect();
+    let has_possessive_kural = lower_nfc.contains("kural's")
+        || lower_nfc.contains("kural’s")
+        || lower_nfc.contains("thirukkural's")
+        || lower_nfc.contains("thirukkural’s");
     let norm = normalize_for_matching(&nfc);
     let tokens: Vec<&str> = norm.split_whitespace().collect();
     if tokens.is_empty() {
         return None;
     }
+
+    let has_temporal_or_unit = tokens.iter().any(|t| is_temporal_unit_or_math_word(t));
 
     // 1. Scan for an explicit Adhikaram anchor adjacent to a number span.
     for i in 0..tokens.len() {
@@ -1241,6 +1541,10 @@ pub fn extract_anchored_number(raw: &str) -> Option<AnchoredNumber> {
     // 2. Scan for an explicit Kural anchor adjacent to a number span.
     for i in 0..tokens.len() {
         if is_kural_anchor(tokens[i]) {
+            let singular_anchor = tokens[i] != "kurals" || has_possessive_kural;
+            if !singular_anchor {
+                continue;
+            }
             let mut j = i + 1;
             while j < tokens.len() && matches!(tokens[j], "number" | "no" | "எண்" | "நம்பர்")
             {
@@ -1251,53 +1555,41 @@ pub fn extract_anchored_number(raw: &str) -> Option<AnchoredNumber> {
             {
                 return Some(AnchoredNumber::Kural(n));
             }
-            // Pre-nominal ordinal/number: "481st kural", "முதல் குறள்", "42 வது குறள் படி", "50th kural meaning"
-            let singular_anchor = tokens[i] != "kurals";
-            let is_explain_connector = |t: &str| {
-                matches!(
-                    t,
-                    "explain"
-                        | "meaning"
-                        | "explanation"
-                        | "describe"
-                        | "about"
-                        | "what"
-                        | "is"
-                        | "of"
-                        | "tell"
-                        | "the"
-                        | "விளக்கம்"
-                        | "பொருள்"
-                        | "பற்றி"
-                        | "குறித்து"
-                        | "விளக்கு"
-                        | "விளக்குங்கள்"
-                )
-            };
-            let tail_ok = tokens[i + 1..].iter().all(|t| {
-                is_polite_or_connector(t)
-                    || is_nav_number_anchor(t)
-                    || (singular_anchor && is_explain_connector(t))
-            });
-            if tail_ok {
-                let mut adj_end = i;
-                if adj_end > 0 && matches!(tokens[adj_end - 1], "வது" | "ஆவது" | "ஆம்")
+            // Pre-nominal ordinal/number: "481st kural", "முதல் குறள்", "135ம் குறள்",
+            // "135வது குறள் என்ன?", "what does 135th kural mean?"
+            let mut adj_end = i;
+            if adj_end > 0 && matches!(tokens[adj_end - 1], "வது" | "ஆவது" | "ஆம்" | "ம்")
+            {
+                adj_end -= 1;
+            }
+            for start in 0..adj_end {
+                if let Some((n, consumed)) =
+                    parse_number_span_with_opts(&tokens[start..adj_end], true)
+                    && start + consumed == adj_end
                 {
-                    adj_end -= 1;
-                }
-                for start in 0..adj_end {
-                    if let Some((n, consumed)) =
-                        parse_number_span_with_opts(&tokens[start..adj_end], true)
-                        && start + consumed == adj_end
+                    let is_indefinite_one_topic = n == 1
+                        && matches!(tokens[start..adj_end], ["one"] | ["ஒன்று"])
+                        && tokens[i + 1..]
+                            .iter()
+                            .any(|t| matches!(*t, "about" | "on" | "for" | "பற்றி" | "குறித்து"));
+                    if is_indefinite_one_topic {
+                        continue;
+                    }
+
+                    if (1..=1330).contains(&n) && !has_temporal_or_unit {
+                        return Some(AnchoredNumber::Kural(n));
+                    }
+
+                    let is_whitelisted = |t: &str| {
+                        is_polite_or_connector(t)
+                            || is_nav_number_anchor(t)
+                            || is_question_intent_token(t)
+                            || is_question_companion_token(t)
+                    };
+                    if tokens[i + 1..].iter().all(|t| is_whitelisted(t))
+                        && tokens[..start].iter().all(|t| is_whitelisted(t))
                     {
-                        let prefix_ok = tokens[..start].iter().all(|t| {
-                            is_polite_or_connector(t)
-                                || is_nav_number_anchor(t)
-                                || (singular_anchor && is_explain_connector(t))
-                        });
-                        if prefix_ok {
-                            return Some(AnchoredNumber::Kural(n));
-                        }
+                        return Some(AnchoredNumber::Kural(n));
                     }
                 }
             }
@@ -1337,6 +1629,41 @@ pub fn extract_anchored_number(raw: &str) -> Option<AnchoredNumber> {
         }
     }
 
+    // 4. Question-anchored Kural number in 1..=1330 without explicit "kural" word
+    // (e.g. "explain 135", "what is 135", "tell me about 135", "135 விளக்கம்", "135 பொருள்"),
+    // preserving math, years (>1330), temporal/unit nouns, and plural "kurals" guards.
+    let has_plural_guard = (!has_possessive_kural && tokens.contains(&"kurals"))
+        || tokens
+            .iter()
+            .any(|t| matches!(*t, "chapters" | "adhikarams" | "குறள்கள்" | "அதிகாரங்கள்"));
+    if !has_temporal_or_unit && !has_plural_guard {
+        for start in 0..tokens.len() {
+            if let Some((n, consumed)) = parse_number_span_with_opts(&tokens[start..], false)
+                && (1..=1330).contains(&n)
+            {
+                let mut end = start + consumed;
+                if end < tokens.len() && matches!(tokens[end], "வது" | "ஆவது" | "ஆம்" | "ம்")
+                {
+                    end += 1;
+                }
+                let surrounding = tokens[..start].iter().chain(tokens[end..].iter());
+                let mut saw_intent = false;
+                let mut all_safe = true;
+                for &t in surrounding {
+                    if is_question_intent_token(t) {
+                        saw_intent = true;
+                    } else if !is_question_companion_token(t) {
+                        all_safe = false;
+                        break;
+                    }
+                }
+                if saw_intent && all_safe {
+                    return Some(AnchoredNumber::Kural(n));
+                }
+            }
+        }
+    }
+
     None
 }
 
@@ -1356,10 +1683,12 @@ pub fn parse_spoken_kural_number(raw: &str) -> Option<u32> {
 }
 
 /// Return `true` only when the user explicitly refers deictically to the currently displayed Kural
-/// (e.g. `"this kural"`, `"இந்தக் குறள்"`, `"இதன் பொருள்"`). Prevents stale screen-Kural leakage.
+/// or uses a natural anaphoric follow-up (e.g. `"this kural"`, `"Give a life example"`,
+/// `"வாழ்க்கை உதாரணம்"`, `"simple meaning"`, `"எளிய விளக்கம்"`, `"இந்தக் குறள்"`) with no explicit
+/// Kural number present. Prevents stale screen-Kural leakage on unrelated topic queries.
 pub fn references_active_kural(raw: &str) -> bool {
     let nfc = normalize_nfc_trimmed(raw);
-    if nfc.is_empty() {
+    if nfc.is_empty() || extract_anchored_number(&nfc).is_some() {
         return false;
     }
     let lower: String = nfc.chars().flat_map(char::to_lowercase).collect();
@@ -1371,6 +1700,14 @@ pub fn references_active_kural(raw: &str) -> bool {
         "this verse",
         "current kural",
         "above kural",
+        "that kural",
+        "explain this",
+        "explain it",
+        "what does this mean",
+        "what does it mean",
+        "meaning of this",
+        "life example for this",
+        "example for this",
         "இந்தக் குறள்",
         "இந்த குறள்",
         "இக்குறள்",
@@ -1382,8 +1719,70 @@ pub fn references_active_kural(raw: &str) -> bool {
         "இந்த குறளின்",
         "இந்தக் குறளின்",
         "இக்குறளின்",
+        "இதற்கு உதாரணம்",
+        "இதற்கான உதாரணம்",
+        "அந்தக் குறள்",
+        "அந்த குறள்",
     ];
-    DEICTIC_PHRASES.iter().any(|p| collapsed.contains(p))
+    if DEICTIC_PHRASES.iter().any(|p| collapsed.contains(p)) {
+        return true;
+    }
+
+    let norm = normalize_for_matching(&nfc);
+    const FOLLOWUP_EXACT: &[&str] = &[
+        "give a life example",
+        "give life example",
+        "life example",
+        "real life example",
+        "practical example",
+        "give an example",
+        "give example",
+        "an example",
+        "example",
+        "example please",
+        "explain with example",
+        "explain with an example",
+        "simple meaning",
+        "simple explanation",
+        "explain simply",
+        "in simple words",
+        "meaning",
+        "meaning please",
+        "moral",
+        "what is the moral",
+        "takeaway",
+        "story",
+        "commentary",
+        "explain please",
+        "வாழ்க்கை உதாரணம்",
+        "ஒரு வாழ்க்கை உதாரணம்",
+        "உதாரணம்",
+        "உதாரணம் சொல்",
+        "உதாரணம் சொல்லுங்கள்",
+        "உதாரணம் கொடு",
+        "எளிய விளக்கம்",
+        "எளிய பொருள்",
+        "சுருக்கமாக சொல்",
+        "சுருக்கமான விளக்கம்",
+        "பொருள்",
+        "விளக்கம்",
+        "விளக்கு",
+        "கருத்து",
+        "நீதி",
+        "விளக்கம் சொல்",
+        "விளக்கம் சொல்லுங்கள்",
+        "பொருள் சொல்",
+        "பொருள் சொல்லுங்கள்",
+        "குட்டி கதை",
+        "கதை",
+    ];
+    FOLLOWUP_EXACT.contains(&norm.as_str())
+}
+
+/// Alias for [`references_active_kural`] checking deictic and natural anaphoric follow-ups
+/// when no explicit Kural number is present.
+pub fn is_anaphoric_followup(raw: &str) -> bool {
+    references_active_kural(raw)
 }
 
 #[cfg(test)]
@@ -1759,5 +2158,150 @@ mod tests {
         assert_eq!(parse_spoken_kural_number("ஒன் டவென்டிி எயிட்"), Some(128));
         assert_eq!(parse_spoken_kural_number("குறள்் 128"), Some(128));
         assert_eq!(parse_spoken_kural_number("நூூற்று இருபத்தெட்டு"), Some(128));
+    }
+
+    #[test]
+    fn parses_kural_135_inflections_punctuation_questions_and_preserves_guards() {
+        assert_eq!(normalize_for_matching("குறள்135"), "குறள் 135");
+        assert_eq!(normalize_for_matching("kural135"), "kural 135");
+        assert_eq!(normalize_for_matching("135kural"), "135 kural");
+        assert_eq!(normalize_for_matching("kural:135"), "kural 135");
+        assert_eq!(normalize_for_matching("குறள்,135; (135)"), "குறள் 135 135");
+        assert_eq!(normalize_for_matching("135ம் குறள்"), "135ம் குறள்");
+        assert_eq!(normalize_for_matching("481st"), "481st");
+
+        for utterance in [
+            "குறள்135",
+            "kural135",
+            "kural:135",
+            "குறள்,135",
+            "135ம் குறள்",
+            "135வது குறளின் பொருள்",
+            "135வது குறளுக்கு விளக்கம்",
+            "135வது குறளில்",
+            "135வது குறளை",
+            "திருக்குறளின் 135",
+            "திருக்குறளுக்கு 135",
+            "திருக்குறளில் 135",
+            "135th kural's meaning",
+            "what is kural's 135",
+            "explain 135",
+            "what is 135",
+            "what is 135?",
+            "tell me about 135",
+            "135 விளக்கம்",
+            "135 பொருள்",
+            "135வது குறள் என்ன?",
+            "what does 135th kural mean?",
+        ] {
+            assert_eq!(
+                extract_anchored_number(utterance),
+                Some(AnchoredNumber::Kural(135)),
+                "failed to extract Kural(135) for '{utterance}'"
+            );
+        }
+
+        // Preserve math, years, temporal/unit nouns, and plural "1330 kurals" guards.
+        for non_kural in [
+            "42 * 10",
+            "what is 42 * 10?",
+            "what happened in 2025",
+            "what is year 2025",
+            "500 rupees",
+            "what is 500 rupees",
+            "Article 370",
+            "1330 kurals",
+            "explain 1330 kurals",
+            "why are there 1330 kurals",
+            "tell me one kural about friends",
+        ] {
+            assert_eq!(
+                extract_anchored_number(non_kural),
+                None,
+                "expected None for guarded input '{non_kural}'"
+            );
+        }
+
+        assert!(is_kural_anchor("kural's"));
+        assert!(is_kural_anchor("குறளின்"));
+        assert!(is_kural_anchor("திருக்குறளுக்கு"));
+    }
+
+    #[test]
+    fn expands_anaphoric_followups_question_prefixes_and_orphaned_stt_filler() {
+        for followup in [
+            "Give a life example",
+            "வாழ்க்கை உதாரணம்",
+            "life example",
+            "simple meaning",
+            "எளிய விளக்கம்",
+            "இந்தக் குறள்",
+            "Explain this Kural",
+        ] {
+            assert!(
+                references_active_kural(followup),
+                "expected references_active_kural=true for '{followup}'"
+            );
+            assert!(is_anaphoric_followup(followup));
+        }
+
+        for non_followup in [
+            "Explain Kural 135",
+            "Give a life example for Kural 135",
+            "Who is Thiruvalluvar?",
+            "நட்பு பற்றி சொல்லுங்கள்",
+            "What is the meaning of quantum physics?",
+        ] {
+            assert!(
+                !references_active_kural(non_followup),
+                "expected references_active_kural=false for '{non_followup}'"
+            );
+        }
+
+        for question in [
+            "explain 135",
+            "please explain kural 135",
+            "hey what is kural 135",
+            "tell me a kural about friends",
+            "hey tell me a kural about friends",
+            "Tell me a cure about friends",
+            "kural about love",
+            "135 விளக்கம்",
+            "135 பொருள்",
+            "135வது குறள் என்ன?",
+        ] {
+            assert!(
+                is_likely_question(question),
+                "expected is_likely_question=true for '{question}'"
+            );
+        }
+        assert!(!is_likely_question("please read kural 42"));
+        assert!(!is_likely_question("ural 135"));
+
+        assert_eq!(strip_orphaned_stt_filler("explain ural 135"), "explain 135");
+        assert_eq!(strip_orphaned_stt_filler("ura 135"), "135");
+        assert_eq!(strip_orphaned_stt_filler("explain cura 135"), "explain 135");
+        assert_eq!(strip_orphaned_stt_filler("curl hair"), "curl hair");
+        assert_eq!(
+            extract_anchored_number("Cura 135"),
+            Some(AnchoredNumber::Kural(135))
+        );
+        assert_eq!(
+            extract_anchored_number("explain cure 135"),
+            Some(AnchoredNumber::Kural(135))
+        );
+        assert_eq!(
+            extract_anchored_number("Q-135"),
+            Some(AnchoredNumber::Kural(135))
+        );
+        assert_eq!(
+            extract_anchored_number("Tierra 135"),
+            Some(AnchoredNumber::Kural(135))
+        );
+        assert!(is_likely_question("Tell me a cure all about friends"));
+        assert_eq!(
+            extract_anchored_number("Tell me a cure about friends"),
+            None
+        );
     }
 }

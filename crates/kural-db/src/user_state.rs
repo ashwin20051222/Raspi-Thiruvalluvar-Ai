@@ -487,16 +487,16 @@ impl UserStateStore {
 
         let mut entries = Vec::with_capacity(raw.len());
         for (num, scholar_s, created_at) in raw {
-            let summary = corpus
-                .get_kural_summary(num)?
-                .ok_or(DbError::KuralNotFound(num))?;
+            let full = corpus.get_kural_full(num)?;
             entries.push(BookmarkEntry {
                 kural_number: num,
                 preferred_scholar: scholar_s.parse().unwrap_or(Scholar::MuVa),
-                adhikaram_ta: summary.adhikaram_ta,
-                adhikaram_en: summary.adhikaram_en,
-                line1_ta: summary.line1_ta,
+                adhikaram_ta: full.adhikaram.name_ta,
+                adhikaram_en: full.adhikaram.name_en,
+                line1_ta: full.kural.line1_ta,
                 created_at,
+                translation_en: full.kural.translation_en,
+                couplet_en: full.kural.couplet_en,
             });
         }
         Ok(entries)

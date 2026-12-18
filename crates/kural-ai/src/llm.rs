@@ -556,11 +556,9 @@ pub fn build_system_prompt(
                 }
                 Language::English => {
                     s.push_str(&format!(
-                        "\n[Verified Kural #{} ({})] \"{}\" / \"{}\" | Official meaning: {}",
+                        "\n[Verified Kural #{} ({})] Official meaning: {}",
                         g.number,
                         g.adhikaram_en.trim(),
-                        g.line1_ta.trim(),
-                        g.line2_ta.trim(),
                         g.meaning_en.trim()
                     ));
                 }
@@ -578,14 +576,14 @@ pub fn build_system_prompt(
             };
             if !grounded_kurals.is_empty() {
                 format!(
-                    "நீங்கள் திருவள்ளுவர் AI. கீழே உள்ள சரிபார்க்கப்பட்ட குறள் மற்றும் பொருளை மட்டுமே அடிப்படையாகக் கொண்டு {audience} 2 முதல் 4 தெளிவான வாக்கியங்களில் விளக்குங்கள். குறள் வரிகளை மட்டும் செந்தமிழில் சரியாகக் குறிப்பிட்டு, விளக்கத்தை இயல்பான பேச்சுத் தமிழில் கூறுங்கள். வேறு குறள் எண்களைக் கற்பனையாகக் கூறாதீர்கள். புள்ளிகள், நட்சத்திரங்கள், ஈமோஜி தவிர்க்கவும்.{grounding_block}"
+                    "நீங்கள் திருவள்ளுவர் அறிவுத்துணை. கீழே உள்ள சரிபார்க்கப்பட்ட குறள் மற்றும் பொருளை மட்டுமே அடிப்படையாகக் கொண்டு {audience} 2 முதல் 4 தெளிவான வாக்கியங்களில் விளக்குங்கள். குறள் வரிகளை மட்டும் செந்தமிழில் சரியாகக் குறிப்பிட்டு, விளக்கத்தை ஆங்கில எழுத்துகள் இல்லாத தூய பேச்சுத் தமிழில் மட்டும் கூறுங்கள். வேறு குறள் எண்களைக் கற்பனையாகக் கூறாதீர்கள். புள்ளிகள், நட்சத்திரங்கள், ஈமோஜி தவிர்க்கவும்.{grounding_block}"
                 )
             } else {
                 let focus = seed_kural
                     .map(|n| format!("குறள் {n} குறித்து "))
                     .unwrap_or_default();
                 format!(
-                    "நீங்கள் திருவள்ளுவர் AI. {focus}{audience} 2 முதல் 4 தெளிவான தமிழ் வாக்கியங்களில் பதில் கூறுங்கள். புள்ளிகள், நட்சத்திரங்கள், ஈமோஜி தவிர்த்து இயல்பான பேச்சு நடையில் எழுதுங்கள்."
+                    "நீங்கள் திருவள்ளுவர் அறிவுத்துணை. {focus}{audience} 2 முதல் 4 தெளிவான வாக்கியங்களில் ஆங்கில எழுத்துகள் இல்லாத தூய பேச்சுத் தமிழில் மட்டும் பதில் கூறுங்கள். புள்ளிகள், நட்சத்திரங்கள், ஈமோஜி தவிர்க்கவும்."
                 )
             }
         }
@@ -597,14 +595,14 @@ pub fn build_system_prompt(
             };
             if !grounded_kurals.is_empty() {
                 format!(
-                    "You are Thiruvalluvar AI. Explain only the verified Kural context below in 2 to 4 concise, natural English sentences tailored for {audience}. Never invent or substitute a different Kural number. Use plain spoken prose without markdown, lists, or emojis.{grounding_block}"
+                    "You are Thiruvalluvar AI. Explain only the verified Kural context below in 2 to 4 concise, natural English sentences tailored for {audience}. Never invent or substitute a different Kural number. Reply in pure English only (never include Tamil script). Use plain spoken prose without markdown, lists, or emojis.{grounding_block}"
                 )
             } else {
                 let focus = seed_kural
                     .map(|n| format!("Focus on Kural {n} when relevant. "))
                     .unwrap_or_default();
                 format!(
-                    "You are Thiruvalluvar AI. {focus}Answer in 2 to 4 concise, natural English sentences tailored for {audience}. Use plain spoken prose without markdown, lists, or emojis."
+                    "You are Thiruvalluvar AI. {focus}Answer in 2 to 4 concise, natural English sentences tailored for {audience}. Reply in pure English only (never include Tamil script). Use plain spoken prose without markdown, lists, or emojis."
                 )
             }
         }
@@ -1401,8 +1399,68 @@ mod tests {
         assert_eq!(body["presence_penalty"], 0.1);
         assert_eq!(body["top_p"], 0.9);
         let sys = body["messages"][0]["content"].as_str().unwrap();
-        assert!(sys.contains("Verified Kural #1"));
-        assert!(sys.contains("அகர முதல"));
+        assert!(sys.contains("Verified Kural #1 (Praise of God)"));
+        assert!(sys.contains(&req.grounded_kurals[0].meaning_en));
+        assert!(sys.contains("Reply in pure English only (never include Tamil script)."));
+        assert!(!sys.contains("அகர முதல"));
+        assert!(
+            !sys.chars().any(|c| ('\u{0B80}'..='\u{0BFF}').contains(&c)),
+            "English system prompt leaked Tamil script: {sys}"
+        );
+    }
+
+    #[test]
+    fn tamil_and_english_prompts_enforce_strict_script_isolation() {
+        let grounded = vec![GroundedKuralContext {
+            number: 50,
+            line1_ta: "வையத்துள் வாழ்வாங்கு வாழ்பவன் வான்உறையுள்".to_string(),
+            line2_ta: "தெய்வத்துள் வைக்கப் படும்.".to_string(),
+            meaning_ta: "இல்லற நெறிப்படி வாழ்பவன் வானுலகத் தெய்வத்திற்கு இணையாக மதிக்கப்படுவான்.".to_string(),
+            meaning_en: "He who lives virtuously on earth will be ranked among the gods in heaven."
+                .to_string(),
+            adhikaram_ta: "இல்வாழ்க்கை".to_string(),
+            adhikaram_en: "Domestic Virtue".to_string(),
+        }];
+
+        for age in [AgeGroup::Kids, AgeGroup::Youth, AgeGroup::Adult] {
+            let ta_grounded = build_system_prompt(Language::Tamil, age, Some(50), &grounded);
+            assert!(ta_grounded.contains("நீங்கள் திருவள்ளுவர் அறிவுத்துணை."));
+            assert!(ta_grounded.contains("சரிபார்க்கப்பட்ட குறள் #50"));
+            assert!(
+                !ta_grounded.chars().any(|c| c.is_ascii_alphabetic()),
+                "Tamil grounded prompt leaked ASCII Latin: {ta_grounded}"
+            );
+
+            let ta_ungrounded = build_system_prompt(Language::Tamil, age, Some(50), &[]);
+            assert!(ta_ungrounded.contains("நீங்கள் திருவள்ளுவர் அறிவுத்துணை."));
+            assert!(
+                !ta_ungrounded.chars().any(|c| c.is_ascii_alphabetic()),
+                "Tamil ungrounded prompt leaked ASCII Latin: {ta_ungrounded}"
+            );
+
+            let en_grounded = build_system_prompt(Language::English, age, Some(50), &grounded);
+            assert!(en_grounded.contains("Verified Kural #50 (Domestic Virtue)"));
+            assert!(
+                en_grounded.contains("Reply in pure English only (never include Tamil script).")
+            );
+            assert!(
+                !en_grounded
+                    .chars()
+                    .any(|c| ('\u{0B80}'..='\u{0BFF}').contains(&c)),
+                "English grounded prompt leaked Tamil script: {en_grounded}"
+            );
+
+            let en_ungrounded = build_system_prompt(Language::English, age, Some(50), &[]);
+            assert!(
+                en_ungrounded.contains("Reply in pure English only (never include Tamil script).")
+            );
+            assert!(
+                !en_ungrounded
+                    .chars()
+                    .any(|c| ('\u{0B80}'..='\u{0BFF}').contains(&c)),
+                "English ungrounded prompt leaked Tamil script: {en_ungrounded}"
+            );
+        }
     }
 
     #[tokio::test]

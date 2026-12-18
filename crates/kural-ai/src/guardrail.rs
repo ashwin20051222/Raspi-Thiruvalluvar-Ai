@@ -13,7 +13,9 @@ use std::fmt;
 
 use kural_core::{AgeGroup, FullKural, Language, normalize_nfc_trimmed};
 use kural_db::KuralDb;
-use kural_voice_cmd::{AnchoredNumber, extract_anchored_number, references_active_kural};
+use kural_voice_cmd::{
+    AnchoredNumber, extract_anchored_number, is_anaphoric_followup, strip_orphaned_stt_filler,
+};
 
 use crate::llm::ThinkTagStripper;
 
@@ -141,7 +143,8 @@ pub fn check_input(
     active_screen_kural: Option<&FullKural>,
 ) -> InputGuardrailResult {
     let nfc = normalize_nfc_trimmed(query);
-    let anchored = extract_anchored_number(&nfc);
+    let stt_cleaned = strip_orphaned_stt_filler(&nfc);
+    let anchored = extract_anchored_number(&nfc).or_else(|| extract_anchored_number(&stt_cleaned));
     let (parsed_kural_id, parsed_adhikaram_id) = match anchored {
         Some(AnchoredNumber::Kural(n) | AnchoredNumber::Bare(n)) if (1..=1330).contains(&n) => {
             (Some(n as u16), None)
@@ -150,8 +153,9 @@ pub fn check_input(
         _ => (None, None),
     };
 
-    let allow_active_screen_kural =
-        parsed_kural_id.is_none() && parsed_adhikaram_id.is_none() && references_active_kural(&nfc);
+    let allow_active_screen_kural = parsed_kural_id.is_none()
+        && parsed_adhikaram_id.is_none()
+        && (is_anaphoric_followup(&nfc) || is_anaphoric_followup(&stt_cleaned));
 
     if contains_unsafe_or_injection(&nfc) {
         return InputGuardrailResult {
@@ -344,8 +348,8 @@ pub fn validate_output(
         flags.push("stripped_think_tags".to_string());
     }
 
-    if let Some(reason) = find_ungrounded_couplet(&cleaned, grounded, corpus) {
-        flags.push(format!("replaced_ungrounded_couplet:{reason}"));
+    if let Some(reason) = find_output_violation(&cleaned, grounded, lang, corpus) {
+        flags.push(reason.to_string());
         let fallback_text = grounded
             .first()
             .map(|k| compose_verified_fallback(k, lang))
@@ -380,16 +384,40 @@ pub fn validate_output(
 /// Format a verified SQLite couplet + official scholar/English meaning for fallback replacement.
 #[must_use]
 pub fn compose_verified_fallback(k: &FullKural, lang: Language) -> String {
-    let couplet = format!("{}\n{}", k.kural.line1_ta, k.kural.line2_ta);
     match lang {
-        Language::Tamil => format!("{couplet}\n{}", k.kural.meaning_mu_va.trim()),
-        Language::English => {
-            let meaning = if k.kural.explanation_en.trim().is_empty() {
-                k.kural.translation_en.trim()
+        Language::Tamil => {
+            let line1 = k.kural.line1_ta.trim();
+            let line2 = k.kural.line2_ta.trim();
+            let meaning = k.kural.meaning_mu_va.trim();
+            if meaning.is_empty() {
+                format!("{line1}\n{line2}")
             } else {
-                k.kural.explanation_en.trim()
-            };
-            format!("{couplet}\n{meaning}")
+                format!("{line1}\n{line2}\n{meaning}")
+            }
+        }
+        Language::English => {
+            let translation = k.kural.translation_en.trim();
+            let explanation = k.kural.explanation_en.trim();
+            if translation.is_empty() {
+                if explanation.is_empty() {
+                    let couplet_en = k.kural.couplet_en.trim();
+                    if couplet_en.is_empty() {
+                        CORRUPT_OUTPUT_NOTICE_EN.to_string()
+                    } else {
+                        couplet_en.to_string()
+                    }
+                } else {
+                    explanation.to_string()
+                }
+            } else if explanation.is_empty()
+                || explanation
+                    .trim_end_matches(['.', '!', ' '])
+                    .eq_ignore_ascii_case(translation.trim_end_matches(['.', '!', ' ']))
+            {
+                translation.to_string()
+            } else {
+                format!("{translation}\n{explanation}")
+            }
         }
     }
 }
@@ -500,6 +528,178 @@ fn looks_like_tamil_couplet_pair(line1: &str, line2: &str) -> bool {
     let tw1 = count_tamil_words(l1_trim);
     let tw2 = count_tamil_words(l2_trim);
     (3..=5).contains(&w1) && (2..=4).contains(&w2) && tw1 >= 3 && tw2 >= 2 && tw1 == w1 && tw2 == w2
+}
+
+fn contains_tamil_script(text: &str) -> bool {
+    text.chars().any(|c| ('\u{0B80}'..='\u{0BFF}').contains(&c))
+}
+
+fn contains_substantial_english_prose(text: &str) -> bool {
+    let mut ascii_alpha_chars = 0usize;
+    let mut ascii_words = 0usize;
+    let mut tamil_chars = 0usize;
+    let mut cur_word_letters = 0usize;
+
+    for ch in text.chars() {
+        if ('\u{0B80}'..='\u{0BFF}').contains(&ch) {
+            tamil_chars += 1;
+        }
+        if ch.is_ascii_alphabetic() {
+            ascii_alpha_chars += 1;
+            cur_word_letters += 1;
+        } else if cur_word_letters > 0 {
+            if cur_word_letters >= 2 {
+                ascii_words += 1;
+            }
+            cur_word_letters = 0;
+        }
+    }
+    if cur_word_letters >= 2 {
+        ascii_words += 1;
+    }
+
+    ascii_words >= 3
+        || ascii_alpha_chars >= 12
+        || (ascii_words >= 2 && ascii_alpha_chars >= 8)
+        || (tamil_chars == 0 && ascii_alpha_chars >= 2)
+}
+
+fn parse_kural_digit_token(tok: &str) -> Option<u32> {
+    let mut cleaned = tok
+        .strip_suffix("வது")
+        .or_else(|| tok.strip_suffix("ஆவது"))
+        .or_else(|| tok.strip_suffix("ஆம்"))
+        .or_else(|| tok.strip_suffix("ம்"))
+        .unwrap_or(tok);
+
+    for suffix in ["st", "nd", "rd", "th"] {
+        if let Some(prefix) = cleaned.strip_suffix(suffix)
+            && !prefix.is_empty()
+            && prefix.chars().all(|c| c.is_ascii_digit())
+        {
+            cleaned = prefix;
+            break;
+        }
+    }
+
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let mut ascii_buf = String::with_capacity(cleaned.len());
+    for ch in cleaned.chars() {
+        if ch.is_ascii_digit() {
+            ascii_buf.push(ch);
+        } else if ('\u{0BE6}'..='\u{0BEF}').contains(&ch) {
+            let d = (ch as u32 - '\u{0BE6}' as u32) as u8;
+            ascii_buf.push((b'0' + d) as char);
+        } else {
+            return None;
+        }
+    }
+    ascii_buf.parse::<u32>().ok()
+}
+
+fn tokenize_for_kural_citation(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+
+    for ch in text.chars() {
+        if ch == '#' {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            current.push('#');
+        } else if ch.is_alphanumeric() || ('\u{0B80}'..='\u{0BFF}').contains(&ch) {
+            current.push(ch);
+        } else if !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn find_cited_kural_numbers(text: &str) -> Vec<u32> {
+    let nfc = normalize_nfc_trimmed(text);
+    let lower: String = nfc.chars().flat_map(char::to_lowercase).collect();
+    let tokens = tokenize_for_kural_citation(&lower);
+    let mut cited = Vec::new();
+
+    for i in 0..tokens.len() {
+        let tok = tokens[i].as_str();
+        if let Some(after_hash) = tok.strip_prefix('#')
+            && !after_hash.is_empty()
+            && let Some(n) = parse_kural_digit_token(after_hash)
+        {
+            let prev_is_adhikaram =
+                i > 0 && matches!(tokens[i - 1].as_str(), "adhikaram" | "chapter" | "அதிகாரம்");
+            if !prev_is_adhikaram {
+                cited.push(n);
+            }
+            continue;
+        }
+
+        if matches!(
+            tok,
+            "kural" | "couplet" | "thirukkural" | "குறள்" | "திருக்குறள்"
+        ) {
+            let mut j = i + 1;
+            while j < tokens.len() && matches!(tokens[j].as_str(), "number" | "no" | "எண்" | "நம்பர்")
+            {
+                j += 1;
+            }
+            if j < tokens.len() {
+                let cand = tokens[j].strip_prefix('#').unwrap_or(tokens[j].as_str());
+                if let Some(n) = parse_kural_digit_token(cand) {
+                    cited.push(n);
+                }
+            }
+            if i > 0
+                && let Some(n) = parse_kural_digit_token(tokens[i - 1].as_str())
+            {
+                cited.push(n);
+            }
+        }
+    }
+    cited
+}
+
+fn find_output_violation(
+    cleaned: &str,
+    grounded: &[FullKural],
+    lang: Language,
+    corpus: Option<&KuralDb>,
+) -> Option<String> {
+    if let Some(reason) = find_ungrounded_couplet(cleaned, grounded, corpus) {
+        return Some(format!("replaced_ungrounded_couplet:{reason}"));
+    }
+
+    if grounded.len() == 1 {
+        let expected = u32::from(grounded[0].kural.number);
+        for cited in find_cited_kural_numbers(cleaned) {
+            if !(1..=1330).contains(&cited) {
+                return Some("replaced_ungrounded_couplet:out_of_range_kural_number".to_string());
+            }
+            if cited != expected {
+                return Some("replaced_wrong_kural_number".to_string());
+            }
+        }
+    }
+
+    match lang {
+        Language::English if contains_tamil_script(cleaned) => {
+            return Some("replaced_script_leak_ta_in_en".to_string());
+        }
+        Language::Tamil if contains_substantial_english_prose(cleaned) => {
+            return Some("replaced_script_leak_en_in_ta".to_string());
+        }
+        _ => {}
+    }
+
+    None
 }
 
 fn find_ungrounded_couplet(
@@ -705,7 +905,7 @@ mod tests {
         assert!(replaced.text.contains(&k50.kural.line1_ta));
         assert!(replaced.text.contains(&k50.kural.meaning_mu_va));
 
-        // Corrupt output falls back cleanly.
+        // Corrupt output falls back cleanly in strict English (zero Tamil script).
         let corrupt = "<|im_start|>assistant\n\u{FFFD}";
         let blocked = validate_output(
             corrupt,
@@ -715,7 +915,156 @@ mod tests {
         );
         assert_eq!(blocked.decision, GuardrailDecision::BlockCorruptOutput);
         assert!(blocked.blocked_corrupt_or_empty);
-        assert!(blocked.text.contains(&k50.kural.line1_ta));
+        assert!(blocked.text.contains(k50.kural.translation_en.trim()));
+        assert!(!contains_tamil_script(&blocked.text));
+    }
+
+    #[test]
+    fn script_purity_and_wrong_kural_guards_enforce_bug5_without_false_positives() {
+        let (_tmp, db) = open_test_db();
+        let k50 = db.get_kural_full(50).expect("kural 50");
+        let k1101 = db.get_kural_full(1101).expect("kural 1101");
+        let k71 = db.get_kural_full(71).expect("kural 71");
+
+        // All Tamil redirect/fallback constants must have zero ASCII Latin letters,
+        // and English equivalents must have zero Tamil Unicode.
+        for ta in [
+            KIDS_INBAM_REDIRECT_TA,
+            UNSAFE_INPUT_REDIRECT_TA,
+            CORRUPT_OUTPUT_NOTICE_TA,
+        ] {
+            assert!(
+                !ta.chars().any(|c| c.is_ascii_alphabetic()),
+                "TA constant leaked ASCII Latin: {ta}"
+            );
+        }
+        for en in [
+            KIDS_INBAM_REDIRECT_EN,
+            UNSAFE_INPUT_REDIRECT_EN,
+            CORRUPT_OUTPUT_NOTICE_EN,
+        ] {
+            assert!(
+                !contains_tamil_script(en),
+                "EN constant leaked Tamil script: {en}"
+            );
+        }
+
+        // compose_verified_fallback: EN has zero Tamil Unicode; TA has zero ASCII Latin.
+        let en_fb = compose_verified_fallback(&k50, Language::English);
+        assert!(
+            !contains_tamil_script(&en_fb),
+            "EN fallback leaked Tamil script: {en_fb}"
+        );
+        assert!(en_fb.contains(k50.kural.translation_en.trim()));
+        assert!(en_fb.contains(k50.kural.explanation_en.trim()));
+
+        // When translation_en == explanation_en, compose_verified_fallback must not duplicate.
+        let mut k_dup = k50.clone();
+        k_dup.kural.explanation_en = k_dup.kural.translation_en.clone();
+        assert_eq!(
+            compose_verified_fallback(&k_dup, Language::English),
+            k_dup.kural.translation_en.trim()
+        );
+
+        let ta_fb = compose_verified_fallback(&k50, Language::Tamil);
+        assert!(
+            !ta_fb.chars().any(|c| c.is_ascii_alphabetic()),
+            "TA fallback leaked ASCII Latin: {ta_fb}"
+        );
+        assert!(ta_fb.contains(k50.kural.line1_ta.trim()));
+        assert!(ta_fb.contains(k50.kural.meaning_mu_va.trim()));
+
+        // validate_output: EN output leaking Tamil script -> replaced with pure EN fallback.
+        let ta_leak_in_en = format!(
+            "{}\n{}\nHe who lives virtuously on earth is honored.",
+            k50.kural.line1_ta, k50.kural.line2_ta
+        );
+        let en_leaked = validate_output(
+            &ta_leak_in_en,
+            std::slice::from_ref(&k50),
+            Language::English,
+            Some(&db),
+        );
+        assert_eq!(
+            en_leaked.decision,
+            GuardrailDecision::ReplaceUngroundedCouplet
+        );
+        assert!(!contains_tamil_script(&en_leaked.text));
+        assert!(en_leaked.text.contains(k50.kural.translation_en.trim()));
+
+        // validate_output: single grounded Kural citing wrong Kural number -> replaced.
+        let wrong_num_en = validate_output(
+            "Kural 51 teaches hospitality to guests.",
+            std::slice::from_ref(&k50),
+            Language::English,
+            Some(&db),
+        );
+        assert_eq!(
+            wrong_num_en.decision,
+            GuardrailDecision::ReplaceUngroundedCouplet
+        );
+        assert!(!contains_tamil_script(&wrong_num_en.text));
+        assert!(wrong_num_en.text.contains(k50.kural.translation_en.trim()));
+
+        let wrong_num_ta = validate_output(
+            "குறள் 51 விருந்தோம்பல் பற்றி கூறுகிறது.",
+            std::slice::from_ref(&k50),
+            Language::Tamil,
+            Some(&db),
+        );
+        assert_eq!(
+            wrong_num_ta.decision,
+            GuardrailDecision::ReplaceUngroundedCouplet
+        );
+        assert!(!wrong_num_ta.text.chars().any(|c| c.is_ascii_alphabetic()));
+        assert!(wrong_num_ta.text.contains(k50.kural.line1_ta.trim()));
+
+        // validate_output: TA output leaking substantial English prose -> replaced with pure TA fallback.
+        let en_leak_in_ta = validate_output(
+            "குறள் 50: This kural explains that living righteously at home brings honor.",
+            std::slice::from_ref(&k50),
+            Language::Tamil,
+            Some(&db),
+        );
+        assert_eq!(
+            en_leak_in_ta.decision,
+            GuardrailDecision::ReplaceUngroundedCouplet
+        );
+        assert!(!en_leak_in_ta.text.chars().any(|c| c.is_ascii_alphabetic()));
+
+        // Valid EN and TA responses (with safe digits/punctuation) pass undisturbed.
+        let valid_en = validate_output(
+            "Kural 50 teaches 2 simple lessons: live righteously at home and earn lasting honor.",
+            std::slice::from_ref(&k50),
+            Language::English,
+            Some(&db),
+        );
+        assert_eq!(valid_en.decision, GuardrailDecision::Allow);
+
+        let valid_ta = validate_output(
+            "குறள் 50: இல்லறத்தில் நெறிப்படி வாழ்பவர் (100%) உலகில் உயர்ந்த மதிப்பைப் பெறுவார்.",
+            std::slice::from_ref(&k50),
+            Language::Tamil,
+            Some(&db),
+        );
+        assert_eq!(valid_ta.decision, GuardrailDecision::Allow);
+
+        // Anaphoric consistency via kural_voice_cmd::is_anaphoric_followup in check_input.
+        let r_ta_anaphoric =
+            check_input("வாழ்க்கை உதாரணம்", AgeGroup::Kids, Language::Tamil, Some(&k1101));
+        assert_eq!(
+            r_ta_anaphoric.decision,
+            GuardrailDecision::RedirectKidsInbam
+        );
+
+        let r_en_anaphoric = check_input(
+            "Give a life example",
+            AgeGroup::Kids,
+            Language::English,
+            Some(&k71),
+        );
+        assert_eq!(r_en_anaphoric.decision, GuardrailDecision::Allow);
+        assert!(r_en_anaphoric.allow_active_screen_kural);
     }
 
     #[test]

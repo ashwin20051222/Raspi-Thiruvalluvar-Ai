@@ -91,7 +91,7 @@ log() {
 }
 
 PKG_VERSION="${PKG_VERSION:-$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' "${ROOT_DIR}/Cargo.toml")}"
-PKG_VERSION="${PKG_VERSION:-1.2.0}"
+PKG_VERSION="${PKG_VERSION:-2.0.0}"
 
 if [[ -z "${BIN_DIR}" ]]; then
     if [[ "${DEB_ARCH}" == "${DEFAULT_DEB_ARCH}" ]]; then
@@ -287,7 +287,7 @@ if [[ "${WITH_MODELS}" -eq 1 ]] && [[ -d "${ROOT_DIR}/models" ]] \
     log "Bundled offline models into package."
 fi
 
-# Defensive v1.2.0 isolation guard: shipping packages must remain 100% Pure Rust
+# Defensive v2.0.0 isolation guard: shipping packages must remain 100% Pure Rust
 if [[ -e "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/training" ]] \
     || [[ -e "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/training_datasets" ]] \
     || [[ -e "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/eval_lab" ]] \

@@ -17,18 +17,9 @@ pub fn VoiceHud() -> Element {
     rsx! {
         if let Some(banner) = toast {
             {
-                let localized = tr(lang, &banner.text_ta, &banner.text_en);
-                let display_text = if localized.trim().is_empty() {
-                    if banner.text_ta.trim().is_empty() {
-                        banner.text_en.as_str()
-                    } else {
-                        banner.text_ta.as_str()
-                    }
-                } else {
-                    localized
-                };
+                let display_text = tr(lang, &banner.text_ta, &banner.text_en);
                 rsx! {
-                    if !display_text.trim().is_empty() {
+                    if !display_text.trim().is_empty() && crate::copy::is_script_pure_for_lang(lang, display_text) {
                         div {
                             id: "toast-banner",
                             class: if banner.is_error { "toast-error" } else { "" },

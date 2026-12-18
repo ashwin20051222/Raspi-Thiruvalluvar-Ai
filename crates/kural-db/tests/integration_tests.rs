@@ -540,9 +540,209 @@ fn vector_indexing_rrf_catalog_pools_and_bookmarks_work_offline() {
     assert_eq!(added[0].kural_number, 423);
     assert_eq!(added[0].preferred_scholar, Scholar::Parimel);
     assert!(!added[0].line1_ta.is_empty());
+    assert!(!added[0].translation_en.is_empty());
+    assert!(!added[0].couplet_en.is_empty());
 
     let removed = store
         .toggle_bookmark(423, Scholar::Parimel, "2026-11-25T10:56:00Z", &db)
         .expect("remove bookmark");
     assert!(removed.is_empty());
+}
+
+#[test]
+fn english_text_search_and_did_you_mean_are_accurate_and_language_clean_across_divisions() {
+    let db_path = workspace_root().join("data/thirukkural.db");
+    let db = KuralDb::open(&db_path).expect("open data/thirukkural.db");
+
+    let contains_tamil = |s: &str| s.chars().any(|c| ('\u{0B80}'..='\u{0BFF}').contains(&c));
+    let contains_ascii_alpha = |s: &str| s.chars().any(|c| c.is_ascii_alphabetic());
+
+    // 1. Exact Kural #135 across phrasing variants & division filters
+    for q in [
+        "135",
+        "#135",
+        "Kural 135",
+        "kural 135?",
+        "Explain Kural 135",
+        "135வது குறள்",
+        "135ம் குறள்",
+        "kural one hundred thirty five",
+    ] {
+        for div in [None, Some(1)] {
+            let out = db.search_hybrid(q, div, 10).expect(q);
+            assert_eq!(
+                out.hits.len(),
+                1,
+                "expected single exact hit for '{q}' in div={div:?}, got {:?}",
+                out.hits
+            );
+            assert_eq!(out.hits[0].kural.number, 135);
+            assert_eq!(out.hits[0].match_kind, SearchMatchKind::ExactNumber);
+        }
+
+        // Division 2 excludes #135 (which is in Division 1) — must NOT fall back to blind OR hits (#1041/#1165).
+        let div2 = db.search_hybrid(q, Some(2), 10).expect(q);
+        assert!(
+            div2.hits.is_empty(),
+            "expected empty hits when #135 is excluded by div=2 for '{q}', got {:?}",
+            div2.hits
+        );
+        let div2_rrf = db.search_hybrid_rrf(q, Some(2), 0.25, 60.0, 10).expect(q);
+        assert!(
+            div2_rrf.outcome.hits.is_empty() && !div2_rrf.has_exact_or_fts_match,
+            "expected empty RRF hits when #135 is excluded by div=2 for '{q}'"
+        );
+    }
+
+    // 2. "friends" and "friendship" hit Adhikaram 79 Friendship (#781..#790) in All and Div 2,
+    //    and clean Aram friend Kurals (with sharp positive BM25) in Div 1.
+    for q in ["friends", "friendship"] {
+        for div in [None, Some(2)] {
+            let out = db.search_hybrid(q, div, 10).expect(q);
+            assert!(!out.hits.is_empty(), "empty hits for '{q}' div={div:?}");
+            assert!(
+                out.hits
+                    .iter()
+                    .all(|h| (781..=790).contains(&h.kural.number)),
+                "expected Adhikaram 79 (#781..#790) for '{q}' div={div:?}, got {:?}",
+                out.hits.iter().map(|h| h.kural.number).collect::<Vec<_>>()
+            );
+        }
+
+        let div1 = db.search_hybrid(q, Some(1), 10).expect(q);
+        assert!(!div1.hits.is_empty(), "empty hits for '{q}' div=1");
+        assert!(
+            div1.hits.iter().all(|h| h.kural.division_id == 1),
+            "div=1 filter violated for '{q}'"
+        );
+        assert!(
+            div1.hits.iter().all(|h| h.score > 1.0),
+            "expected unpolluted BM25 > 1.0 for '{q}' div=1, got {:?}",
+            div1.hits
+                .iter()
+                .map(|h| (h.kural.number, h.score))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            div1.hits.iter().any(|h| matches!(h.kural.number, 74 | 106)),
+            "expected genuine Aram friendship Kurals (#74/#106) for '{q}' div=1"
+        );
+    }
+
+    // 3. "love" hits #71..#80 in All and Aram (Div 1), and genuine Porutpal love Kurals in Div 2
+    let love_all = db.search_hybrid("love", None, 10).expect("love all");
+    assert!(!love_all.hits.is_empty());
+    assert!(
+        love_all
+            .hits
+            .iter()
+            .take(5)
+            .any(|h| (71..=80).contains(&h.kural.number)),
+        "expected Adhikaram 8 (#71..#80) in top 5 for 'love' all, got {:?}",
+        love_all
+            .hits
+            .iter()
+            .map(|h| h.kural.number)
+            .collect::<Vec<_>>()
+    );
+    assert!(love_all.hits[0].score > 0.5, "BM25 IDF collapsed on 'love'");
+
+    let love_div1 = db.search_hybrid("love", Some(1), 10).expect("love div1");
+    assert_eq!(love_div1.hits.len(), 10);
+    assert!(
+        love_div1
+            .hits
+            .iter()
+            .all(|h| (71..=80).contains(&h.kural.number)),
+        "expected all #71..#80 in 'love' div=1, got {:?}",
+        love_div1
+            .hits
+            .iter()
+            .map(|h| h.kural.number)
+            .collect::<Vec<_>>()
+    );
+
+    let love_div2 = db.search_hybrid("love", Some(2), 10).expect("love div2");
+    assert!(!love_div2.hits.is_empty());
+    assert!(love_div2.hits.iter().all(|h| h.kural.division_id == 2));
+
+    // 4. "wealth" & "discipline" across None, Some(1), Some(2)
+    for q in ["wealth", "discipline"] {
+        for div in [None, Some(1), Some(2)] {
+            let out = db.search_hybrid(q, div, 10).expect(q);
+            assert!(
+                !out.hits.is_empty(),
+                "expected non-empty hits for '{q}' div={div:?}"
+            );
+            if let Some(d) = div {
+                assert!(
+                    out.hits.iter().all(|h| h.kural.division_id == d),
+                    "division filter {d} violated for '{q}'"
+                );
+            }
+            assert!(
+                out.hits[0].score > 1.0,
+                "expected non-collapsed BM25/Adhikaram score for '{q}' div={div:?}, got {}",
+                out.hits[0].score
+            );
+        }
+    }
+    let wealth_div1 = db
+        .search_hybrid("wealth", Some(1), 10)
+        .expect("wealth div1");
+    assert!(
+        wealth_div1
+            .hits
+            .iter()
+            .take(3)
+            .any(|h| matches!(h.kural.number, 241 | 63)),
+        "expected #241 or #63 in top 3 for 'wealth' div=1"
+    );
+    let disc_all = db
+        .search_hybrid("discipline", None, 10)
+        .expect("discipline all");
+    assert!(
+        disc_all
+            .hits
+            .iter()
+            .any(|h| matches!(h.kural.number, 137 | 139 | 261 | 269)),
+        "expected #137/#139/#261/#269 for 'discipline'"
+    );
+
+    // 5. Clean SQL LIKE supplement finds words in `couplet_en` absent from `kurals_fts`
+    let generous = db.search_hybrid("generous", None, 10).expect("generous");
+    assert!(
+        generous.hits.iter().any(|h| h.kural.number == 231),
+        "expected Kural #231 via clean couplet_en LIKE supplement for 'generous'"
+    );
+
+    // 6. Strict language purity in `did_you_mean`
+    for en_typo in ["thiruvalvar", "frendshp", "freindship", "wisdm", "gratitde"] {
+        let out = db.search_hybrid(en_typo, None, 10).expect(en_typo);
+        if let Some(ref dym) = out.did_you_mean {
+            assert!(
+                !contains_tamil(dym),
+                "Tamil leaked into English typo did_you_mean for '{en_typo}': '{dym}'"
+            );
+            assert!(
+                contains_ascii_alpha(dym),
+                "expected English suggestion for '{en_typo}', got '{dym}'"
+            );
+        }
+    }
+
+    for ta_typo in ["அறிவுடமை", "திருவள்ளுவ", "கடவுள் வாழ்து"]
+    {
+        let out = db.search_hybrid(ta_typo, None, 10).expect(ta_typo);
+        if let Some(ref dym) = out.did_you_mean {
+            assert!(
+                !contains_ascii_alpha(dym),
+                "English leaked into Tamil typo did_you_mean for '{ta_typo}': '{dym}'"
+            );
+            assert!(
+                contains_tamil(dym),
+                "expected Tamil suggestion for '{ta_typo}', got '{dym}'"
+            );
+        }
+    }
 }

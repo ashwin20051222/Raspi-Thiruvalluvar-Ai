@@ -3,7 +3,7 @@ use crate::components::icons::MicIcon;
 use crate::copy::{age_label, tr};
 use crate::state::{AppContext, is_voice_active};
 use dioxus::prelude::*;
-use kural_core::{AgeGroup, AgeOutcome, AppScreen, BackendCommand, retry_copy};
+use kural_core::{AgeGroup, AgeOutcome, AppScreen, BackendCommand, Language, retry_copy};
 use std::time::Duration;
 
 fn bump_session(mut sig: Signal<u64>) -> u64 {
@@ -102,7 +102,11 @@ pub fn StartScreen() -> Element {
                                 id: "valluvar-portrait",
                                 class: "hero-portrait-img",
                                 src: "/kural/app-logo.png",
-                                alt: "Thiruvalluvar AI dark-emerald and gold medallion emblem",
+                                alt: tr(
+                                    lang,
+                                    "திருவள்ளுவர் அறிவுத்துணை பதக்கம்",
+                                    "Thiruvalluvar AI dark-emerald and gold medallion emblem",
+                                ),
                             }
                         }
                         span { class: "pi-badge-full",
@@ -112,7 +116,7 @@ pub fn StartScreen() -> Element {
                             "{tr(lang, \"1,330 குறள்\", \"1,330 Kurals\")}"
                         }
                         h1 { class: "pi-hero-title",
-                            "{tr(lang, \"திருவள்ளுவர் AI\", \"THIRUVALLUVAR AI\")}"
+                            "{tr(lang, \"திருவள்ளுவர் அறிவுத்துணை\", \"THIRUVALLUVAR AI\")}"
                         }
                         p { class: "pi-tagline",
                             "{tr(lang, \"பழமையான ஞானம், புத்திசாலி எதிர்காலம்\", \"Ancient wisdom, intelligent future\")}"
@@ -124,7 +128,7 @@ pub fn StartScreen() -> Element {
 
                     // Right 7 cols: Voice Age Gate + 3 Manual Age Cards
                     section { class: "pi-right-col",
-                        div { class: "pi-voice-card", aria_label: "Voice age gate",
+                        div { class: "pi-voice-card", aria_label: tr(lang, "குரல் வயது நுழைவு", "Voice age gate"),
                             div { class: "pi-mic-wrap",
                                 span {
                                     class: "mic-pulse-ring",
@@ -158,19 +162,23 @@ pub fn StartScreen() -> Element {
                             p { class: "pi-hint-full", "{hint_full}" }
                             p { class: "pi-hint-short", "{hint_short}" }
 
-                            // Age AI result / Retry readout
+                            // Age AI result / Low-confidence inline confirmation / Retry readout
                             if let Some(outcome) = age_outcome.clone() {
                                 match outcome {
-                                    AgeOutcome::Detected(det) => {
+                                    AgeOutcome::Detected(det) if !det.low_confidence => {
                                         let pct = (det.confidence * 100.0).round() as u32;
                                         let lbl = age_label(det.age, lang);
                                         let detected_prefix = tr(lang, "கண்டறியப்பட்டது:", "Detected:");
+                                        let vtl_text = match lang {
+                                            Language::Tamil => format!("{pct}% • குரல்வழி {:.1} செ.மீ.", det.vtl_cm),
+                                            Language::English => format!("{pct}% • VTL {:.1}cm", det.vtl_cm),
+                                        };
                                         rsx! {
                                             div { id: "detect-result",
                                                 div { style: "flex:1; min-width:0;",
                                                     div { style: "display:flex; justify-content:space-between; font-size:12px; font-weight:700;",
                                                         span { "{detected_prefix} {lbl}" }
-                                                        span { class: "tabular-nums", style: "color:var(--success);", "{pct}% • VTL {det.vtl_cm:.1}cm" }
+                                                        span { class: "tabular-nums", style: "color:var(--success);", "{vtl_text}" }
                                                     }
                                                     div { class: "detect-bar-track",
                                                         div { class: "detect-bar-fill", style: "width:{pct.min(100)}%;" }
@@ -188,14 +196,40 @@ pub fn StartScreen() -> Element {
                                             }
                                         }
                                     }
+                                    AgeOutcome::Detected(det) => {
+                                        let pct = (det.confidence * 100.0).round() as u32;
+                                        let lbl = age_label(det.age, lang);
+                                        let msg_full = match lang {
+                                            Language::Tamil => format!(
+                                                "வயது உறுதியாகவில்லை ({lbl} • {pct}%) — பிரிவைத் தட்டவும் அல்லது மீண்டும் பேசவும்"
+                                            ),
+                                            Language::English => format!(
+                                                "Uncertain age ({lbl} • {pct}%) — tap your age or retry"
+                                            ),
+                                        };
+                                        let msg_short = match lang {
+                                            Language::Tamil => format!("உறுதிப்படுத்துக ({pct}%) — பிரிவு தேர்வு:"),
+                                            Language::English => format!("Confirm age ({pct}%) or retry:"),
+                                        };
+                                        rsx! {
+                                            LowConfidenceConfirmCard {
+                                                lang,
+                                                msg_full,
+                                                msg_short,
+                                                suggested_age: Some(det.age),
+                                                auto_armed_start_session,
+                                            }
+                                        }
+                                    }
                                     AgeOutcome::Retry(reason) => {
                                         let msg = retry_copy(reason);
-                                        let retry_txt = tr(lang, msg.ta, msg.en);
                                         rsx! {
-                                            div { id: "detect-result",
-                                                p { style: "font-size:12px; font-weight:700; color:var(--warning);",
-                                                    "{retry_txt}"
-                                                }
+                                            LowConfidenceConfirmCard {
+                                                lang,
+                                                msg_full: tr(lang, msg.ta, msg.en).to_string(),
+                                                msg_short: tr(lang, "மீண்டும் பேசவும் அல்லது தேர்வு செய்க:", "Tap age or retry mic:").to_string(),
+                                                suggested_age: None,
+                                                auto_armed_start_session,
                                             }
                                         }
                                     }
@@ -287,6 +321,67 @@ pub fn StartScreen() -> Element {
                         aria_hidden: "true",
                     }
                     span { "{tr(lang, \"ஆஃப்லைன் • 1,330 குறள்கள் தயார்\", \"Working offline • 1,330 Kurals ready\")}" }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn LowConfidenceConfirmCard(
+    lang: Language,
+    msg_full: String,
+    msg_short: String,
+    suggested_age: Option<AgeGroup>,
+    auto_armed_start_session: Signal<u64>,
+) -> Element {
+    let ctx = use_context::<AppContext>();
+    rsx! {
+        div {
+            id: "detect-result",
+            class: "detect-confirm-card",
+            style: "flex-direction:column; align-items:stretch; gap:6px;",
+            p { class: "desktop-only", style: "font-size:12px; font-weight:700; color:var(--warning); line-height:1.3;",
+                "{msg_full}"
+            }
+            p { class: "pi-only", style: "font-size:11px; font-weight:700; color:var(--warning); line-height:1.2;",
+                "{msg_short}"
+            }
+            div { style: "display:flex; align-items:center; gap:4px; width:100%;",
+                for (age, label_ta, label_en) in [
+                    (AgeGroup::Kids, "சிறுவர்", "Child"),
+                    (AgeGroup::Youth, "இளைஞர்", "Teen"),
+                    (AgeGroup::Adult, "பெரியோர்", "Adult"),
+                ] {
+                    {
+                        let is_suggested = suggested_age == Some(age);
+                        rsx! {
+                            button {
+                                key: "{age}",
+                                r#type: "button",
+                                class: if is_suggested { "tag-chip active" } else { "tag-chip" },
+                                style: "flex:1; min-width:0; min-height:38px; padding:0 6px; font-size:11.5px; justify-content:center; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;",
+                                onclick: move |_| {
+                                    bump_session(auto_armed_start_session);
+                                    ctx.dispatch(BackendCommand::SelectAge(age));
+                                },
+                                "{tr(lang, label_ta, label_en)}"
+                            }
+                        }
+                    }
+                }
+                button {
+                    id: "detect-retry-mic",
+                    r#type: "button",
+                    class: "tag-chip",
+                    style: "min-height:38px; padding:0 8px; display:inline-flex; align-items:center; gap:4px; flex-shrink:0;",
+                    aria_label: tr(lang, "மீண்டும் பேசு", "Retry microphone"),
+                    onclick: move |_| {
+                        bump_session(auto_armed_start_session);
+                        ctx.dispatch(BackendCommand::StartVoiceAgeDetect);
+                    },
+                    MicIcon { size: 14 }
+                    span { class: "desktop-only", "{tr(lang, \"மீண்டும்\", \"Retry\")}" }
                 }
             }
         }

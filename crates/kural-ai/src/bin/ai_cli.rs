@@ -416,7 +416,7 @@ fn cmd_download() -> Result<()> {
     println!("  models/llm/         -> Qwen3.5-2B-Q4_K_M.gguf (+ bundled llama-server binary)");
     println!("  models/vad/         -> silero_vad.onnx");
     println!(
-        "  models/stt_en/      -> sherpa-onnx-streaming-zipformer-en-20M (encoder/decoder/joiner + tokens.txt)"
+        "  models/stt_en/      -> sherpa-onnx-whisper-tiny.en INT8 (tiny.en-encoder.int8.onnx, tiny.en-decoder.int8.onnx, tiny.en-tokens.txt)"
     );
     println!("  models/stt_ta/      -> indicconformer-ta int8 (model.int8.onnx + tokens.txt)");
     println!("  models/tts/en/      -> vits-piper-en_US-lessac-medium (.onnx + .onnx.json)");

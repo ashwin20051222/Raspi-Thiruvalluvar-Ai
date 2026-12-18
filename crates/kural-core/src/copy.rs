@@ -1,4 +1,4 @@
-use crate::RetryReason;
+use crate::{RetryReason, normalize_nfc, normalize_nfc_trimmed};
 
 /// Immutable bilingual UI/TTS copy pair (`ta` / `en`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,7 +9,7 @@ pub struct BilingualCopy {
 
 /// Out-of-scope refusal displayed in `AiChat` (`Synopsis.pdf` literary boundary).
 pub const OOS_CHAT_REFUSAL: BilingualCopy = BilingualCopy {
-    ta: "மன்னிக்கவும், திருவள்ளுவர் AI திருக்குறள், அதன் உரைகள் மற்றும் திருவள்ளுவர் வரலாறு தொடர்பான கேள்விகளுக்கு மட்டுமே பதிலளிக்கும்.",
+    ta: "மன்னிக்கவும், திருவள்ளுவர் அறிவுத்துணை திருக்குறள், அதன் உரைகள் மற்றும் திருவள்ளுவர் வரலாறு தொடர்பான கேள்விகளுக்கு மட்டுமே பதிலளிக்கும்.",
     en: "Thiruvalluvar AI only answers questions about Thirukkural couplets, commentaries, and Thiruvalluvar's biography.",
 };
 
@@ -141,12 +141,146 @@ pub const fn retry_copy(reason: RetryReason) -> BilingualCopy {
     }
 }
 
+const FALLBACK_VOICE_TOAST_TA: &str = "கேட்டது: குரல் கட்டளை";
+const FALLBACK_VOICE_TOAST_EN: &str = "Heard: voice command";
+
+const fn is_tamil_char(c: char) -> bool {
+    matches!(c, '\u{0B80}'..='\u{0BFF}')
+}
+
+const fn is_tamil_combining_mark(c: char) -> bool {
+    matches!(c, '\u{0B82}' | '\u{0BBE}'..='\u{0BCD}' | '\u{0BD7}')
+}
+
+const fn is_meaningful_tamil_or_digit(c: char) -> bool {
+    c.is_ascii_digit() || (is_tamil_char(c) && !is_tamil_combining_mark(c))
+}
+
+const fn is_meaningful_ascii(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+}
+
+fn is_edge_connector(c: char) -> bool {
+    matches!(c, '-' | '–' | '—' | '\'' | '’' | ':' | ',' | ';' | '/')
+}
+
+fn strip_token_script_runs(token: &str, is_forbidden: fn(char) -> bool) -> String {
+    if !token.chars().any(is_forbidden) {
+        return token.to_string();
+    }
+
+    let chars: Vec<char> = token.chars().collect();
+    let mut kept = String::with_capacity(token.len());
+    for (i, &ch) in chars.iter().enumerate() {
+        if is_forbidden(ch) {
+            continue;
+        }
+        // Drop apostrophes/hyphens bridging or attached to a stripped run.
+        if matches!(ch, '\'' | '’' | '-') {
+            let prev_forbidden = i > 0 && is_forbidden(chars[i - 1]);
+            let next_forbidden = i + 1 < chars.len() && is_forbidden(chars[i + 1]);
+            if (prev_forbidden && next_forbidden)
+                || (matches!(ch, '\'' | '’') && (prev_forbidden || next_forbidden))
+                || (prev_forbidden && i + 1 == chars.len())
+            {
+                continue;
+            }
+        }
+        kept.push(ch);
+    }
+
+    let mut trimmed = kept.trim_matches(is_edge_connector);
+    if !token.starts_with('.') {
+        trimmed = trimmed.trim_start_matches('.');
+    }
+    if !token.ends_with('.') {
+        trimmed = trimmed.trim_end_matches('.');
+    }
+    trimmed.to_string()
+}
+
+fn balance_unmatched_wrappers(mut s: String) -> String {
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        if s.starts_with(open) && !s.contains(close) {
+            s = s.trim_start_matches(open).trim().to_string();
+        }
+        if s.ends_with(close) && !s.contains(open) {
+            s = s.trim_end_matches(close).trim().to_string();
+        }
+    }
+    if s.chars().filter(|&c| c == '"').count() % 2 == 1 {
+        s = s.trim_matches('"').trim().to_string();
+    }
+    s
+}
+
+fn clean_toast_fragment(
+    nfc_trimmed: &str,
+    is_forbidden: fn(char) -> bool,
+    is_meaningful: fn(char) -> bool,
+) -> Option<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut stripped_any = false;
+    let mut last_token_dropped = false;
+
+    for raw_token in nfc_trimmed.split_whitespace() {
+        let had_forbidden = raw_token.chars().any(is_forbidden);
+        if had_forbidden {
+            stripped_any = true;
+        }
+        let cleaned = strip_token_script_runs(raw_token, is_forbidden);
+        if cleaned.chars().any(is_meaningful) {
+            tokens.push(cleaned);
+            last_token_dropped = false;
+        } else if had_forbidden {
+            last_token_dropped = true;
+            if tokens
+                .last()
+                .is_some_and(|prev| !prev.chars().any(is_meaningful))
+            {
+                tokens.pop();
+            }
+        } else if !tokens.is_empty() && !last_token_dropped && !cleaned.is_empty() {
+            tokens.push(cleaned);
+        }
+    }
+
+    let mut joined = tokens.join(" ");
+    if !joined.chars().any(is_meaningful) {
+        return None;
+    }
+
+    if stripped_any {
+        joined = joined.trim_matches(is_edge_connector).trim().to_string();
+        joined = balance_unmatched_wrappers(joined);
+        joined = joined.trim_matches(is_edge_connector).trim().to_string();
+        if !joined.chars().any(is_meaningful) {
+            return None;
+        }
+    }
+
+    Some(joined)
+}
+
 /// Format bilingual confirmation toast strings for recognized voice commands.
+///
+/// Guarantees strict script isolation: `toast_ta` never contains ASCII Latin letters
+/// (`a-z`/`A-Z`) and `toast_en` never contains Tamil Unicode (`U+0B80..=U+0BFF`).
 pub fn format_voice_toast(transcript: &str) -> (String, String) {
-    (
-        format!("கேட்டது: {transcript}"),
-        format!("Heard: {transcript}"),
-    )
+    let norm = normalize_nfc_trimmed(transcript);
+    let toast_ta = match clean_toast_fragment(
+        &norm,
+        |c| c.is_ascii_alphabetic(),
+        is_meaningful_tamil_or_digit,
+    ) {
+        Some(fragment) => normalize_nfc(&format!("கேட்டது: {fragment}")),
+        None => FALLBACK_VOICE_TOAST_TA.to_string(),
+    };
+    let toast_en = match clean_toast_fragment(&norm, is_tamil_char, is_meaningful_ascii) {
+        Some(fragment) => normalize_nfc(&format!("Heard: {fragment}")),
+        None => FALLBACK_VOICE_TOAST_EN.to_string(),
+    };
+    (toast_ta, toast_en)
 }
 
 #[cfg(test)]
@@ -154,8 +288,16 @@ mod tests {
     use super::*;
     use crate::is_nfc;
 
+    fn has_ascii_latin(s: &str) -> bool {
+        s.chars().any(|c| c.is_ascii_alphabetic())
+    }
+
+    fn has_tamil_unicode(s: &str) -> bool {
+        s.chars().any(is_tamil_char)
+    }
+
     #[test]
-    fn all_locked_copy_constants_are_non_empty_and_nfc() {
+    fn all_locked_copy_constants_are_non_empty_nfc_and_script_pure() {
         for copy in [
             OOS_CHAT_REFUSAL,
             OOS_VOICE_TTS_REFUSAL,
@@ -183,8 +325,64 @@ mod tests {
         ] {
             assert!(!copy.ta.is_empty());
             assert!(!copy.en.is_empty());
-            assert!(is_nfc(copy.ta));
-            assert!(is_nfc(copy.en));
+            assert!(is_nfc(copy.ta), "ta not NFC: {}", copy.ta);
+            assert!(is_nfc(copy.en), "en not NFC: {}", copy.en);
+            assert!(
+                !has_ascii_latin(copy.ta),
+                "ta leaked ASCII Latin letters: {}",
+                copy.ta
+            );
+            assert!(
+                !has_tamil_unicode(copy.en),
+                "en leaked Tamil Unicode: {}",
+                copy.en
+            );
+        }
+        assert!(OOS_CHAT_REFUSAL.ta.contains("திருவள்ளுவர் அறிவுத்துணை"));
+    }
+
+    #[test]
+    fn format_voice_toast_enforces_strict_script_isolation_and_nfc() {
+        for (input, expected_ta, expected_en) in [
+            ("next kural", "கேட்டது: குரல் கட்டளை", "Heard: next kural"),
+            ("அடுத்த குறள்", "கேட்டது: அடுத்த குறள்", "Heard: voice command"),
+            ("Kural 135", "கேட்டது: 135", "Heard: Kural 135"),
+            ("குறள் 135", "கேட்டது: குறள் 135", "Heard: 135"),
+            ("135வது குறள்", "கேட்டது: 135வது குறள்", "Heard: 135"),
+            ("135", "கேட்டது: 135", "Heard: 135"),
+            (
+                "Explain குறள் 135 please",
+                "கேட்டது: குறள் 135",
+                "Heard: Explain 135 please",
+            ),
+            ("Don't stop, தமிழ்", "கேட்டது: தமிழ்", "Heard: Don't stop"),
+            ("Kural's 42?", "கேட்டது: 42?", "Heard: Kural's 42?"),
+            ("திருக்குறள் AI", "கேட்டது: திருக்குறள்", "Heard: AI"),
+            ("135 - 136", "கேட்டது: 135 - 136", "Heard: 135 - 136"),
+            (
+                "135 - next - 136",
+                "கேட்டது: 135 136",
+                "Heard: 135 - next - 136",
+            ),
+            ("(Kural 135)", "கேட்டது: 135", "Heard: (Kural 135)"),
+            ("\"குறள் 135\"", "கேட்டது: \"குறள் 135\"", "Heard: 135"),
+            ("   ", "கேட்டது: குரல் கட்டளை", "Heard: voice command"),
+            ("...?!", "கேட்டது: குரல் கட்டளை", "Heard: voice command"),
+            ("க\u{0BC6}\u{0BBE}டு 5", "கேட்டது: கொடு 5", "Heard: 5"),
+        ] {
+            let (toast_ta, toast_en) = format_voice_toast(input);
+            assert_eq!(toast_ta, expected_ta, "input={input:?}");
+            assert_eq!(toast_en, expected_en, "input={input:?}");
+            assert!(is_nfc(&toast_ta), "toast_ta not NFC: {toast_ta:?}");
+            assert!(is_nfc(&toast_en), "toast_en not NFC: {toast_en:?}");
+            assert!(
+                !has_ascii_latin(&toast_ta),
+                "toast_ta leaked ASCII Latin for {input:?}: {toast_ta:?}"
+            );
+            assert!(
+                !has_tamil_unicode(&toast_en),
+                "toast_en leaked Tamil Unicode for {input:?}: {toast_en:?}"
+            );
         }
     }
 }

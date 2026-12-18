@@ -37,7 +37,9 @@ extract_tar_bz2_once() {
     local url="$1"
     local dest_dir="$2"
     local prune_fp32="${3:-0}"
-    if [[ -n "$(find "${dest_dir}" -maxdepth 3 -name "tokens.txt" -print -quit 2>/dev/null)" ]] \
+    local tokens_glob="${4:-tokens.txt}"
+    if [[ ! -L "${dest_dir}" ]] \
+        && [[ -n "$(find "${dest_dir}" -maxdepth 3 -name "${tokens_glob}" -print -quit 2>/dev/null)" ]] \
         && [[ -n "$(find "${dest_dir}" -maxdepth 3 -name "*.onnx" -print -quit 2>/dev/null)" ]]; then
         log "cached dir: ${dest_dir#"${ROOT_DIR}/"}"
         return 0
@@ -45,7 +47,7 @@ extract_tar_bz2_once() {
 
     local stage_dir="${TMP_DIR}/extract_$(basename "${dest_dir}")"
     rm -rf "${stage_dir}"
-    mkdir -p "${stage_dir}" "${dest_dir}"
+    mkdir -p "${stage_dir}"
 
     local archive="${TMP_DIR}/$(basename "${url}")"
     log "downloading archive: ${url}"
@@ -66,13 +68,13 @@ extract_tar_bz2_once() {
         done < <(find "${stage_dir}" -type f -name "*.int8.onnx" -print0)
     fi
 
-    if [[ -z "$(find "${stage_dir}" -maxdepth 4 -name "tokens.txt" -print -quit)" ]] \
+    if [[ -z "$(find "${stage_dir}" -maxdepth 4 -name "${tokens_glob}" -print -quit)" ]] \
         || [[ -z "$(find "${stage_dir}" -maxdepth 4 -name "*.onnx" -print -quit)" ]]; then
-        printf 'ERROR: extracted archive missing tokens.txt or .onnx: %s\n' "${url}" >&2
+        printf 'ERROR: extracted archive missing %s or .onnx: %s\n' "${tokens_glob}" "${url}" >&2
         exit 1
     fi
 
-    # Atomic replace into destination directory
+    # Atomic replace into destination directory (remove symlink if present before replacing)
     rm -rf "${dest_dir}"
     mkdir -p "$(dirname "${dest_dir}")"
     mv "${stage_dir}" "${dest_dir}"
@@ -99,11 +101,12 @@ fetch_file \
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx" \
     "${MODELS_DIR}/vad/silero_vad.onnx"
 
-# 3. Streaming English Zipformer STT (~22 MB after pruning test_wavs & FP32 siblings)
+# 3. Offline English Whisper tiny.en INT8 STT (~99 MB after pruning test_wavs & FP32 weights)
 extract_tar_bz2_once \
-    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17.tar.bz2" \
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-tiny.en.tar.bz2" \
     "${MODELS_DIR}/stt_en" \
-    1
+    1 \
+    "tiny.en-tokens.txt"
 
 # 4. Offline Tamil NeMo CTC INT8 STT (~138 MB)
 TA_STT_BASE="https://huggingface.co/csndhanasekar/sherpa-onnx-indicconformer-ta-int8/resolve/main"
@@ -201,7 +204,7 @@ else
     log "recording model SHA256 manifest at ${CHECKSUM_FILE#"${ROOT_DIR}/"}..."
     (
         cd "${MODELS_DIR}"
-        find . -type f \( -name "*.onnx" -o -name "*.safetensors" -o -name "tokens.txt" -o -name "*.json" \) \
+        find . -type f \( -name "*.onnx" -o -name "*.safetensors" -o -name "*tokens.txt" -o -name "*.json" \) \
             | sort | xargs sha256sum > "${CHECKSUM_FILE}"
     )
 fi

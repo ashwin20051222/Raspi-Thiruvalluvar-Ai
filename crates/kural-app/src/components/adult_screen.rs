@@ -9,8 +9,8 @@ use crate::components::ContentPlaybackButton;
 use crate::components::header::TopHeader;
 use crate::components::icons::{ChatIcon, MicIcon, SearchIcon};
 use crate::copy::{
-    ALL_SCHOLARS, commentary_text, english_couplet_display, next_scholar, paginate_sentences,
-    scholar_label, tr,
+    ALL_SCHOLARS, bookmark_preview_text, commentary_text, english_couplet_display,
+    english_opening_letter, next_scholar, paginate_sentences, scholar_label, tr,
 };
 use crate::state::{AppContext, is_voice_active, is_voice_cancellable};
 use dioxus::prelude::*;
@@ -232,13 +232,23 @@ pub fn AdultScreen() -> Element {
                                 "kural-center-verse pi-pane-hidden"
                             },
                             div { style: "display:flex; align-items:center; justify-content:center; gap:12px; width:100%;",
-                                // 3D Initial Seal strictly bound to Tamil `opening_letter_ta`
-                                div {
-                                    id: "kural-initial-seal",
-                                    class: "royal-seal",
-                                    lang: "ta",
-                                    aria_label: tr(lang, "முதல் எழுத்து", "Opening Tamil letter"),
-                                    "{full.kural.opening_letter_ta}"
+                                // 3D Initial Seal strictly script-matched to active language
+                                {
+                                    let seal_lang = if lang == Language::English { "en" } else { "ta" };
+                                    let seal_letter = if lang == Language::English {
+                                        english_opening_letter(full)
+                                    } else {
+                                        full.kural.opening_letter_ta.clone()
+                                    };
+                                    rsx! {
+                                        div {
+                                            id: "kural-initial-seal",
+                                            class: "royal-seal",
+                                            lang: "{seal_lang}",
+                                            aria_label: tr(lang, "முதல் எழுத்து", "Opening letter"),
+                                            "{seal_letter}"
+                                        }
+                                    }
                                 }
                                 if lang == Language::English {
                                     p {
@@ -257,15 +267,6 @@ pub fn AdultScreen() -> Element {
                                         br {}
                                         "{full.kural.line2_ta}"
                                     }
-                                }
-                            }
-                            if lang == Language::English {
-                                p { id: "kural-translit", lang: "ta",
-                                    "{full.kural.line1_ta} / {full.kural.line2_ta}"
-                                }
-                            } else {
-                                p { id: "kural-translit",
-                                    "{full.kural.transliteration1} · {full.kural.transliteration2}"
                                 }
                             }
                         }
@@ -431,6 +432,9 @@ pub fn AdultScreen() -> Element {
                                     {
                                         let bnum = bk.kural_number;
                                         let sch_lbl = scholar_label(bk.preferred_scholar, lang);
+                                        let preview = bookmark_preview_text(bk, lang);
+                                        let preview_cls = if lang == Language::English { "" } else { "font-kural" };
+                                        let preview_lang = if lang == Language::English { "en" } else { "ta" };
                                         rsx! {
                                             div { key: "{bnum}", style: "display:flex; align-items:center; gap:6px;",
                                                 button {
@@ -440,7 +444,7 @@ pub fn AdultScreen() -> Element {
                                                     onclick: move |_| ctx.dispatch(BackendCommand::OpenKural(bnum)),
                                                     span { class: "truncate",
                                                         strong { "#{bnum} " }
-                                                        span { class: "font-kural", lang: "ta", "{bk.line1_ta}" }
+                                                        span { class: "{preview_cls}", lang: "{preview_lang}", "{preview}" }
                                                     }
                                                     span { class: "tag-chip", "{sch_lbl}" }
                                                 }

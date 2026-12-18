@@ -221,7 +221,7 @@ pub fn YouthScreen() -> Element {
                             }
                         }
 
-                        // Pane 1: Language-Matched Kural Couplet + Subtitle (+ Desktop Meaning)
+                        // Pane 1: Language-Matched Kural Couplet (+ Desktop Meaning)
                         div {
                             class: if pi_tab == CompactTabHint::Verse {
                                 "kural-center-verse"
@@ -232,17 +232,11 @@ pub fn YouthScreen() -> Element {
                                 p { id: "kural-couplet", class: "kural-couplet-en", lang: "en",
                                     "{english_verse_couplet(full)}"
                                 }
-                                p { id: "kural-translit", class: "desktop-hd-only", lang: "ta",
-                                    "{full.kural.line1_ta} / {full.kural.line2_ta}"
-                                }
                             } else {
                                 p { id: "kural-couplet", class: "font-kural", lang: "ta",
                                     "{full.kural.line1_ta}"
                                     br {}
                                     "{full.kural.line2_ta}"
-                                }
-                                p { id: "kural-translit",
-                                    "{full.kural.transliteration1} · {full.kural.transliteration2}"
                                 }
                             }
                             p {
@@ -337,7 +331,7 @@ pub fn YouthScreen() -> Element {
                                     seed_kural: Some(kural_num),
                                 })),
                                 ChatIcon {}
-                                span { "{tr(lang, \"AI உரையாடல்\", \"Ask AI\")}" }
+                                span { "{tr(lang, \"அறிவுத்துணை உரையாடல்\", \"Ask AI\")}" }
                             }
                         }
                     }
@@ -422,7 +416,7 @@ pub fn YouthScreen() -> Element {
                                 onclick: move |_| ctx.dispatch(BackendCommand::OpenModal(ModalKind::YouthQuiz)),
                                 div {
                                     span { style: "font-size:11px; font-weight:800; color:var(--primary);",
-                                        "🏆 {tr(lang, \"தினசரி சவால் (+20 XP)\", \"Daily Quiz (+20 XP)\")}"
+                                        "🏆 {tr(lang, \"தினசரி சவால் (+20 புள்ளிகள்)\", \"Daily Quiz (+20 XP)\")}"
                                     }
                                     p { style: "font-size:12px; font-weight:700; margin-top:2px;",
                                         "{tr(lang, \"வினாடி வினா தொடங்கு\", \"Answer Kural Quiz\")}"
@@ -574,7 +568,7 @@ pub fn YouthScreen() -> Element {
                         seed_kural: Some(kural_num),
                     })),
                     ChatIcon {}
-                    span { class: "pi-dock-label", "AI" }
+                    span { class: "pi-dock-label", "{tr(lang, \"கேள்\", \"AI\")}" }
                 }
             }
         }

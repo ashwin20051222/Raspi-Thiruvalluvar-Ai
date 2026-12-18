@@ -15,7 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from training.build_dataset import build_unified_dataset
+from training.build_dataset import build_unified_dataset, build_v3_datasets
 from training.prompts import (
     AGE_ADULT,
     AGE_KIDS,
@@ -279,7 +279,10 @@ def test_colab_notebook_valid_ast_and_locked_flags() -> None:
         "drive.mount",
         "resume_from_checkpoint",
         "HF_PUSH_ENABLED = False",
-        'RUN_VERSION = "v2"',
+        'RUN_VERSION = "v3"',
+        "TRAIN_MODE",
+        "fresh_from_base",
+        "continue_from_v2_lora",
         "dataset_bundle*.zip",
         "strip_think_tags",
         'getattr(tokenizer, "tokenizer", tokenizer)',
@@ -491,3 +494,129 @@ def test_packaging_excludes_training_artifacts() -> None:
 
     for ignore_pat in ("/training_datasets/", "/training/output/", "/training/work/", "training/**/*.gguf"):
         assert ignore_pat in gitignore
+
+
+def test_colab_notebook_train_mode_branches_in_ast() -> None:
+    nb_path = REPO_ROOT / "training" / "colab_finetune_qwen35_2b.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    code_sources = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+    full_code = "\n".join(code_sources)
+    tree = ast.parse(full_code)
+
+    run_version_vals = [
+        node.value.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "RUN_VERSION" for t in node.targets)
+        and isinstance(node.value, ast.Constant)
+    ]
+    assert run_version_vals == ["v3"]
+
+    string_literals = {
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    assert "fresh_from_base" in string_literals
+    assert "continue_from_v2_lora" in string_literals
+    assert "dataset_bundle_v3.zip" in full_code
+    assert "dataset_bundle_v3_delta.zip" in full_code
+
+
+def test_v3_tamil_f1_streaming_ingestion_and_zero_leakage(tmp_path: Path) -> None:
+    v2_dir = tmp_path / "v2_base"
+    v2_dir.mkdir()
+    v2_train = [
+        {
+            "messages": [
+                {"role": "system", "content": build_system_prompt(LANG_ENGLISH, AGE_YOUTH, 1)},
+                {"role": "user", "content": "What does Kural 1 teach?"},
+                {"role": "assistant", "content": "Kural 1 teaches that God is the origin of the world."},
+            ],
+            "meta": {"source": "sqlite_db", "language": "en", "age_group": "Youth", "seed_kural": 1, "status": "verified"},
+        },
+        {
+            "messages": [
+                {"role": "system", "content": build_system_prompt(LANG_TAMIL, AGE_ADULT, 2)},
+                {"role": "user", "content": "குறள் 2 பொருள் என்ன?"},
+                {"role": "assistant", "content": "தூய அறிவு வடிவான இறைவனைத் தொழாதவர் கற்ற கல்வியால் பயனில்லை."},
+            ],
+            "meta": {"source": "sqlite_db", "language": "ta", "age_group": "Adult", "seed_kural": 2, "status": "verified"},
+        },
+    ]
+    (v2_dir / "train.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in v2_train) + "\n",
+        encoding="utf-8",
+    )
+    (v2_dir / "val.jsonl").write_text("", encoding="utf-8")
+
+    f1_rows = [
+        {
+            "id": f"F1-{i}",
+            "category": "fill_blank" if i == 0 else "kural_meaning",
+            "topic": "கல்வி" if i % 2 == 0 else "ஒழுக்கம்",
+            "question": (
+                "கற்க கசடறக் கற்பவை கற்றபின் ______ அதற்குத் தக."
+                if i == 0
+                else f"குறள் {390 + i} உணர்த்தும் கருத்து என்ன?"
+            ),
+            "answer": (
+                "<think>internal reasoning</think> விடுபட்ட சொல்: ______ (நிற்க). கற்றபடி நடக்க வேண்டும்."
+                if i == 0
+                else f"<think>hidden {i}</think> குறள் {390 + i} நற்பண்பையும் கல்வியையும் வலியுறுத்துகிறது."
+            ),
+            "kural_numbers": [391] if i == 0 else [390 + i],
+            "explanation": "கல்வி விளக்கம்",
+            "example": "மாணவர் பயிற்சி",
+        }
+        for i in range(8)
+    ]
+
+    f1_path = tmp_path / "tamil_f_1.json"
+    lines = ["["]
+    for row in f1_rows:
+        lines.append(json.dumps(row, ensure_ascii=False) + ",")
+    # Simulated truncated/corrupted binary tail after valid JSON lines
+    valid_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+    corrupt_tail = b'{"id": "F1-CORRUPT", "question": "broken \x00\xff\xfe\xfd'
+    f1_path.write_bytes(valid_bytes + corrupt_tail)
+
+    out_dir = tmp_path / "out_v3"
+    summary = build_v3_datasets(
+        tamil_f1_path=f1_path,
+        v2_base_dir=v2_dir,
+        datasets_dir=None,
+        db_path=None,
+        kb_path=None,
+        out_dir=out_dir,
+        val_ratio=0.25,
+        seed=42,
+    )
+
+    assert summary["raw_rows"] == 8
+    assert summary["accepted"] == 8
+    assert summary["brand_new_unique_rows"] == 8
+
+    all_records = []
+    for split_file in (out_dir / "train.jsonl", out_dir / "val.jsonl"):
+        for line in split_file.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                all_records.append(json.loads(line))
+
+    f1_ingested = [r for r in all_records if r["meta"]["source"] == "tamil_f_1.json"]
+    assert len(f1_ingested) == 8
+    assert any(r["meta"]["seed_kural"] == 391 for r in f1_ingested)
+
+    blank_rows = [r for r in f1_ingested if "______" in r["messages"][1]["content"]]
+    assert len(blank_rows) == 1
+    assert "______" in blank_rows[0]["messages"][2]["content"]
+    assert "<think>" not in blank_rows[0]["messages"][2]["content"]
+    assert "internal reasoning" not in blank_rows[0]["messages"][2]["content"]
+
+    for r in f1_ingested:
+        assert "<think>" not in r["messages"][2]["content"]
+
+    full_audit = audit_dataset_splits(out_dir / "train.jsonl", out_dir / "val.jsonl")
+    assert full_audit["cross_split_overlap"] == 0
+    delta_audit = audit_dataset_splits(out_dir / "delta" / "train.jsonl", out_dir / "delta" / "val.jsonl")
+    assert delta_audit["cross_split_overlap"] == 0

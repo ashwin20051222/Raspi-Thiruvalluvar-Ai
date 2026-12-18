@@ -21,6 +21,11 @@ pub fn KidsScreen() -> Element {
     let voice_active = is_voice_active(snap.audio_state);
     let voice_cancellable = is_voice_cancellable(snap.audio_state);
 
+    let meaning_en_fallback = if full.kural.explanation_en.trim().is_empty() {
+        full.kural.translation_en.as_str()
+    } else {
+        full.kural.explanation_en.as_str()
+    };
     let meaning_raw = full
         .child
         .as_ref()
@@ -28,7 +33,7 @@ pub fn KidsScreen() -> Element {
             kural_core::Language::Tamil => c.simple_meaning_ta.as_str(),
             kural_core::Language::English => c.simple_meaning_en.as_str(),
         })
-        .unwrap_or_else(|| tr(lang, &full.kural.meaning_mu_va, &full.kural.explanation_en));
+        .unwrap_or_else(|| tr(lang, &full.kural.meaning_mu_va, meaning_en_fallback));
 
     let pages = paginate_sentences(meaning_raw, 78);
     let mut page_idx = use_signal(|| 0_usize);
@@ -85,7 +90,7 @@ pub fn KidsScreen() -> Element {
                         div { style: "display:flex; align-items:center; gap:10px; min-width:0;",
                             img {
                                 src: "/kural/valluvar-portrait.png",
-                                alt: "Thiruvalluvar Grandpa",
+                                alt: tr(lang, "திருவள்ளுவர் தாத்தா", "Thiruvalluvar Grandpa"),
                                 class: "anim-bounce-gentle",
                                 style: "width:42px; height:42px; border-radius:9999px; object-fit:cover; border:2px solid var(--gold-frame); flex-shrink:0;",
                             }
@@ -111,7 +116,7 @@ pub fn KidsScreen() -> Element {
                             div { style: "display:flex; align-items:center; gap:6px; min-width:0;",
                                 img {
                                     src: "/kural/valluvar-portrait.png",
-                                    alt: "Grandpa",
+                                    alt: tr(lang, "தாத்தா", "Grandpa"),
                                     class: "pi-only",
                                     style: "width:22px; height:22px; border-radius:9999px; object-fit:cover; border:1px solid var(--gold-frame); flex-shrink:0;",
                                 }
@@ -154,9 +159,6 @@ pub fn KidsScreen() -> Element {
                             if lang == Language::English {
                                 p { id: "kural-couplet", class: "kural-couplet-en", lang: "en",
                                     "{english_verse_couplet(full)}"
-                                }
-                                p { id: "kural-translit", class: "desktop-hd-only", lang: "ta",
-                                    "{full.kural.line1_ta} / {full.kural.line2_ta}"
                                 }
                             } else {
                                 p { id: "kural-couplet", class: "font-kural", lang: "ta",
@@ -213,7 +215,7 @@ pub fn KidsScreen() -> Element {
                                         if voice_cancellable {
                                             ctx.dispatch(BackendCommand::CancelVoice);
                                         } else {
-                                            ctx.dispatch(BackendCommand::StartVoiceCommand);
+                                            ctx.dispatch(BackendCommand::StartModalVoiceCommand);
                                         }
                                     }
                                 },
@@ -297,7 +299,7 @@ pub fn KidsScreen() -> Element {
             footer { class: "desktop-footer-dock desktop-only",
                 div { class: "dock-pill-btn",
                     span { class: "offline-dot" }
-                    span { "{tr(lang, \"ஆஃப்லைன் • Raspberry Pi 4B\", \"Offline • Raspberry Pi 4B\")}" }
+                    span { "{tr(lang, \"ஆஃப்லைன் • ராஸ்பெரி பை 4பி\", \"Offline • Raspberry Pi 4B\")}" }
                 }
 
                 button {

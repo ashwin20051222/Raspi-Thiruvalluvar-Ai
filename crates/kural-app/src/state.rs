@@ -3,8 +3,8 @@
 use dioxus::prelude::*;
 use kural_backend::BackendHandle;
 use kural_core::{
-    AgeOutcome, AppScreen, AudioState, BackendCommand, CompactTabHint, GroundedAnswer, Language,
-    ModalKind, SearchOutcome, UiSnapshot, UiTransientEvent,
+    AgeOutcome, AiTurnStage, AppScreen, AudioState, BackendCommand, CompactTabHint, GroundedAnswer,
+    Language, ModalKind, SearchOutcome, UiSnapshot, UiTransientEvent,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -83,10 +83,12 @@ pub fn provide_app_context(backend: BackendHandle, toast_duration_ms: u64) -> Ap
     // Subscribe to watch<Arc<UiSnapshot>>
     let snap_rx = backend.subscribe_snapshot();
     let snap_modal_cell = Rc::clone(&prev_modal_cell);
+    let initial_stage = snap_sig.peek().ai_stage;
     use_hook(move || {
         spawn(async move {
             let mut rx = snap_rx;
             let mut prev_screen = snap_sig.peek().screen;
+            let mut prev_stage = initial_stage;
             while rx.changed().await.is_ok() {
                 let latest = rx.borrow_and_update().clone();
                 let prev_modal = snap_modal_cell.get();
@@ -95,8 +97,11 @@ pub fn provide_app_context(backend: BackendHandle, toast_duration_ms: u64) -> Ap
                     latest.screen,
                     prev_modal,
                     latest.modal,
+                    prev_stage,
+                    latest.ai_stage,
                 );
                 prev_screen = latest.screen;
+                prev_stage = latest.ai_stage;
                 snap_modal_cell.set(latest.modal);
                 if effects.clear_ai_answer {
                     ai_answer_sig.set(None);
@@ -304,33 +309,28 @@ fn evaluate_snapshot_transition(
     next_screen: AppScreen,
     prev_modal: Option<ModalKind>,
     next_modal: Option<ModalKind>,
+    prev_ai_stage: AiTurnStage,
+    next_ai_stage: AiTurnStage,
 ) -> SnapshotTransitionEffects {
     let screen_changed = next_screen != prev_screen;
     let was_ai_chat = matches!(prev_modal, Some(ModalKind::AiChat { .. }));
     let is_ai_chat = matches!(next_modal, Some(ModalKind::AiChat { .. }));
     let ai_chat_closed = was_ai_chat && !is_ai_chat;
     let ai_chat_fresh_open = !was_ai_chat && is_ai_chat;
+    let ai_turn_started = prev_ai_stage == AiTurnStage::Idle && next_ai_stage != AiTurnStage::Idle;
 
     SnapshotTransitionEffects {
-        clear_ai_answer: screen_changed || ai_chat_closed || ai_chat_fresh_open,
+        clear_ai_answer: screen_changed || ai_chat_closed || ai_chat_fresh_open || ai_turn_started,
         clear_search_outcome: screen_changed,
     }
 }
 
-/// Select the non-empty answer text for `AiChatModal`, falling back to the alternate
-/// language field so switching UI language never renders a blank answer card.
+/// Select the active-language answer text for `AiChatModal` without any cross-language fallback.
 #[must_use]
 pub(crate) fn resolve_visible_answer_body(lang: Language, ans: &GroundedAnswer) -> &str {
-    let primary = match lang {
-        Language::Tamil => ans.answer_ta.as_str(),
-        Language::English => ans.answer_en.as_str(),
-    };
-    if !primary.trim().is_empty() {
-        primary
-    } else if !ans.answer_ta.trim().is_empty() {
-        ans.answer_ta.as_str()
-    } else {
-        ans.answer_en.as_str()
+    match lang {
+        Language::Tamil => ans.answer_ta.trim(),
+        Language::English => ans.answer_en.trim(),
     }
 }
 
@@ -343,7 +343,14 @@ mod tests {
     fn snapshot_transition_clears_ai_answer_on_screen_change_and_aichat_lifecycle() {
         // Screen change clears both AI answer and search outcome.
         assert_eq!(
-            evaluate_snapshot_transition(AppScreen::Youth, AppScreen::Adult, None, None),
+            evaluate_snapshot_transition(
+                AppScreen::Youth,
+                AppScreen::Adult,
+                None,
+                None,
+                AiTurnStage::Idle,
+                AiTurnStage::Idle,
+            ),
             SnapshotTransitionEffects {
                 clear_ai_answer: true,
                 clear_search_outcome: true,
@@ -359,6 +366,8 @@ mod tests {
                 Some(ModalKind::AiChat {
                     seed_kural: Some(1)
                 }),
+                AiTurnStage::Idle,
+                AiTurnStage::Idle,
             ),
             SnapshotTransitionEffects {
                 clear_ai_answer: true,
@@ -373,6 +382,8 @@ mod tests {
                 Some(ModalKind::AiChat {
                     seed_kural: Some(1)
                 }),
+                AiTurnStage::Idle,
+                AiTurnStage::Idle,
             ),
             SnapshotTransitionEffects {
                 clear_ai_answer: true,
@@ -389,6 +400,8 @@ mod tests {
                     seed_kural: Some(1)
                 }),
                 None,
+                AiTurnStage::Idle,
+                AiTurnStage::Idle,
             ),
             SnapshotTransitionEffects {
                 clear_ai_answer: true,
@@ -405,6 +418,8 @@ mod tests {
                 Some(ModalKind::Search {
                     initial_tab: SearchTab::Query
                 }),
+                AiTurnStage::Idle,
+                AiTurnStage::Idle,
             ),
             SnapshotTransitionEffects {
                 clear_ai_answer: true,
@@ -412,7 +427,27 @@ mod tests {
             }
         );
 
-        // Staying inside AiChat (including seed_kural updates) preserves the active AI answer.
+        // Staying inside AiChat when stage transitions Idle -> Listening/Searching clears old answer.
+        assert_eq!(
+            evaluate_snapshot_transition(
+                AppScreen::Youth,
+                AppScreen::Youth,
+                Some(ModalKind::AiChat {
+                    seed_kural: Some(1)
+                }),
+                Some(ModalKind::AiChat {
+                    seed_kural: Some(1)
+                }),
+                AiTurnStage::Idle,
+                AiTurnStage::Listening,
+            ),
+            SnapshotTransitionEffects {
+                clear_ai_answer: true,
+                clear_search_outcome: false,
+            }
+        );
+
+        // Staying inside AiChat while Idle (including seed_kural updates) preserves the active AI answer.
         assert_eq!(
             evaluate_snapshot_transition(
                 AppScreen::Youth,
@@ -423,6 +458,8 @@ mod tests {
                 Some(ModalKind::AiChat {
                     seed_kural: Some(2)
                 }),
+                AiTurnStage::Idle,
+                AiTurnStage::Idle,
             ),
             SnapshotTransitionEffects {
                 clear_ai_answer: false,
@@ -439,6 +476,8 @@ mod tests {
                     initial_tab: SearchTab::Query
                 }),
                 None,
+                AiTurnStage::Idle,
+                AiTurnStage::Idle,
             ),
             SnapshotTransitionEffects {
                 clear_ai_answer: false,
@@ -448,7 +487,7 @@ mod tests {
     }
 
     #[test]
-    fn visible_answer_body_falls_back_when_ui_language_differs_from_answer() {
+    fn visible_answer_body_never_falls_back_across_languages() {
         let en_only = GroundedAnswer {
             answer_ta: String::new(),
             answer_en: "Kural 50 honors harmonious family virtue.".to_string(),
@@ -457,10 +496,12 @@ mod tests {
             out_of_scope: false,
             latency_ms: 12,
         };
+        assert_eq!(resolve_visible_answer_body(Language::Tamil, &en_only), "");
         assert_eq!(
-            resolve_visible_answer_body(Language::Tamil, &en_only),
+            resolve_visible_answer_body(Language::English, &en_only),
             "Kural 50 honors harmonious family virtue."
         );
+
         let ta_only = GroundedAnswer {
             answer_ta: "இல்வாழ்க்கை அறத்தின் சிறப்பைக் குறள் 50 கூறுகிறது.".to_string(),
             answer_en: String::new(),
@@ -469,8 +510,9 @@ mod tests {
             out_of_scope: false,
             latency_ms: 12,
         };
+        assert_eq!(resolve_visible_answer_body(Language::English, &ta_only), "");
         assert_eq!(
-            resolve_visible_answer_body(Language::English, &ta_only),
+            resolve_visible_answer_body(Language::Tamil, &ta_only),
             "இல்வாழ்க்கை அறத்தின் சிறப்பைக் குறள் 50 கூறுகிறது."
         );
     }

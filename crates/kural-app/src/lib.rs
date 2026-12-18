@@ -628,6 +628,42 @@ async fn check_dom_state(label: &str, viewport: AuditViewport, expect_kural: boo
                     }}
                 }}
             }}
+            {{
+                const docLang = document.documentElement.lang;
+                const toggleEl = document.getElementById('lang-toggle');
+                const appRoot = document.getElementById('main') || document.body;
+                const isIgnored = (node) => {{
+                    const el = node.nodeType === Node.TEXT_NODE ? node.parentElement : node;
+                    if (!el) return true;
+                    if (toggleEl && (el === toggleEl || toggleEl.contains(el))) return true;
+                    const tag = el.tagName;
+                    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return true;
+                    const cs = getComputedStyle(el);
+                    if (cs.display === 'none' || cs.visibility === 'hidden') return true;
+                    const r = el.getBoundingClientRect();
+                    return r.width <= 0 && r.height <= 0;
+                }};
+                const checkLeak = (val, src) => {{
+                    if (!val) return;
+                    if (docLang === 'en' && /[\u0B80-\u0BFF]/.test(val)) {{
+                        errs.push(`enDomTamilLeak(${{src}}:${{val.slice(0, 32)}})`);
+                    }} else if (docLang === 'ta' && /[A-Za-z]/.test(val)) {{
+                        errs.push(`taDomAsciiLeak(${{src}}:${{val.slice(0, 32)}})`);
+                    }}
+                }};
+                const walker = document.createTreeWalker(appRoot, NodeFilter.SHOW_TEXT);
+                let tn;
+                while ((tn = walker.nextNode())) {{
+                    const t = (tn.textContent || '').trim();
+                    if (t && !isIgnored(tn)) checkLeak(t, 'text');
+                }}
+                for (const el of appRoot.querySelectorAll('[aria-label],[title],[alt],[placeholder]')) {{
+                    if (isIgnored(el)) continue;
+                    for (const attr of ['aria-label', 'title', 'alt', 'placeholder']) {{
+                        checkLeak(el.getAttribute(attr), attr);
+                    }}
+                }}
+            }}
             if ({is_touch}) {{
                 for (const btn of document.querySelectorAll('button, input')) {{
                     const r = btn.getBoundingClientRect();
@@ -785,7 +821,7 @@ async fn run_layout_audit(ctx: &mut state::AppContext, viewport: AuditViewport) 
     all_ok &= check_dom_state("Modal/AiChat/Empty", viewport, false).await;
 
     ctx.dispatch(BackendCommand::AskAiQuestion {
-        query: "What is virtue?".to_string(),
+        query: "அறம் என்றால் என்ன?".to_string(),
         seed_kural: Some(1),
     });
     for _ in 0..25 {
@@ -796,6 +832,17 @@ async fn run_layout_audit(ctx: &mut state::AppContext, viewport: AuditViewport) 
     }
     tokio::time::sleep(Duration::from_millis(120)).await;
     if ctx.ai_answer.peek().is_none() {
+        ctx.dispatch(BackendCommand::CloseModal);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        ctx.dispatch(BackendCommand::OpenModal(ModalKind::AiChat {
+            seed_kural: Some(1),
+        }));
+        for _ in 0..20 {
+            if matches!(ctx.snapshot.peek().modal, Some(ModalKind::AiChat { .. })) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         ctx.ai_answer.set(Some(kural_core::GroundedAnswer {
             answer_ta: "அறம் எண்ணத்தைத் தூய்மையாக்கும்.".to_string(),
             answer_en: "Virtue keeps thought pure.".to_string(),
@@ -806,13 +853,15 @@ async fn run_layout_audit(ctx: &mut state::AppContext, viewport: AuditViewport) 
         }));
     }
     let mut audited = ctx.snapshot.peek().as_ref().clone();
+    audited.ai_stage = kural_core::AiTurnStage::Idle;
+    audited.pending_ai_query = None;
     audited.playback_status = kural_core::AudioPlaybackStatus::Completed;
     audited.can_replay_tts = true;
     audited.can_replay_voice_turn = true;
     audited.recent_voice_turns = vec![VoiceTurnSummary {
         id: 1,
-        user_text: "What is virtue?".to_string(),
-        ai_text: "Virtue keeps thought pure.".to_string(),
+        user_text: "அறம் என்றால் என்ன?".to_string(),
+        ai_text: "அறம் எண்ணத்தைத் தூய்மையாக்கும்.".to_string(),
         lang: Language::Tamil,
         has_user_audio: true,
         has_ai_audio: true,
@@ -986,6 +1035,801 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    mod dom_purity_tests {
+        use super::*;
+        use crate::components::adult_screen::AdultScreen;
+        use crate::components::kids_screen::KidsScreen;
+        use crate::components::modals::ModalHost;
+        use crate::components::start_screen::StartScreen;
+        use crate::components::voice_hud::VoiceHud;
+        use crate::components::youth_screen::YouthScreen;
+        use crate::copy::{has_ascii_latin, has_tamil_unicode};
+        use crate::state::{AppContext, KidsGameEval, ToastBanner, YouthQuizEval};
+        use dioxus::dioxus_core::{
+            AttributeValue, ElementId, Template, TemplateAttribute, TemplateNode, VirtualDom,
+            WriteMutations,
+        };
+        use kural_core::{
+            ActiveFilter, AgeDetection, AgeOutcome, AiTurnStage, AudioPlaybackStatus, AudioState,
+            BookmarkEntry, GroundedAnswer, KuralSummary, RetryReason, SearchHit, SearchMatchKind,
+            SearchOutcome, UiSnapshot,
+        };
+        use std::collections::HashMap;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        #[derive(Clone, Debug, Default)]
+        struct DomNode {
+            tag: String,
+            text: Option<String>,
+            attrs: HashMap<String, String>,
+            children: Vec<usize>,
+        }
+
+        struct DomCollector {
+            nodes: Vec<DomNode>,
+            id_map: HashMap<usize, usize>,
+            stack: Vec<usize>,
+        }
+
+        impl DomCollector {
+            fn new() -> Self {
+                let root = DomNode {
+                    tag: "root".to_string(),
+                    ..Default::default()
+                };
+                let mut id_map = HashMap::new();
+                id_map.insert(0, 0);
+                Self {
+                    nodes: vec![root],
+                    id_map,
+                    stack: Vec::new(),
+                }
+            }
+
+            fn alloc(&mut self, node: DomNode) -> usize {
+                let idx = self.nodes.len();
+                self.nodes.push(node);
+                idx
+            }
+
+            fn build_template_node(&mut self, tnode: &TemplateNode) -> usize {
+                match tnode {
+                    TemplateNode::Element {
+                        tag,
+                        attrs,
+                        children,
+                        ..
+                    } => {
+                        let mut attr_map = HashMap::new();
+                        for a in *attrs {
+                            if let TemplateAttribute::Static { name, value, .. } = a {
+                                attr_map.insert((*name).to_string(), (*value).to_string());
+                            }
+                        }
+                        let child_indices: Vec<usize> = children
+                            .iter()
+                            .map(|c| self.build_template_node(c))
+                            .collect();
+                        self.alloc(DomNode {
+                            tag: (*tag).to_string(),
+                            text: None,
+                            attrs: attr_map,
+                            children: child_indices,
+                        })
+                    }
+                    TemplateNode::Text { text } => self.alloc(DomNode {
+                        tag: "#text".to_string(),
+                        text: Some((*text).to_string()),
+                        attrs: HashMap::new(),
+                        children: Vec::new(),
+                    }),
+                    TemplateNode::Dynamic { .. } => self.alloc(DomNode {
+                        tag: "#placeholder".to_string(),
+                        text: None,
+                        attrs: HashMap::new(),
+                        children: Vec::new(),
+                    }),
+                }
+            }
+
+            fn walk_path(&self, root_idx: usize, path: &[u8]) -> usize {
+                let mut cur = root_idx;
+                for &seg in path {
+                    cur = self.nodes[cur].children[usize::from(seg)];
+                }
+                cur
+            }
+
+            fn find_parent_of(&self, target: usize) -> Option<(usize, usize)> {
+                for (p_idx, node) in self.nodes.iter().enumerate() {
+                    if let Some(pos) = node.children.iter().position(|&c| c == target) {
+                        return Some((p_idx, pos));
+                    }
+                }
+                None
+            }
+
+            fn collect_violations(&self, lang: Language) -> Vec<String> {
+                let mut out = Vec::new();
+                self.walk_check(0, false, lang, &mut out);
+                out
+            }
+
+            fn walk_check(
+                &self,
+                idx: usize,
+                ignored_subtree: bool,
+                lang: Language,
+                out: &mut Vec<String>,
+            ) {
+                let node = &self.nodes[idx];
+                let is_toggle = node.attrs.get("id").is_some_and(|id| id == "lang-toggle");
+                let is_hidden = node
+                    .attrs
+                    .get("class")
+                    .is_some_and(|c| c.split_whitespace().any(|tok| tok == "hidden"));
+                let skip = ignored_subtree
+                    || is_toggle
+                    || is_hidden
+                    || node.tag == "script"
+                    || node.tag == "style";
+                if skip {
+                    return;
+                }
+
+                let check_val = |val: &str, src: &str, out: &mut Vec<String>| {
+                    let t = val.trim();
+                    if t.is_empty() {
+                        return;
+                    }
+                    match lang {
+                        Language::English => {
+                            if has_tamil_unicode(t) {
+                                out.push(format!("EN Tamil leak ({src}): {t}"));
+                            }
+                        }
+                        Language::Tamil => {
+                            if has_ascii_latin(t) {
+                                out.push(format!("TA ASCII leak ({src}): {t}"));
+                            }
+                        }
+                    }
+                };
+
+                if let Some(text) = &node.text {
+                    check_val(text, "text", out);
+                }
+                for attr in ["aria-label", "title", "alt", "placeholder"] {
+                    if let Some(val) = node.attrs.get(attr) {
+                        check_val(val, attr, out);
+                    }
+                }
+                for &child in &node.children {
+                    self.walk_check(child, false, lang, out);
+                }
+            }
+
+            fn collect_all_text(&self) -> String {
+                let mut buf = String::new();
+                self.collect_text_rec(0, false, &mut buf);
+                buf
+            }
+
+            fn collect_text_rec(&self, idx: usize, skip_toggle: bool, buf: &mut String) {
+                let node = &self.nodes[idx];
+                if skip_toggle && node.attrs.get("id").is_some_and(|id| id == "lang-toggle") {
+                    return;
+                }
+                if let Some(t) = &node.text {
+                    buf.push_str(t);
+                    buf.push('\n');
+                }
+                for &c in &node.children {
+                    self.collect_text_rec(c, skip_toggle, buf);
+                }
+            }
+
+            fn collect_text_without_toggle(&self) -> String {
+                let mut buf = String::new();
+                self.collect_text_rec(0, true, &mut buf);
+                buf
+            }
+
+            fn find_by_id(&self, target_id: &str) -> Option<&DomNode> {
+                self.nodes
+                    .iter()
+                    .find(|n| n.attrs.get("id").is_some_and(|id| id == target_id))
+            }
+
+            fn node_text(&self, target_id: &str) -> Option<String> {
+                let idx = self
+                    .nodes
+                    .iter()
+                    .position(|n| n.attrs.get("id").is_some_and(|id| id == target_id))?;
+                let mut buf = String::new();
+                self.collect_text_rec(idx, false, &mut buf);
+                Some(buf)
+            }
+        }
+
+        impl WriteMutations for DomCollector {
+            fn append_children(&mut self, id: ElementId, m: usize) {
+                let split = self.stack.len().saturating_sub(m);
+                let children = self.stack.split_off(split);
+                let parent_idx = self.id_map[&id.0];
+                self.nodes[parent_idx].children.extend(children);
+            }
+
+            fn assign_node_id(&mut self, path: &'static [u8], id: ElementId) {
+                let top = *self.stack.last().expect("stack top for assign_node_id");
+                let target = self.walk_path(top, path);
+                self.id_map.insert(id.0, target);
+            }
+
+            fn create_placeholder(&mut self, id: ElementId) {
+                let idx = self.alloc(DomNode {
+                    tag: "#placeholder".to_string(),
+                    ..Default::default()
+                });
+                self.id_map.insert(id.0, idx);
+                self.stack.push(idx);
+            }
+
+            fn create_text_node(&mut self, value: &str, id: ElementId) {
+                let idx = self.alloc(DomNode {
+                    tag: "#text".to_string(),
+                    text: Some(value.to_string()),
+                    ..Default::default()
+                });
+                self.id_map.insert(id.0, idx);
+                self.stack.push(idx);
+            }
+
+            fn load_template(&mut self, template: Template, index: usize, id: ElementId) {
+                let root = self.build_template_node(&template.roots[index]);
+                self.id_map.insert(id.0, root);
+                self.stack.push(root);
+            }
+
+            fn replace_node_with(&mut self, id: ElementId, m: usize) {
+                let split = self.stack.len().saturating_sub(m);
+                let new_nodes = self.stack.split_off(split);
+                let target = self.id_map[&id.0];
+                if let Some((parent, pos)) = self.find_parent_of(target) {
+                    self.nodes[parent].children.splice(pos..=pos, new_nodes);
+                }
+            }
+
+            fn replace_placeholder_with_nodes(&mut self, path: &'static [u8], m: usize) {
+                let split = self.stack.len().saturating_sub(m);
+                let new_nodes = self.stack.split_off(split);
+                let top = *self
+                    .stack
+                    .last()
+                    .expect("stack top for replace_placeholder");
+                let target = self.walk_path(top, path);
+                if let Some((parent, pos)) = self.find_parent_of(target) {
+                    self.nodes[parent].children.splice(pos..=pos, new_nodes);
+                }
+            }
+
+            fn insert_nodes_after(&mut self, id: ElementId, m: usize) {
+                let split = self.stack.len().saturating_sub(m);
+                let new_nodes = self.stack.split_off(split);
+                let target = self.id_map[&id.0];
+                if let Some((parent, pos)) = self.find_parent_of(target) {
+                    self.nodes[parent]
+                        .children
+                        .splice(pos + 1..pos + 1, new_nodes);
+                }
+            }
+
+            fn insert_nodes_before(&mut self, id: ElementId, m: usize) {
+                let split = self.stack.len().saturating_sub(m);
+                let new_nodes = self.stack.split_off(split);
+                let target = self.id_map[&id.0];
+                if let Some((parent, pos)) = self.find_parent_of(target) {
+                    self.nodes[parent].children.splice(pos..pos, new_nodes);
+                }
+            }
+
+            fn set_attribute(
+                &mut self,
+                name: &'static str,
+                _ns: Option<&'static str>,
+                value: &AttributeValue,
+                id: ElementId,
+            ) {
+                let target = self.id_map[&id.0];
+                match value {
+                    AttributeValue::Text(s) => {
+                        self.nodes[target].attrs.insert(name.to_string(), s.clone());
+                    }
+                    AttributeValue::None => {
+                        self.nodes[target].attrs.remove(name);
+                    }
+                    _ => {}
+                }
+            }
+
+            fn set_node_text(&mut self, value: &str, id: ElementId) {
+                let target = self.id_map[&id.0];
+                self.nodes[target].text = Some(value.to_string());
+            }
+
+            fn create_event_listener(&mut self, _name: &'static str, _id: ElementId) {}
+            fn remove_event_listener(&mut self, _name: &'static str, _id: ElementId) {}
+
+            fn remove_node(&mut self, id: ElementId) {
+                let target = self.id_map[&id.0];
+                if let Some((parent, pos)) = self.find_parent_of(target) {
+                    self.nodes[parent].children.remove(pos);
+                }
+            }
+
+            fn push_root(&mut self, id: ElementId) {
+                self.stack.push(self.id_map[&id.0]);
+            }
+        }
+
+        #[derive(Clone)]
+        struct TestRenderProps {
+            backend: BackendHandle,
+            snap: Arc<UiSnapshot>,
+            toast: Option<ToastBanner>,
+            age_result: Option<AgeOutcome>,
+            search_outcome: Option<SearchOutcome>,
+            ai_answer: Option<GroundedAnswer>,
+            kids_eval: Option<KidsGameEval>,
+            youth_eval: Option<YouthQuizEval>,
+        }
+
+        impl PartialEq for TestRenderProps {
+            fn eq(&self, _other: &Self) -> bool {
+                false
+            }
+        }
+
+        #[component]
+        fn TestHarness(cfg: TestRenderProps) -> Element {
+            let boot = BootContext {
+                backend: cfg.backend.clone(),
+                toast_duration_ms: 1500,
+                audit_viewport: AuditViewport::Desktop,
+                verify_layout: true,
+                e2e_port: None,
+                auto_adapt_screen: false,
+            };
+            let screen = cfg.snap.screen;
+            let ctx = AppContext {
+                backend: use_signal(|| cfg.backend.clone()),
+                snapshot: use_signal(|| cfg.snap.clone()),
+                rms: use_signal(|| 0.35_f32),
+                toast: use_signal(|| cfg.toast.clone()),
+                age_result: use_signal(|| cfg.age_result.clone()),
+                search_outcome: use_signal(|| cfg.search_outcome.clone()),
+                ai_answer: use_signal(|| cfg.ai_answer.clone()),
+                kids_game_eval: use_signal(|| cfg.kids_eval.clone()),
+                youth_quiz_eval: use_signal(|| cfg.youth_eval.clone()),
+                last_kids_choice: use_signal(|| Some(0_u8)),
+                last_youth_choice: use_signal(|| Some(0_u8)),
+                pi_compact_tab: use_signal(|| CompactTabHint::Verse),
+            };
+            use_context_provider(|| boot);
+            use_context_provider(|| ctx);
+            rsx! {
+                match screen {
+                    AppScreen::Start => rsx! { StartScreen {} },
+                    AppScreen::Kids => rsx! { KidsScreen {} },
+                    AppScreen::Youth => rsx! { YouthScreen {} },
+                    AppScreen::Adult => rsx! { AdultScreen {} },
+                }
+                ModalHost {}
+                VoiceHud {}
+            }
+        }
+
+        fn render_dom(props: TestRenderProps) -> DomCollector {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            let local = tokio::task::LocalSet::new();
+            local.block_on(&rt, async move {
+                let mut vdom =
+                    VirtualDom::new_with_props(TestHarness, TestHarnessProps { cfg: props });
+                let mut collector = DomCollector::new();
+                vdom.rebuild(&mut collector);
+                collector
+            })
+        }
+
+        fn start_test_backend() -> (BackendHandle, PathBuf) {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp_dir = std::env::temp_dir()
+                .join(format!("kural_app_purity_{}_{nanos}", std::process::id()));
+            fs::create_dir_all(&tmp_dir).expect("create temp dir");
+            let mut cfg = AppConfig::default();
+            cfg.paths.kural_db =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/thirukkural.db");
+            cfg.paths.user_state_db = tmp_dir.join("user_state.db");
+            cfg.paths.models_dir = tmp_dir.join("empty_models");
+            cfg.audio.gpio_button_enabled = false;
+            cfg.telemetry.trace_enabled = false;
+            cfg.governance.verify_manifest_on_startup = false;
+            cfg.ai.llm_auto_spawn = false;
+            cfg.ai.reranker_enabled = false;
+            let handle = BackendHandle::start(cfg).expect("start test backend");
+            (handle, tmp_dir)
+        }
+
+        fn fetch_kural_sync(backend: &BackendHandle, num: u16) -> kural_core::FullKural {
+            let rx = backend.subscribe_snapshot();
+            backend.dispatch(BackendCommand::OpenKural(num));
+            for _ in 0..80 {
+                let s = backend.current_snapshot();
+                if s.current_kural.kural.number == num {
+                    return s.current_kural.clone();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                let _ = rx.has_changed();
+            }
+            backend.current_snapshot().current_kural.clone()
+        }
+
+        #[test]
+        fn rendered_dom_enforces_strict_script_purity_across_all_views_modals_and_hud() {
+            let (backend, tmp_dir) = start_test_backend();
+            let k1 = fetch_kural_sync(&backend, 1);
+            let k135 = fetch_kural_sync(&backend, 135);
+            let k1330 = fetch_kural_sync(&backend, 1330);
+            let base_snap = backend.current_snapshot().as_ref().clone();
+
+            let sample_bookmark = BookmarkEntry {
+                kural_number: 135,
+                preferred_scholar: Scholar::MuVa,
+                adhikaram_ta: k135.adhikaram.name_ta.clone(),
+                adhikaram_en: k135.adhikaram.name_en.clone(),
+                line1_ta: k135.kural.line1_ta.clone(),
+                created_at: "2026-12-18".to_string(),
+                translation_en: k135.kural.translation_en.clone(),
+                couplet_en: k135.kural.couplet_en.clone(),
+            };
+            let sample_search = SearchOutcome {
+                query: "virtue".to_string(),
+                did_you_mean: Some("virtuous".to_string()),
+                hits: vec![SearchHit {
+                    kural: KuralSummary {
+                        number: 135,
+                        division_id: 1,
+                        adhikaram_id: 14,
+                        adhikaram_ta: k135.adhikaram.name_ta.clone(),
+                        adhikaram_en: k135.adhikaram.name_en.clone(),
+                        line1_ta: k135.kural.line1_ta.clone(),
+                        line2_ta: k135.kural.line2_ta.clone(),
+                        transliteration1: k135.kural.transliteration1.clone(),
+                        transliteration2: k135.kural.transliteration2.clone(),
+                        translation_en: k135.kural.translation_en.clone(),
+                    },
+                    match_kind: SearchMatchKind::FullText,
+                    score: 0.95,
+                }],
+            };
+            let sample_ai_answer = GroundedAnswer {
+                answer_ta: "பொறாமை இல்லாத வாழ்க்கையே உயர்ந்தது என்று குறள் 135 கூறுகிறது.".to_string(),
+                answer_en: "Kural 135 teaches that a life free from envy is noble.".to_string(),
+                cited_kurals: vec![k135.clone()],
+                kb_hits: Vec::new(),
+                out_of_scope: false,
+                latency_ms: 42,
+            };
+
+            // 1. All 8 main screen combinations: (Start, Kids, Youth, Adult) x (Tamil, English)
+            for screen in [
+                AppScreen::Start,
+                AppScreen::Kids,
+                AppScreen::Youth,
+                AppScreen::Adult,
+            ] {
+                for lang in [Language::Tamil, Language::English] {
+                    let mut snap = base_snap.clone();
+                    snap.prefs.lang = lang;
+                    snap.screen = screen;
+                    snap.current_kural = match screen {
+                        AppScreen::Adult => k1330.clone(),
+                        AppScreen::Youth => k135.clone(),
+                        _ => k1.clone(),
+                    };
+                    snap.bookmarks = vec![sample_bookmark.clone()];
+                    snap.requested_scholar = Scholar::English;
+                    snap.effective_scholar = Scholar::English;
+                    snap.active_filter = Some(ActiveFilter::Division(1));
+                    snap.audio_state = AudioState::Listening;
+                    snap.playback_status = AudioPlaybackStatus::Completed;
+                    snap.can_replay_tts = true;
+
+                    let age_result = if screen == AppScreen::Start {
+                        Some(AgeOutcome::Detected(AgeDetection {
+                            age: AgeGroup::Youth,
+                            confidence: 0.54,
+                            low_confidence: true,
+                            f0_hz: 162.0,
+                            formant_dispersion_hz: 1120.0,
+                            vtl_cm: 15.1,
+                            latency_ms: 12,
+                        }))
+                    } else {
+                        None
+                    };
+                    let toast = Some(ToastBanner {
+                        text_ta: "அறிவிப்பு தயார்".to_string(),
+                        text_en: "Ready offline".to_string(),
+                        is_error: false,
+                    });
+
+                    let dom = render_dom(TestRenderProps {
+                        backend: backend.clone(),
+                        snap: Arc::new(snap),
+                        toast,
+                        age_result,
+                        search_outcome: None,
+                        ai_answer: None,
+                        kids_eval: None,
+                        youth_eval: None,
+                    });
+                    let leaks = dom.collect_violations(lang);
+                    assert!(
+                        leaks.is_empty(),
+                        "Screen {screen:?} ({lang:?}) had script leaks: {leaks:?}"
+                    );
+
+                    let full_text = dom.collect_all_text();
+                    if screen == AppScreen::Start {
+                        assert!(dom.find_by_id("detect-retry-mic").is_some());
+                        assert!(dom.find_by_id("detect-result").is_some());
+                    } else {
+                        assert!(dom.find_by_id("kural-couplet").is_some());
+                        assert!(dom.find_by_id("kural-translit").is_none());
+                    }
+                    if screen == AppScreen::Adult {
+                        let seal = dom.node_text("kural-initial-seal").unwrap_or_default();
+                        match lang {
+                            Language::English => {
+                                let expected = crate::copy::english_opening_letter(&k1330);
+                                assert_eq!(seal.trim(), expected);
+                                assert!(seal.trim().chars().all(|c| c.is_ascii_uppercase()));
+                            }
+                            Language::Tamil => assert_eq!(seal.trim(), "ஊ"),
+                        }
+                        if lang == Language::Tamil {
+                            assert!(full_text.contains("பரிமேல்."));
+                            assert!(full_text.contains("ஆங்கிலம்"));
+                        }
+                    }
+                    if screen == AppScreen::Kids && lang == Language::Tamil {
+                        assert!(full_text.contains("ராஸ்பெரி பை 4பி"));
+                    }
+                }
+            }
+
+            // 2. StartScreen Retry confirmation card in TA & EN
+            for lang in [Language::Tamil, Language::English] {
+                let mut snap = base_snap.clone();
+                snap.prefs.lang = lang;
+                snap.screen = AppScreen::Start;
+                let dom = render_dom(TestRenderProps {
+                    backend: backend.clone(),
+                    snap: Arc::new(snap),
+                    toast: None,
+                    age_result: Some(AgeOutcome::Retry(RetryReason::TooNoisy)),
+                    search_outcome: None,
+                    ai_answer: None,
+                    kids_eval: None,
+                    youth_eval: None,
+                });
+                let leaks = dom.collect_violations(lang);
+                assert!(leaks.is_empty(), "Start Retry ({lang:?}) leaked: {leaks:?}");
+                assert!(dom.find_by_id("detect-retry-mic").is_some());
+            }
+
+            // 3. All 6 Modals + AiChat live stages across TA & EN
+            let modal_cases: Vec<(AppScreen, ModalKind, Option<AiTurnStage>, bool)> = vec![
+                (
+                    AppScreen::Youth,
+                    ModalKind::Search {
+                        initial_tab: SearchTab::Query,
+                    },
+                    None,
+                    false,
+                ),
+                (
+                    AppScreen::Adult,
+                    ModalKind::Search {
+                        initial_tab: SearchTab::Divisions,
+                    },
+                    None,
+                    false,
+                ),
+                (
+                    AppScreen::Youth,
+                    ModalKind::AiChat {
+                        seed_kural: Some(135),
+                    },
+                    Some(AiTurnStage::Idle),
+                    false,
+                ),
+                (
+                    AppScreen::Youth,
+                    ModalKind::AiChat {
+                        seed_kural: Some(135),
+                    },
+                    Some(AiTurnStage::Listening),
+                    false,
+                ),
+                (
+                    AppScreen::Youth,
+                    ModalKind::AiChat {
+                        seed_kural: Some(135),
+                    },
+                    Some(AiTurnStage::Capturing),
+                    false,
+                ),
+                (
+                    AppScreen::Youth,
+                    ModalKind::AiChat {
+                        seed_kural: Some(135),
+                    },
+                    Some(AiTurnStage::Transcribing),
+                    false,
+                ),
+                (
+                    AppScreen::Youth,
+                    ModalKind::AiChat {
+                        seed_kural: Some(135),
+                    },
+                    Some(AiTurnStage::Searching),
+                    false,
+                ),
+                (
+                    AppScreen::Youth,
+                    ModalKind::AiChat {
+                        seed_kural: Some(135),
+                    },
+                    Some(AiTurnStage::Thinking),
+                    false,
+                ),
+                (
+                    AppScreen::Youth,
+                    ModalKind::AiChat {
+                        seed_kural: Some(135),
+                    },
+                    Some(AiTurnStage::Idle),
+                    true,
+                ),
+                (AppScreen::Kids, ModalKind::KidsStory, None, false),
+                (AppScreen::Kids, ModalKind::KidsWordGame, None, false),
+                (AppScreen::Youth, ModalKind::YouthQuiz, None, false),
+                (AppScreen::Youth, ModalKind::YouthDeepDive, None, false),
+            ];
+
+            for (screen, modal, stage_opt, with_answer) in modal_cases {
+                for lang in [Language::Tamil, Language::English] {
+                    let mut snap = base_snap.clone();
+                    snap.prefs.lang = lang;
+                    snap.screen = screen;
+                    snap.modal = Some(modal);
+                    snap.current_kural = match screen {
+                        AppScreen::Kids => k1.clone(),
+                        _ => k135.clone(),
+                    };
+                    snap.active_filter = Some(ActiveFilter::Division(1));
+                    snap.ai_stage = stage_opt.unwrap_or(AiTurnStage::Idle);
+                    snap.pending_ai_query =
+                        (snap.ai_stage != AiTurnStage::Idle).then(|| match lang {
+                            Language::Tamil => "குறள் 135".to_string(),
+                            Language::English => "Kural 135".to_string(),
+                        });
+                    snap.can_replay_voice_turn = with_answer;
+                    snap.can_replay_tts = with_answer;
+                    snap.playback_status = if with_answer {
+                        AudioPlaybackStatus::Completed
+                    } else {
+                        AudioPlaybackStatus::Idle
+                    };
+                    snap.recent_voice_turns = if with_answer {
+                        vec![VoiceTurnSummary {
+                            id: 9,
+                            user_text: match lang {
+                                Language::Tamil => "குறள் 135 விளக்கம்".to_string(),
+                                Language::English => "Explain Kural 135".to_string(),
+                            },
+                            ai_text: match lang {
+                                Language::Tamil => sample_ai_answer.answer_ta.clone(),
+                                Language::English => sample_ai_answer.answer_en.clone(),
+                            },
+                            lang: match lang {
+                                Language::Tamil => kural_core::Lang::Tamil,
+                                Language::English => kural_core::Lang::English,
+                            },
+                            has_user_audio: true,
+                            has_ai_audio: true,
+                            cited_kurals: vec![135],
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+
+                    let mut search_outcome = sample_search.clone();
+                    if lang == Language::Tamil {
+                        search_outcome.query = "அறம்".to_string();
+                        search_outcome.did_you_mean = Some("அன்பு".to_string());
+                    }
+
+                    let dom = render_dom(TestRenderProps {
+                        backend: backend.clone(),
+                        snap: Arc::new(snap),
+                        toast: None,
+                        age_result: None,
+                        search_outcome: matches!(modal, ModalKind::Search { .. })
+                            .then_some(search_outcome),
+                        ai_answer: with_answer.then(|| sample_ai_answer.clone()),
+                        kids_eval: Some(KidsGameEval {
+                            kural_number: 1,
+                            choice_idx: 0,
+                            correct: true,
+                            correct_idx: 0,
+                        }),
+                        youth_eval: Some(YouthQuizEval {
+                            kural_number: 135,
+                            choice_idx: 0,
+                            correct: true,
+                            correct_idx: 0,
+                        }),
+                    });
+
+                    let leaks = dom.collect_violations(lang);
+                    assert!(
+                        leaks.is_empty(),
+                        "Modal {modal:?} stage={stage_opt:?} ans={with_answer} ({lang:?}) leaked: {leaks:?}"
+                    );
+
+                    if matches!(
+                        modal,
+                        ModalKind::Search {
+                            initial_tab: SearchTab::Query
+                        }
+                    ) {
+                        assert!(dom.find_by_id("search-div-filter-chip").is_some());
+                    }
+                    if matches!(modal, ModalKind::AiChat { .. }) {
+                        match (stage_opt, with_answer) {
+                            (Some(AiTurnStage::Idle), false) => {
+                                assert!(dom.find_by_id("ai-empty-prompt").is_some());
+                                assert!(dom.find_by_id("ai-live-stage").is_none());
+                            }
+                            (Some(s), false) if s != AiTurnStage::Idle => {
+                                assert!(dom.find_by_id("ai-live-stage").is_some());
+                                assert!(dom.find_by_id("ai-empty-prompt").is_none());
+                            }
+                            _ => {}
+                        }
+                    }
+                    if matches!(modal, ModalKind::KidsWordGame) && lang == Language::English {
+                        let txt = dom.collect_text_without_toggle();
+                        assert!(txt.contains("Choose the matching English meaning"));
+                        assert!(!has_tamil_unicode(&txt));
+                    }
+                }
+            }
+
+            backend.shutdown();
+            let _ = fs::remove_dir_all(&tmp_dir);
         }
     }
 }

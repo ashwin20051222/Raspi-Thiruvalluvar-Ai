@@ -135,6 +135,7 @@ fn telemetry_and_governance_defaults_backward_compat_and_validation() {
     let defaults = AppConfig::default();
     assert_eq!(defaults.telemetry, TelemetryConfig::default());
     assert_eq!(defaults.governance, GovernanceConfig::default());
+    assert_eq!(kural_core::CONFIG_SCHEMA_VERSION, "2.0.0");
     assert_eq!(
         defaults.config_schema_version,
         kural_core::CONFIG_SCHEMA_VERSION
@@ -194,4 +195,24 @@ fn telemetry_and_governance_defaults_backward_compat_and_validation() {
         loaded_custom.resolved_trace_path(),
         dir.path().join("traces/local.jsonl")
     );
+}
+
+#[test]
+fn shipped_config_files_match_v200_schema_version_and_validate() {
+    for (label, raw) in [
+        ("config.toml", include_str!("../../../config.toml")),
+        (
+            "packaging/linux/config.package.toml",
+            include_str!("../../../packaging/linux/config.package.toml"),
+        ),
+    ] {
+        let cfg: AppConfig = toml::from_str(raw).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(cfg.config_schema_version, "2.0.0", "{label}");
+        assert_eq!(
+            cfg.config_schema_version,
+            kural_core::CONFIG_SCHEMA_VERSION,
+            "{label}"
+        );
+        cfg.validate().unwrap_or_else(|e| panic!("{label}: {e}"));
+    }
 }

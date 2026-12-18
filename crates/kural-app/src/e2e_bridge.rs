@@ -513,6 +513,8 @@ fn build_state_json(ctx: &AppContext) -> JsonValue {
         "line2_ta": snap.current_kural.kural.line2_ta,
         "translation_en": snap.current_kural.kural.translation_en,
         "modal": snap.modal.map(|m| format!("{m:?}")),
+        "ai_stage": format!("{:?}", snap.ai_stage),
+        "pending_ai_query": snap.pending_ai_query,
         "audio_state": format!("{:?}", snap.audio_state),
         "playback_status": format!("{:?}", snap.playback_status),
         "speech_speed": snap.prefs.speech_speed,
@@ -617,6 +619,7 @@ async fn execute_cmd(ctx: &AppContext, payload: &JsonValue) -> Result<JsonValue,
             ctx.dispatch(BackendCommand::OpenModal(modal));
         }
         "close_modal" => ctx.dispatch(BackendCommand::CloseModal),
+        "start_modal_voice" => ctx.dispatch(BackendCommand::StartModalVoiceCommand),
         "submit_search" => {
             let query = payload
                 .get("query")

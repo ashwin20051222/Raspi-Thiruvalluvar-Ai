@@ -16,10 +16,10 @@ pub use config::{
     UiConfig, auto_tuned_thread_caps,
 };
 pub use contract::{
-    ActiveFilter, AgeDetection, AgeOutcome, AppScreen, AudioPlaybackStatus, AudioState,
-    BackendCommand, BookmarkEntry, CaptureMode, CompactTabHint, CorpusCatalog, GroundedAnswer,
-    KidsProgress, ModalKind, RetryReason, SPEECH_SPEED_PRESETS, Scholar, SearchTab, SpeakTarget,
-    SystemHealth, Theme, UiSnapshot, UiTransientEvent, UserPrefs, VoiceReplayMode,
+    ActiveFilter, AgeDetection, AgeOutcome, AiTurnStage, AppScreen, AudioPlaybackStatus,
+    AudioState, BackendCommand, BookmarkEntry, CaptureMode, CompactTabHint, CorpusCatalog,
+    GroundedAnswer, KidsProgress, ModalKind, RetryReason, SPEECH_SPEED_PRESETS, Scholar, SearchTab,
+    SpeakTarget, SystemHealth, Theme, UiSnapshot, UiTransientEvent, UserPrefs, VoiceReplayMode,
     VoiceTurnSummary, YouthProgress, age_cadence_factor, effective_tts_speed, snap_speech_speed,
     step_speech_speed,
 };

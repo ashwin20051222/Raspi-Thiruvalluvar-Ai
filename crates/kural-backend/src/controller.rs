@@ -1,5 +1,11 @@
 use crate::BackendError;
 use crate::ai_worker::{AiWorkerHandle, SpeechCapabilities};
+use crate::practice_diff::align_recitation;
+use crate::practice_engine::{
+    KuralSelectionParse, PracticeMediaCue, YesNoIntent, ask_another_prompt, ask_which_kural_prompt,
+    build_feedback_speech_and_summary, clarify_prompt, listen_recitation_prompt,
+    parse_kural_selection_and_recitation, parse_yes_no_intent, select_feedback_cue,
+};
 use crate::speech_text::{build_speech_payload, govern_speech_payload, resolve_effective_scholar};
 use chrono::{Days, Local};
 use kural_ai::{
@@ -10,21 +16,23 @@ use kural_ai::{
     extract_reranker_features_cached, next_trace_id, validate_grounded_context, validate_output,
 };
 use kural_audio::{
-    AudioError, AudioHandle, CapturedAudio, EarconKind, MAX_VOICE_TURNS, VadBackend,
-    compute_tts_cache_key, hash_tts_content,
+    AudioError, AudioHandle, CapturedAudio, EarconKind, FallbackCueKind, MAX_VOICE_TURNS,
+    VadBackend, compute_tts_cache_key, hash_tts_content, load_pcm16_wav_mono,
+    load_practice_audio_clip, resolve_practice_assets_dir,
 };
 use kural_core::{
     AGE_MODE_OPENED_ADULT, AGE_MODE_OPENED_KIDS, AGE_MODE_OPENED_YOUTH, AUTO_SPEAK_OFF_NOTICE,
     AUTO_SPEAK_ON_NOTICE, ActiveFilter, AgeDetection, AgeGroup, AgeOutcome, AiTurnStage, AppConfig,
     AppScreen, AudioPlaybackStatus, AudioState, BackendCommand, CaptureMode, CorpusCatalog,
     FullKural, GroundedAnswer, KuralSummary, ModalKind, NOTHING_TO_REPLAY_NOTICE,
-    OOS_VOICE_TTS_REFUSAL, PARIMEL_FALLBACK_NOTICE, REPLAY_AUDIO_NOTICE,
-    REPLAY_FULL_EXCHANGE_NOTICE, REPLAY_USER_VOICE_NOTICE, RetryReason, Scholar, SearchHit,
-    SearchMatchKind, SentenceGovernor, SentenceGovernorStats, SystemHealth, UiSnapshot,
-    UiTransientEvent, VOICE_ADHIKARAM_RANGE_ERROR, VOICE_KURAL_RANGE_ERROR, VOICE_LOOP_OFF_NOTICE,
-    VOICE_LOOP_ON_NOTICE, VOICE_LOOP_SILENCE_STOP_NOTICE, VOICE_UNCLEAR_RETRY_NOTICE,
-    VoiceReplayMode, VoiceTurnSummary, effective_tts_speed, format_voice_toast,
-    normalize_nfc_trimmed, retry_copy, snap_speech_speed, verify_models_startup,
+    OOS_VOICE_TTS_REFUSAL, PARIMEL_FALLBACK_NOTICE, PracticeSessionSnapshot, PracticeStage,
+    REPLAY_AUDIO_NOTICE, REPLAY_FULL_EXCHANGE_NOTICE, REPLAY_USER_VOICE_NOTICE, RetryReason,
+    Scholar, SearchHit, SearchMatchKind, SentenceGovernor, SentenceGovernorStats, SystemHealth,
+    UiSnapshot, UiTransientEvent, VOICE_ADHIKARAM_RANGE_ERROR, VOICE_KURAL_RANGE_ERROR,
+    VOICE_LOOP_OFF_NOTICE, VOICE_LOOP_ON_NOTICE, VOICE_LOOP_SILENCE_STOP_NOTICE,
+    VOICE_UNCLEAR_RETRY_NOTICE, VoiceReplayMode, VoiceTurnSummary, effective_tts_speed,
+    format_voice_toast, normalize_nfc_trimmed, retry_copy, snap_speech_speed,
+    verify_models_startup,
 };
 use kural_db::{KuralDb, UserStateStore};
 use kural_voice_cmd::{
@@ -82,6 +90,25 @@ enum LlmTurnKind {
 enum VoiceOrigin {
     Screen,
     AiChatModal,
+    Practice,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PracticePromptNext {
+    ListenSelection,
+    ListenRecitation,
+    ListenAskAnother,
+    StayIdle,
+}
+
+#[derive(Debug, Clone)]
+struct PreviousScreenState {
+    screen: AppScreen,
+    lang: kural_core::Language,
+    kural_number: u16,
+    requested_scholar: Scholar,
+    active_filter: Option<ActiveFilter>,
+    modal: Option<ModalKind>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -863,6 +890,16 @@ enum InternalMsg {
         ok: bool,
         error_msg: Option<BilingualMsg>,
     },
+    PracticePromptDone {
+        practice_epoch: u64,
+        next: PracticePromptNext,
+    },
+    PracticeFeedbackDone {
+        practice_epoch: u64,
+    },
+    PracticeStoryDone {
+        practice_epoch: u64,
+    },
 }
 
 struct BackendHandleInner {
@@ -1047,6 +1084,7 @@ impl BackendHandle {
             system_health,
             ai_stage: AiTurnStage::Idle,
             pending_ai_query: None,
+            practice: None,
         });
 
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot.clone());
@@ -1204,6 +1242,18 @@ impl BackendHandle {
         }
     }
 
+    /// Inject a synthetic GPIO R13-507 push-to-talk press event (for tests).
+    pub fn simulate_ptt_start(&self) {
+        let msg = ControllerMsg::PttStart;
+        let _ = self.inner.cmd_tx.try_send(msg);
+    }
+
+    /// Inject a synthetic GPIO R13-507 push-to-talk release event (for tests).
+    pub fn simulate_ptt_finish(&self, discard: bool) {
+        let msg = ControllerMsg::PttFinish { discard };
+        let _ = self.inner.cmd_tx.try_send(msg);
+    }
+
     /// Return the latest immutable UI snapshot synchronously.
     #[must_use]
     pub fn current_snapshot(&self) -> Arc<UiSnapshot> {
@@ -1338,6 +1388,9 @@ struct BackendController {
     active_content_key: Option<ContentAudioKey>,
     active_tts_model_fingerprint: u64,
     trace_sink: TraceSinkHandle,
+    practice_prev_state: Option<PreviousScreenState>,
+    practice_epoch: u64,
+    active_practice_task: Option<(JoinHandle<()>, CancellationToken)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1428,6 +1481,9 @@ impl BackendController {
             active_content_key: None,
             active_tts_model_fingerprint,
             trace_sink,
+            practice_prev_state: None,
+            practice_epoch: 0,
+            active_practice_task: None,
         }
     }
 
@@ -1484,6 +1540,7 @@ impl BackendController {
                             });
                         }
                         Some(ControllerMsg::Shutdown(reply)) => {
+                            self.cancel_practice_task();
                             self.cancel_active_ai();
                             self.cancel_active_capture();
                             self.cancel_active_tts();
@@ -1583,7 +1640,9 @@ impl BackendController {
                             }
                         }
                     });
-                    if self.state.screen != AppScreen::Start {
+                    if self.state.screen == AppScreen::Practice {
+                        self.sync_practice_ui_language(lang);
+                    } else if self.state.screen != AppScreen::Start {
                         self.trigger_auto_playback_for_current_content(false);
                     }
                 }
@@ -1597,8 +1656,13 @@ impl BackendController {
             BackendCommand::Navigate(screen) => {
                 self.disarm_voice_loop();
                 self.cancel_active_ai();
+                self.cancel_practice_task();
                 self.bump_nav_interrupt();
                 self.state.modal = None;
+                if screen != AppScreen::Practice {
+                    self.state.practice = None;
+                    self.practice_prev_state = None;
+                }
                 match screen {
                     AppScreen::Start => {
                         self.state.screen = AppScreen::Start;
@@ -1613,11 +1677,15 @@ impl BackendController {
                     AppScreen::Kids => self.switch_age_screen(AgeGroup::Kids),
                     AppScreen::Youth => self.switch_age_screen(AgeGroup::Youth),
                     AppScreen::Adult => self.switch_age_screen(AgeGroup::Adult),
+                    AppScreen::Practice => self.enter_practice_mode(),
                 }
             }
             BackendCommand::SelectAge(age) => {
                 self.disarm_voice_loop();
                 self.cancel_active_ai();
+                self.cancel_practice_task();
+                self.state.practice = None;
+                self.practice_prev_state = None;
                 self.bump_nav_interrupt();
                 self.state.modal = None;
                 self.switch_age_screen(age);
@@ -1886,6 +1954,26 @@ impl BackendController {
             BackendCommand::AskAiQuestion { query, seed_kural } => {
                 self.run_text_ai_question(query, seed_kural);
             }
+            BackendCommand::EnterPractice => self.enter_practice_mode(),
+            BackendCommand::ExitPractice => self.exit_practice_to_previous(),
+            BackendCommand::PracticeResetAnother => self.reset_practice_another(),
+            BackendCommand::PracticeStartMic if self.state.screen == AppScreen::Practice => {
+                let max_ms = self.practice_capture_max_ms();
+                self.start_practice_capture(
+                    CaptureMode::VadCommand {
+                        max_duration_ms: max_ms,
+                    },
+                    VoiceCaptureOwner::UiButton,
+                );
+            }
+            BackendCommand::PracticeStopMic if self.state.screen == AppScreen::Practice => {
+                self.audio.finish_capture_nowait();
+            }
+            BackendCommand::PracticeToggleReciteLang => self.toggle_practice_recite_lang(),
+            BackendCommand::PracticeTellStory => self.launch_practice_story(),
+            BackendCommand::PracticeSubmitTranscript { transcript } => {
+                self.handle_practice_transcript(transcript);
+            }
             _ => {}
         }
     }
@@ -1972,6 +2060,11 @@ impl BackendController {
                 self.active_voice_owner = None;
                 self.sync_mic_busy();
                 match transcript {
+                    Ok(raw) if origin == VoiceOrigin::Practice => {
+                        self.state.ai_stage = AiTurnStage::Idle;
+                        self.state.pending_ai_query = None;
+                        self.handle_practice_transcript(raw);
+                    }
                     Ok(raw) => self.route_recognized_voice_with_origin(
                         raw,
                         lang,
@@ -2314,6 +2407,18 @@ impl BackendController {
                     }
                 }
             }
+            InternalMsg::PracticePromptDone {
+                practice_epoch,
+                next,
+            } => {
+                self.handle_practice_prompt_done(practice_epoch, next);
+            }
+            InternalMsg::PracticeFeedbackDone { practice_epoch } => {
+                self.handle_practice_feedback_done(practice_epoch);
+            }
+            InternalMsg::PracticeStoryDone { practice_epoch } => {
+                self.handle_practice_story_done(practice_epoch);
+            }
         }
     }
 
@@ -2367,6 +2472,8 @@ impl BackendController {
         let mode = CaptureMode::PushToTalk { max_duration_ms };
         if self.state.screen == AppScreen::Start {
             self.start_voice_age_detect_with_mode(false, mode, VoiceCaptureOwner::GpioPtt);
+        } else if self.state.screen == AppScreen::Practice {
+            self.start_practice_capture(mode, VoiceCaptureOwner::GpioPtt);
         } else {
             let origin = if matches!(self.state.modal, Some(ModalKind::AiChat { .. })) {
                 VoiceOrigin::AiChatModal
@@ -3075,13 +3182,23 @@ impl BackendController {
         owner: VoiceCaptureOwner,
         origin: VoiceOrigin,
     ) {
+        let lang = self.state.prefs.lang;
+        self.start_voice_command_with_mode_and_lang(capture_mode, owner, origin, lang);
+    }
+
+    fn start_voice_command_with_mode_and_lang(
+        &mut self,
+        capture_mode: CaptureMode,
+        owner: VoiceCaptureOwner,
+        origin: VoiceOrigin,
+        lang: kural_core::Language,
+    ) {
         self.cancel_active_ai();
         self.cancel_active_tts();
         self.cancel_active_capture();
         self.nav_epoch = self.nav_epoch.wrapping_add(1);
         let session_id = self.voice_session_id;
         let nav_epoch = self.nav_epoch;
-        let lang = self.state.prefs.lang;
         if origin == VoiceOrigin::AiChatModal
             && !matches!(self.state.modal, Some(ModalKind::AiChat { .. }))
         {
@@ -3385,6 +3502,12 @@ impl BackendController {
         let route_result = match origin {
             VoiceOrigin::Screen => validate_voice_transcript(trimmed, lang, ctx),
             VoiceOrigin::AiChatModal => route_transcript_in_ai_modal(trimmed, &ctx),
+            VoiceOrigin::Practice => {
+                self.state.ai_stage = AiTurnStage::Idle;
+                self.state.pending_ai_query = None;
+                self.handle_practice_transcript(raw);
+                return;
+            }
         };
 
         match route_result {
@@ -4829,7 +4952,7 @@ impl BackendController {
             return Some(kural_core::SpeakTarget::YouthBriefing);
         }
         match self.state.screen {
-            AppScreen::Start => None,
+            AppScreen::Start | AppScreen::Practice => None,
             AppScreen::Kids => Some(kural_core::SpeakTarget::KuralAndMeaning),
             AppScreen::Youth => Some(kural_core::SpeakTarget::KuralAndMeaning),
             AppScreen::Adult => Some(kural_core::SpeakTarget::KuralAndMeaning),
@@ -5338,6 +5461,735 @@ impl BackendController {
         self.active_tts_task = Some((handle, cancel));
     }
 
+    fn cancel_practice_audio_only(&mut self) {
+        self.practice_epoch = self.practice_epoch.wrapping_add(1);
+        if let Some((handle, token)) = self.active_practice_task.take() {
+            token.cancel();
+            handle.abort();
+        }
+        self.cancel_active_tts();
+    }
+
+    fn cancel_practice_task(&mut self) {
+        self.cancel_practice_audio_only();
+        self.cancel_active_capture();
+    }
+
+    fn practice_capture_max_ms(&self) -> u32 {
+        let stage = self
+            .state
+            .practice
+            .as_ref()
+            .map(|p| p.stage)
+            .unwrap_or(PracticeStage::AskWhichKural);
+        match stage {
+            PracticeStage::ListenRecitation => {
+                self.config.audio.max_command_duration_ms.max(14_000)
+            }
+            PracticeStage::AskWhichKural
+            | PracticeStage::AskAnother
+            | PracticeStage::DeliverFeedback
+            | PracticeStage::PlayingStory
+            | PracticeStage::Evaluating => 8_000,
+        }
+    }
+
+    fn enter_practice_mode(&mut self) {
+        self.disarm_voice_loop();
+        self.cancel_active_ai();
+        self.cancel_practice_task();
+        self.bump_nav_interrupt();
+
+        if self.state.screen != AppScreen::Practice {
+            self.practice_prev_state = Some(PreviousScreenState {
+                screen: self.state.screen,
+                lang: self.state.prefs.lang,
+                kural_number: self.state.current_kural.kural.number,
+                requested_scholar: self.state.requested_scholar,
+                active_filter: self.state.active_filter.clone(),
+                modal: self.state.modal,
+            });
+        }
+
+        let caller_screen = match self.practice_prev_state.as_ref().map(|p| p.screen) {
+            Some(s @ (AppScreen::Kids | AppScreen::Youth | AppScreen::Adult)) => s,
+            _ => AppScreen::from(self.state.prefs.default_age),
+        };
+        let age_tier = active_age_for_screen(caller_screen, self.state.prefs.default_age);
+        let ui_lang = self.state.prefs.lang;
+
+        self.state.modal = None;
+        self.state.screen = AppScreen::Practice;
+        self.state.playback_status = AudioPlaybackStatus::Idle;
+        self.state.can_replay_tts = false;
+        self.state.active_replay_label = None;
+        self.state.practice = Some(PracticeSessionSnapshot {
+            caller_screen,
+            age_tier,
+            stage: PracticeStage::AskWhichKural,
+            recite_lang: ui_lang,
+            target_kural_number: None,
+            target_couplet_line1: String::new(),
+            target_couplet_line2: String::new(),
+            target_meaning: String::new(),
+            last_transcript: String::new(),
+            diff: None,
+            prompt_text_ta: ask_which_kural_prompt(kural_core::Language::Tamil).to_string(),
+            prompt_text_en: ask_which_kural_prompt(kural_core::Language::English).to_string(),
+            feedback_summary_ta: String::new(),
+            feedback_summary_en: String::new(),
+            story_title: None,
+            story_body: None,
+            story_moral: None,
+            showing_story: false,
+            clarify_attempts: 0,
+            turn_count: 0,
+        });
+        self.publish_snapshot();
+        self.spawn_practice_prompt_and_then(
+            vec![(ask_which_kural_prompt(ui_lang).to_string(), ui_lang)],
+            PracticePromptNext::ListenSelection,
+        );
+    }
+
+    fn exit_practice_to_previous(&mut self) {
+        self.disarm_voice_loop();
+        self.cancel_active_ai();
+        self.cancel_practice_task();
+        self.bump_nav_interrupt();
+        self.state.practice = None;
+
+        if let Some(prev) = self.practice_prev_state.take() {
+            let lang_changed = self.state.prefs.lang != prev.lang;
+            self.state.screen = prev.screen;
+            self.state.prefs.lang = prev.lang;
+            self.state.requested_scholar = prev.requested_scholar;
+            self.state.active_filter = prev.active_filter.clone();
+            self.state.modal = prev.modal;
+
+            if lang_changed {
+                let worker = self.ai_worker.clone();
+                let internal_tx = self.internal_tx.clone();
+                let target_lang = prev.lang;
+                tokio::spawn(async move {
+                    if let Ok(caps) = worker.ensure_language(target_lang).await {
+                        let _ = internal_tx.send(InternalMsg::SpeechCapsUpdated(caps)).await;
+                    }
+                });
+            }
+
+            if let Some(ref filter) = prev.active_filter {
+                let kids_only = prev.screen == AppScreen::Kids;
+                self.pool = self
+                    .corpus
+                    .get_pool_numbers_for_filter(Some(filter), kids_only)
+                    .unwrap_or_else(|_| (1..=1330).collect());
+            } else {
+                self.pool = default_pool_or_fallback(&self.corpus, prev.screen, prev.kural_number)
+                    .unwrap_or_else(|_| (1..=1330).collect());
+            }
+
+            if let Ok(full) = self.corpus.get_kural_full(prev.kural_number) {
+                self.state.current_kural = full;
+            }
+            self.state.pool_len = self.pool.len();
+            self.state.pool_idx = find_kural_idx(&self.pool, self.state.current_kural.kural.number);
+            self.update_effective_scholar_and_notify(prev.screen == AppScreen::Adult);
+            self.state.playback_status = if prev.screen == AppScreen::Start {
+                AudioPlaybackStatus::Idle
+            } else {
+                AudioPlaybackStatus::FallbackReady
+            };
+            self.state.can_replay_tts = false;
+            self.flush_prefs_async();
+        } else {
+            self.state.screen = AppScreen::from(self.state.prefs.default_age);
+        }
+        self.publish_snapshot();
+    }
+
+    fn reset_practice_another(&mut self) {
+        if self.state.screen != AppScreen::Practice {
+            return;
+        }
+        self.cancel_practice_task();
+        self.bump_nav_interrupt();
+        let ui_lang = self.state.prefs.lang;
+        if let Some(session) = self.state.practice.as_mut() {
+            session.stage = PracticeStage::AskWhichKural;
+            session.target_kural_number = None;
+            session.target_couplet_line1.clear();
+            session.target_couplet_line2.clear();
+            session.target_meaning.clear();
+            session.last_transcript.clear();
+            session.diff = None;
+            session.feedback_summary_ta.clear();
+            session.feedback_summary_en.clear();
+            session.story_title = None;
+            session.story_body = None;
+            session.story_moral = None;
+            session.showing_story = false;
+            session.clarify_attempts = 0;
+            session.turn_count = session.turn_count.saturating_add(1);
+            session.prompt_text_ta =
+                ask_which_kural_prompt(kural_core::Language::Tamil).to_string();
+            session.prompt_text_en =
+                ask_which_kural_prompt(kural_core::Language::English).to_string();
+        }
+        self.publish_snapshot();
+        self.spawn_practice_prompt_and_then(
+            vec![(ask_which_kural_prompt(ui_lang).to_string(), ui_lang)],
+            PracticePromptNext::ListenSelection,
+        );
+    }
+
+    fn sync_practice_ui_language(&mut self, lang: kural_core::Language) {
+        let Some(session) = self.state.practice.as_mut() else {
+            return;
+        };
+        session.recite_lang = lang;
+        let selected_num = session.target_kural_number;
+        let tier = session.age_tier;
+        if let Some(num) = selected_num
+            && let Ok(full) = self.corpus.get_kural_full(num)
+        {
+            Self::populate_practice_target_fields(session, &full, lang, lang, tier);
+        }
+        self.publish_snapshot();
+    }
+
+    fn toggle_practice_recite_lang(&mut self) {
+        if self.state.screen != AppScreen::Practice {
+            return;
+        }
+        let ui_lang = self.state.prefs.lang;
+        let Some(session) = self.state.practice.as_mut() else {
+            return;
+        };
+        session.recite_lang = match session.recite_lang {
+            kural_core::Language::English => kural_core::Language::Tamil,
+            kural_core::Language::Tamil => kural_core::Language::English,
+        };
+        let next_recite = session.recite_lang;
+        let tier = session.age_tier;
+        if let Some(num) = session.target_kural_number
+            && let Ok(full) = self.corpus.get_kural_full(num)
+        {
+            Self::populate_practice_target_fields(session, &full, ui_lang, next_recite, tier);
+        }
+        self.publish_snapshot();
+    }
+
+    fn populate_practice_target_fields(
+        session: &mut PracticeSessionSnapshot,
+        full: &FullKural,
+        ui_lang: kural_core::Language,
+        recite_lang: kural_core::Language,
+        tier: AgeGroup,
+    ) {
+        session.target_kural_number = Some(full.kural.number);
+        match recite_lang {
+            kural_core::Language::Tamil => {
+                session.target_couplet_line1 = full.kural.line1_ta.clone();
+                session.target_couplet_line2 = full.kural.line2_ta.clone();
+            }
+            kural_core::Language::English => {
+                let c = full.kural.couplet_en.trim();
+                if c.is_empty() {
+                    session.target_couplet_line1 = full.kural.translation_en.clone();
+                    session.target_couplet_line2.clear();
+                } else {
+                    session.target_couplet_line1 = c.to_string();
+                    session.target_couplet_line2.clear();
+                }
+            }
+        }
+        session.target_meaning = match ui_lang {
+            kural_core::Language::Tamil => {
+                if tier == AgeGroup::Kids
+                    && let Some(ch) = full.child.as_ref()
+                    && !ch.simple_meaning_ta.trim().is_empty()
+                {
+                    ch.simple_meaning_ta.clone()
+                } else {
+                    full.kural.meaning_mu_va.clone()
+                }
+            }
+            kural_core::Language::English => {
+                if tier == AgeGroup::Kids
+                    && let Some(ch) = full.child.as_ref()
+                    && !ch.simple_meaning_en.trim().is_empty()
+                {
+                    ch.simple_meaning_en.clone()
+                } else if !full.kural.translation_en.trim().is_empty() {
+                    full.kural.translation_en.clone()
+                } else {
+                    full.kural.explanation_en.clone()
+                }
+            }
+        };
+        if tier == AgeGroup::Kids
+            && let Some(ch) = full.child.as_ref()
+        {
+            match ui_lang {
+                kural_core::Language::Tamil => {
+                    session.story_title = Some(ch.story_title_ta.clone());
+                    session.story_body = Some(ch.kutty_story_ta.clone());
+                    session.story_moral = Some(ch.moral_ta.clone());
+                }
+                kural_core::Language::English => {
+                    session.story_title = Some(ch.story_title_en.clone());
+                    session.story_body = Some(ch.kutty_story_en.clone());
+                    session.story_moral = Some(ch.moral_en.clone());
+                }
+            }
+        }
+    }
+
+    fn start_practice_capture(&mut self, capture_mode: CaptureMode, owner: VoiceCaptureOwner) {
+        if self.state.screen != AppScreen::Practice {
+            return;
+        }
+        if self.active_voice_task.is_some()
+            || matches!(
+                self.state.audio_state,
+                AudioState::Listening | AudioState::CapturingSpeech | AudioState::Processing
+            )
+        {
+            return;
+        }
+        self.cancel_practice_audio_only();
+        let stt_lang = match self.state.practice.as_ref() {
+            Some(p) if p.stage == PracticeStage::ListenRecitation => p.recite_lang,
+            _ => self.state.prefs.lang,
+        };
+        self.start_voice_command_with_mode_and_lang(
+            capture_mode,
+            owner,
+            VoiceOrigin::Practice,
+            stt_lang,
+        );
+    }
+
+    fn spawn_practice_prompt_and_then(
+        &mut self,
+        segments: Vec<(String, kural_core::Language)>,
+        next: PracticePromptNext,
+    ) {
+        self.cancel_practice_audio_only();
+        let practice_epoch = self.practice_epoch;
+        let auto_speak = self.state.prefs.auto_speak_text && !self.state.prefs.muted;
+        let active_tts_loaded = self.state.system_health.active_tts_loaded;
+        let speed = self.practice_tts_speed();
+        let ai_worker = self.ai_worker.clone();
+        let audio = self.audio.clone();
+        let internal_tx = self.internal_tx.clone();
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+
+        let handle = tokio::spawn(async move {
+            if auto_speak
+                && !speak_practice_segments(
+                    &ai_worker,
+                    &audio,
+                    &segments,
+                    speed,
+                    active_tts_loaded,
+                    &task_cancel,
+                )
+                .await
+            {
+                return;
+            }
+            if !task_cancel.is_cancelled() {
+                let _ = internal_tx
+                    .send(InternalMsg::PracticePromptDone {
+                        practice_epoch,
+                        next,
+                    })
+                    .await;
+            }
+        });
+        self.active_practice_task = Some((handle, cancel));
+    }
+
+    fn practice_tts_speed(&self) -> f32 {
+        let tier = self
+            .state
+            .practice
+            .as_ref()
+            .map(|p| p.age_tier)
+            .unwrap_or(self.state.prefs.default_age);
+        effective_tts_speed(self.state.prefs.speech_speed, AppScreen::from(tier))
+    }
+
+    fn handle_practice_prompt_done(&mut self, practice_epoch: u64, next: PracticePromptNext) {
+        if practice_epoch != self.practice_epoch || self.state.screen != AppScreen::Practice {
+            return;
+        }
+        self.active_practice_task = None;
+        if !self.audio.health().input_ok {
+            return;
+        }
+        let max_duration_ms = match next {
+            PracticePromptNext::ListenSelection => 8_000,
+            PracticePromptNext::ListenRecitation => {
+                self.config.audio.max_command_duration_ms.max(14_000)
+            }
+            PracticePromptNext::ListenAskAnother => 8_000,
+            PracticePromptNext::StayIdle => return,
+        };
+        self.start_practice_capture(
+            CaptureMode::VadCommand { max_duration_ms },
+            VoiceCaptureOwner::UiButton,
+        );
+    }
+
+    fn handle_practice_transcript(&mut self, raw: String) {
+        if self.state.screen != AppScreen::Practice {
+            return;
+        }
+        let trimmed = normalize_nfc_trimmed(&raw);
+        let ui_lang = self.state.prefs.lang;
+        let Some((stage, age_tier, recite_lang, target_num)) = self
+            .state
+            .practice
+            .as_ref()
+            .map(|s| (s.stage, s.age_tier, s.recite_lang, s.target_kural_number))
+        else {
+            return;
+        };
+
+        if trimmed.is_empty() {
+            return;
+        }
+
+        match stage {
+            PracticeStage::AskWhichKural => {
+                if matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "back" | "exit" | "quit" | "பின்செல்" | "வெளியே"
+                ) {
+                    self.exit_practice_to_previous();
+                    return;
+                }
+                match parse_kural_selection_and_recitation(&trimmed, &self.corpus, ui_lang) {
+                    KuralSelectionParse::SingleBreath {
+                        number,
+                        recitation_tail,
+                    } => {
+                        self.evaluate_practice_recitation(number, &recitation_tail);
+                    }
+                    KuralSelectionParse::SelectedOnly { number } => {
+                        let Ok(full) = self.corpus.get_kural_full(number) else {
+                            return;
+                        };
+                        if let Some(session) = self.state.practice.as_mut() {
+                            session.stage = PracticeStage::ListenRecitation;
+                            session.clarify_attempts = 0;
+                            session.last_transcript.clear();
+                            session.diff = None;
+                            session.showing_story = false;
+                            session.feedback_summary_ta.clear();
+                            session.feedback_summary_en.clear();
+                            session.prompt_text_ta =
+                                listen_recitation_prompt(number, kural_core::Language::Tamil);
+                            session.prompt_text_en =
+                                listen_recitation_prompt(number, kural_core::Language::English);
+                            Self::populate_practice_target_fields(
+                                session,
+                                &full,
+                                ui_lang,
+                                recite_lang,
+                                age_tier,
+                            );
+                        }
+                        self.publish_snapshot();
+                        self.spawn_practice_prompt_and_then(
+                            vec![(listen_recitation_prompt(number, ui_lang), ui_lang)],
+                            PracticePromptNext::ListenRecitation,
+                        );
+                    }
+                    KuralSelectionParse::NeedsClarification { out_of_range } => {
+                        let mut re_listen = false;
+                        if let Some(session) = self.state.practice.as_mut() {
+                            session.clarify_attempts = session.clarify_attempts.saturating_add(1);
+                            session.last_transcript = trimmed.clone();
+                            session.prompt_text_ta =
+                                clarify_prompt(out_of_range, kural_core::Language::Tamil)
+                                    .to_string();
+                            session.prompt_text_en =
+                                clarify_prompt(out_of_range, kural_core::Language::English)
+                                    .to_string();
+                            re_listen = session.clarify_attempts < 3;
+                        }
+                        self.publish_snapshot();
+                        let next = if re_listen {
+                            PracticePromptNext::ListenSelection
+                        } else {
+                            PracticePromptNext::StayIdle
+                        };
+                        self.spawn_practice_prompt_and_then(
+                            vec![(clarify_prompt(out_of_range, ui_lang).to_string(), ui_lang)],
+                            next,
+                        );
+                    }
+                }
+            }
+            PracticeStage::ListenRecitation => {
+                if let Some(num) = target_num {
+                    self.evaluate_practice_recitation(num, &trimmed);
+                }
+            }
+            PracticeStage::DeliverFeedback
+            | PracticeStage::Evaluating
+            | PracticeStage::PlayingStory
+            | PracticeStage::AskAnother => match parse_yes_no_intent(&trimmed) {
+                YesNoIntent::Yes => self.reset_practice_another(),
+                YesNoIntent::No => self.exit_practice_to_previous(),
+                YesNoIntent::Story if age_tier == AgeGroup::Kids => self.launch_practice_story(),
+                YesNoIntent::Story | YesNoIntent::Unclear => {
+                    if stage == PracticeStage::DeliverFeedback
+                        && let Some(num) = target_num
+                    {
+                        self.evaluate_practice_recitation(num, &trimmed);
+                    }
+                }
+            },
+        }
+    }
+
+    fn evaluate_practice_recitation(&mut self, kural_number: u16, spoken: &str) {
+        if self.state.screen != AppScreen::Practice {
+            return;
+        }
+        self.cancel_practice_task();
+        let Ok(full) = self.corpus.get_kural_full(kural_number) else {
+            self.emit_event(UiTransientEvent::ErrorToast {
+                message_ta: VOICE_KURAL_RANGE_ERROR.ta.to_string(),
+                message_en: VOICE_KURAL_RANGE_ERROR.en.to_string(),
+            });
+            return;
+        };
+
+        let ui_lang = self.state.prefs.lang;
+        let (age_tier, recite_lang, cycle_seed) = self
+            .state
+            .practice
+            .as_ref()
+            .map(|s| (s.age_tier, s.recite_lang, u64::from(s.turn_count)))
+            .unwrap_or((self.state.prefs.default_age, ui_lang, 0));
+
+        let expected = match recite_lang {
+            kural_core::Language::Tamil => {
+                format!("{} {}", full.kural.line1_ta, full.kural.line2_ta)
+            }
+            kural_core::Language::English => {
+                let c = full.kural.couplet_en.trim();
+                if c.is_empty() {
+                    full.kural.translation_en.clone()
+                } else {
+                    c.to_string()
+                }
+            }
+        };
+
+        let diff = align_recitation(&expected, spoken, recite_lang);
+        let bundle =
+            build_feedback_speech_and_summary(&full, age_tier, ui_lang, recite_lang, &diff);
+        let cue = select_feedback_cue(age_tier, ui_lang, diff.is_correct);
+        let speak_full_verse = !diff.is_correct;
+
+        if let Some(session) = self.state.practice.as_mut() {
+            session.stage = PracticeStage::DeliverFeedback;
+            session.last_transcript = spoken.to_string();
+            session.showing_story = false;
+            session.feedback_summary_ta = bundle.summary_ta.clone();
+            session.feedback_summary_en = bundle.summary_en.clone();
+            session.prompt_text_ta = bundle.summary_ta.clone();
+            session.prompt_text_en = bundle.summary_en.clone();
+            session.diff = Some(diff);
+            Self::populate_practice_target_fields(session, &full, ui_lang, recite_lang, age_tier);
+        }
+        self.publish_snapshot();
+
+        let practice_epoch = self.practice_epoch;
+        let auto_speak = self.state.prefs.auto_speak_text && !self.state.prefs.muted;
+        let active_tts_loaded = self.state.system_health.active_tts_loaded;
+        let speed = self.practice_tts_speed();
+        let ai_worker = self.ai_worker.clone();
+        let audio = self.audio.clone();
+        let internal_tx = self.internal_tx.clone();
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+
+        let handle = tokio::spawn(async move {
+            if auto_speak {
+                if !play_practice_cue_sfx(&audio, cue, ui_lang, cycle_seed, &task_cancel).await {
+                    return;
+                }
+                let mut segments = vec![(bundle.cue_phrase, ui_lang)];
+                if speak_full_verse {
+                    if let Some(replay) = bundle.mistake_replay {
+                        segments.push((replay, ui_lang));
+                    }
+                    if !bundle.full_kural_text.trim().is_empty() {
+                        segments.push((bundle.full_kural_text, recite_lang));
+                    }
+                    if !bundle.verified_meaning.trim().is_empty() {
+                        segments.push((bundle.verified_meaning, ui_lang));
+                    }
+                }
+                if !speak_practice_segments(
+                    &ai_worker,
+                    &audio,
+                    &segments,
+                    speed,
+                    active_tts_loaded,
+                    &task_cancel,
+                )
+                .await
+                {
+                    return;
+                }
+            }
+            if !task_cancel.is_cancelled() {
+                let _ = internal_tx
+                    .send(InternalMsg::PracticeFeedbackDone { practice_epoch })
+                    .await;
+            }
+        });
+        self.active_practice_task = Some((handle, cancel));
+    }
+
+    fn handle_practice_feedback_done(&mut self, practice_epoch: u64) {
+        if practice_epoch != self.practice_epoch || self.state.screen != AppScreen::Practice {
+            return;
+        }
+        self.active_practice_task = None;
+        let ui_lang = self.state.prefs.lang;
+        if let Some(session) = self.state.practice.as_mut() {
+            session.stage = PracticeStage::AskAnother;
+            session.prompt_text_ta = ask_another_prompt(kural_core::Language::Tamil).to_string();
+            session.prompt_text_en = ask_another_prompt(kural_core::Language::English).to_string();
+        }
+        self.publish_snapshot();
+        self.spawn_practice_prompt_and_then(
+            vec![(ask_another_prompt(ui_lang).to_string(), ui_lang)],
+            PracticePromptNext::ListenAskAnother,
+        );
+    }
+
+    fn launch_practice_story(&mut self) {
+        if self.state.screen != AppScreen::Practice {
+            return;
+        }
+        let ui_lang = self.state.prefs.lang;
+        let Some((age_tier, Some(kural_num))) = self
+            .state
+            .practice
+            .as_ref()
+            .map(|s| (s.age_tier, s.target_kural_number))
+        else {
+            return;
+        };
+        if age_tier != AgeGroup::Kids {
+            return;
+        }
+
+        // Cancel any pending "Another Kural?" prompt or Yes/No listening window immediately so
+        // story playback never overlaps with existing Practice audio.
+        self.cancel_practice_task();
+        self.bump_nav_interrupt();
+
+        let Ok(full) = self.corpus.get_kural_full(kural_num) else {
+            return;
+        };
+        let mut story_segments: Vec<(String, kural_core::Language)> = Vec::new();
+        if let Some(session) = self.state.practice.as_mut() {
+            session.stage = PracticeStage::PlayingStory;
+            session.showing_story = true;
+            session.prompt_text_ta = "குறள் கதை கேளுங்கள்…".to_string();
+            session.prompt_text_en = "Listen to the story for this Kural…".to_string();
+            Self::populate_practice_target_fields(
+                session,
+                &full,
+                ui_lang,
+                session.recite_lang,
+                age_tier,
+            );
+            if let Some(t) = session.story_title.as_deref()
+                && !t.trim().is_empty()
+            {
+                story_segments.push((t.trim().to_string(), ui_lang));
+            }
+            if let Some(b) = session.story_body.as_deref()
+                && !b.trim().is_empty()
+            {
+                story_segments.push((b.trim().to_string(), ui_lang));
+            }
+            if let Some(m) = session.story_moral.as_deref()
+                && !m.trim().is_empty()
+            {
+                story_segments.push((m.trim().to_string(), ui_lang));
+            }
+        }
+        self.publish_snapshot();
+
+        let practice_epoch = self.practice_epoch;
+        let auto_speak = self.state.prefs.auto_speak_text && !self.state.prefs.muted;
+        let active_tts_loaded = self.state.system_health.active_tts_loaded;
+        let speed = self.practice_tts_speed();
+        let ai_worker = self.ai_worker.clone();
+        let audio = self.audio.clone();
+        let internal_tx = self.internal_tx.clone();
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+
+        let handle = tokio::spawn(async move {
+            if auto_speak {
+                let played_custom_wav =
+                    play_optional_practice_story_wav(&audio, ui_lang, kural_num, &task_cancel)
+                        .await;
+                if task_cancel.is_cancelled() {
+                    return;
+                }
+                if !played_custom_wav
+                    && !speak_practice_segments(
+                        &ai_worker,
+                        &audio,
+                        &story_segments,
+                        speed,
+                        active_tts_loaded,
+                        &task_cancel,
+                    )
+                    .await
+                {
+                    return;
+                }
+            }
+            if !task_cancel.is_cancelled() {
+                let _ = internal_tx
+                    .send(InternalMsg::PracticeStoryDone { practice_epoch })
+                    .await;
+            }
+        });
+        self.active_practice_task = Some((handle, cancel));
+    }
+
+    fn handle_practice_story_done(&mut self, practice_epoch: u64) {
+        if practice_epoch != self.practice_epoch || self.state.screen != AppScreen::Practice {
+            return;
+        }
+        self.active_practice_task = None;
+        if let Some(session) = self.state.practice.as_mut() {
+            session.stage = PracticeStage::AskAnother;
+            session.prompt_text_ta = ask_another_prompt(kural_core::Language::Tamil).to_string();
+            session.prompt_text_en = ask_another_prompt(kural_core::Language::English).to_string();
+        }
+        self.publish_snapshot();
+    }
+
     fn handle_kids_game_answer(&mut self, kural_number: u16, choice_idx: u8) {
         if !(1..=1330).contains(&kural_number) || choice_idx >= 4 {
             self.emit_event(UiTransientEvent::ErrorToast {
@@ -5632,11 +6484,185 @@ fn find_kural_idx(pool: &[u16], target: u16) -> usize {
 
 fn active_age_for_screen(screen: AppScreen, default_age: AgeGroup) -> AgeGroup {
     match screen {
-        AppScreen::Start => default_age,
+        AppScreen::Start | AppScreen::Practice => default_age,
         AppScreen::Kids => AgeGroup::Kids,
         AppScreen::Youth => AgeGroup::Youth,
         AppScreen::Adult => AgeGroup::Adult,
     }
+}
+
+async fn play_practice_cue_sfx(
+    audio: &AudioHandle,
+    cue: PracticeMediaCue,
+    ui_lang: kural_core::Language,
+    cycle_seed: u64,
+    cancel: &CancellationToken,
+) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
+    if !audio.health().output_ok {
+        return true;
+    }
+    let audio_root = resolve_practice_assets_dir().map(|d| d.join("audio"));
+    let candidates = cue.rel_candidates_for_lang(ui_lang);
+    let cand_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+    let fb = match cue {
+        PracticeMediaCue::Clap => FallbackCueKind::Clap,
+        PracticeMediaCue::KidsCorrect => FallbackCueKind::KidsCorrect,
+        PracticeMediaCue::KidsOops => FallbackCueKind::KidsOops,
+        PracticeMediaCue::YouthWrong | PracticeMediaCue::AdultWrong => FallbackCueKind::Wrong,
+        PracticeMediaCue::ChimeNext | PracticeMediaCue::StoryAudio { .. } => {
+            FallbackCueKind::ChimeNext
+        }
+    };
+    let (samples, sr) = load_practice_audio_clip(audio_root.as_deref(), &cand_refs, cycle_seed, fb);
+    if samples.is_empty() {
+        return !cancel.is_cancelled();
+    }
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => false,
+        res = audio.play_pcm_i16(samples, sr, None) => !matches!(res, Err(AudioError::Cancelled)),
+    }
+}
+
+async fn play_optional_practice_story_wav(
+    audio: &AudioHandle,
+    ui_lang: kural_core::Language,
+    kural_number: u16,
+    cancel: &CancellationToken,
+) -> bool {
+    if cancel.is_cancelled() || !audio.health().output_ok {
+        return false;
+    }
+    let Some(assets_dir) = resolve_practice_assets_dir() else {
+        return false;
+    };
+    let cue = PracticeMediaCue::StoryAudio {
+        lang: ui_lang,
+        kural_number,
+    };
+    let candidates = cue.rel_candidates_for_lang(ui_lang);
+    let Some(rel) = candidates.first() else {
+        return false;
+    };
+    let path = assets_dir.join("audio").join(rel);
+    if !path.is_file() {
+        return false;
+    }
+    let Ok((samples, sr)) = load_pcm16_wav_mono(&path) else {
+        return false;
+    };
+    if samples.is_empty() {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => false,
+        res = audio.play_pcm_i16(samples, sr, None) => res.is_ok(),
+    }
+}
+
+fn group_practice_segments_by_lang(
+    segments: &[(String, kural_core::Language)],
+) -> Vec<(kural_core::Language, Vec<String>)> {
+    let mut groups: Vec<(kural_core::Language, Vec<String>)> = Vec::new();
+    for (text, seg_lang) in segments {
+        let clean = text.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some((last_lang, last_chunks)) = groups.last_mut()
+            && *last_lang == *seg_lang
+        {
+            last_chunks.push(clean.to_string());
+        } else {
+            groups.push((*seg_lang, vec![clean.to_string()]));
+        }
+    }
+    groups
+}
+
+fn practice_tts_cache_key(lang: kural_core::Language, speed: f32, chunks: &[String]) -> u64 {
+    let speed_pct = (speed * 100.0).round().clamp(50.0, 200.0) as u32;
+    let joined = chunks.join("\n---\n");
+    compute_tts_cache_key(
+        hash_tts_content(&format!("practice-s{speed_pct}:{joined}")),
+        lang_code(lang),
+        target_persona_code(
+            AppScreen::Practice,
+            kural_core::SpeakTarget::KuralAndMeaning,
+        ),
+        0,
+    )
+}
+
+async fn speak_practice_segments(
+    ai_worker: &AiWorkerHandle,
+    audio: &AudioHandle,
+    segments: &[(String, kural_core::Language)],
+    speed: f32,
+    active_tts_loaded: bool,
+    cancel: &CancellationToken,
+) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
+    if !active_tts_loaded || !audio.health().output_ok {
+        return true;
+    }
+    // Group consecutive same-language segments into a single continuous stream so TTS lookahead
+    // runs without intermediate `stop_and_clear()` teardowns or re-prebuffer gaps, and cache each
+    // completed group in `TtsPcmCache` for instant 0 ms replays.
+    let groups = group_practice_segments_by_lang(segments);
+    for (seg_lang, chunks) in groups {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        let cache_key = practice_tts_cache_key(seg_lang, speed, &chunks);
+        let cache_hit = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return false,
+            res = audio.play_cached_tts_by_key(cache_key, speed) => match res {
+                Ok(hit) => hit,
+                Err(AudioError::Cancelled) => return false,
+                Err(_) => false,
+            }
+        };
+        if cache_hit {
+            continue;
+        }
+
+        let (pcm_tx, pcm_rx) = mpsc::channel(8);
+        let synth_fut = ai_worker.speak_collecting(chunks, seg_lang, speed, cancel.clone(), pcm_tx);
+        let play_fut = audio.play_pcm_stream(pcm_rx, None);
+        let (cancelled, collected) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => (true, None),
+            (s_res, p_res) = async { tokio::join!(synth_fut, play_fut) } => {
+                let aborted = matches!(s_res, Err(AiError::Cancelled))
+                    || matches!(p_res, Err(AudioError::Cancelled));
+                let pcm = match (s_res, p_res) {
+                    (Ok((_, Some(collected))), Ok(())) if !aborted => Some(collected),
+                    _ => None,
+                };
+                (aborted, pcm)
+            }
+        };
+        if cancelled || cancel.is_cancelled() {
+            return false;
+        }
+        if let Some((samples, sr)) = collected
+            && !samples.is_empty()
+            && sr > 0
+        {
+            let _ = audio
+                .commit_completed_tts_with_speed(cache_key, samples.into(), sr, speed)
+                .await;
+        }
+    }
+    !cancel.is_cancelled()
 }
 
 const fn lang_code(lang: kural_core::Language) -> u8 {
@@ -5652,6 +6678,7 @@ const fn target_persona_code(screen: AppScreen, target: kural_core::SpeakTarget)
         AppScreen::Kids => 10,
         AppScreen::Youth => 20,
         AppScreen::Adult => 30,
+        AppScreen::Practice => 40,
     };
     let sub = match target {
         kural_core::SpeakTarget::KuralOnly => 1,
@@ -6314,6 +7341,7 @@ mod tests {
             },
             ai_stage: AiTurnStage::Idle,
             pending_ai_query: None,
+            practice: None,
         });
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot.clone());
         let (event_tx, event_rx) = mpsc::channel(EVENT_QUEUE_CAP);
@@ -8830,5 +9858,30 @@ mod tests {
         assert_eq!(key_a, key_b);
         assert_ne!(key_a, key_c);
         assert_ne!(key_a, key_d);
+    }
+
+    #[test]
+    fn practice_segment_grouping_merges_same_lang_and_hashes_deterministically() {
+        let segs = vec![
+            ("ஓப்ஸ்!".to_string(), kural_core::Language::Tamil),
+            ("   ".to_string(), kural_core::Language::Tamil),
+            ("அகர முதல".to_string(), kural_core::Language::Tamil),
+            ("English meaning".to_string(), kural_core::Language::English),
+            ("Another?".to_string(), kural_core::Language::English),
+        ];
+        let groups = group_practice_segments_by_lang(&segs);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0, kural_core::Language::Tamil);
+        assert_eq!(groups[0].1, vec!["ஓப்ஸ்!", "அகர முதல"]);
+        assert_eq!(groups[1].0, kural_core::Language::English);
+        assert_eq!(groups[1].1, vec!["English meaning", "Another?"]);
+
+        let k1 = practice_tts_cache_key(kural_core::Language::Tamil, 1.0, &groups[0].1);
+        let k2 = practice_tts_cache_key(kural_core::Language::Tamil, 1.0, &groups[0].1);
+        let k3 = practice_tts_cache_key(kural_core::Language::Tamil, 1.1, &groups[0].1);
+        let k4 = practice_tts_cache_key(kural_core::Language::English, 1.0, &groups[0].1);
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+        assert_ne!(k1, k4);
     }
 }

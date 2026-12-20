@@ -302,19 +302,30 @@ pub fn KidsScreen() -> Element {
                     span { "{tr(lang, \"ஆஃப்லைன் • ராஸ்பெரி பை 4பி\", \"Offline • Raspberry Pi 4B\")}" }
                 }
 
-                button {
-                    id: "desktop-voice-btn",
-                    r#type: "button",
-                    class: if voice_active { "toy-btn voice-bar-btn is-listening" } else { "toy-btn voice-bar-btn" },
-                    onclick: move |_| {
-                        if voice_cancellable {
-                            ctx.dispatch(BackendCommand::CancelVoice);
-                        } else {
-                            ctx.dispatch(BackendCommand::StartVoiceCommand);
-                        }
-                    },
-                    MicIcon { size: 16 }
-                    span { "{tr(lang, \"\\\"அடுத்த குறள்\\\", \\\"கதை\\\", \\\"விளையாட்டு\\\" என்று பேசுங்கள்\", \"Say \\\"Next Kural\\\", \\\"Story\\\", or \\\"Word Game\\\"\")}" }
+                div { class: "dock-center-group",
+                    button {
+                        id: "desktop-voice-btn",
+                        r#type: "button",
+                        class: if voice_active { "toy-btn voice-bar-btn is-listening" } else { "toy-btn voice-bar-btn" },
+                        onclick: move |_| {
+                            if voice_cancellable {
+                                ctx.dispatch(BackendCommand::CancelVoice);
+                            } else {
+                                ctx.dispatch(BackendCommand::StartVoiceCommand);
+                            }
+                        },
+                        MicIcon { size: 16 }
+                        span { "{tr(lang, \"\\\"அடுத்த குறள்\\\", \\\"கதை\\\", \\\"விளையாட்டு\\\" என்று பேசுங்கள்\", \"Say \\\"Next Kural\\\", \\\"Story\\\", or \\\"Word Game\\\"\")}" }
+                    }
+                    button {
+                        id: "practice-nav-btn",
+                        r#type: "button",
+                        class: "toy-btn dock-pill-btn practice-nav-pill",
+                        aria_label: tr(lang, "பயிற்சி", "Practice"),
+                        onclick: move |_| ctx.dispatch(BackendCommand::EnterPractice),
+                        span { aria_hidden: "true", "🎙" }
+                        span { "{tr(lang, \"பயிற்சி\", \"Practice\")}" }
+                    }
                 }
 
                 div { style: "display:flex; align-items:center; gap:8px;",
@@ -384,6 +395,15 @@ pub fn KidsScreen() -> Element {
                     },
                     MicIcon { size: 20 }
                     span { "{tr(lang, \"பேசு\", \"Speak\")}" }
+                }
+                button {
+                    id: "pi-practice-btn",
+                    r#type: "button",
+                    class: "pi-dock-tile pi-practice-tile",
+                    aria_label: tr(lang, "பயிற்சி", "Practice"),
+                    onclick: move |_| ctx.dispatch(BackendCommand::EnterPractice),
+                    span { style: "font-size:15px; line-height:1;", aria_hidden: "true", "🎙" }
+                    span { class: "pi-dock-label", "{tr(lang, \"பயிற்சி\", \"Practice\")}" }
                 }
                 button {
                     r#type: "button",

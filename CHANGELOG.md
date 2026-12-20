@@ -4,6 +4,17 @@ All notable changes to **Raspi Thiruvalluvar** (`raspi-thiruvalluvar`) are docum
 
 ---
 
+## [4.1.0] — 2026-12-20
+
+**Feature & polish release** adding the isolated **Practice (`பயிற்சி`)** Kural recitation mode across all 3 tiers (`Kids`, `Youth`, `Adult`) in both Tamil and English, full-detail Light Kalvettu and Dark Gopuram hero stage media, smooth zero-bounce ping-pong video loops, `160 ms` trailing audio drain padding to eliminate clipped Tamil word endings, and zero-delay RAM caching/batching for Practice audio replays.
+
+- **Isolated Practice (`பயிற்சி`) Mode**: Added `AppScreen::Practice`, Pure-Rust DP/Levenshtein recitation aligner (`practice_diff.rs`) with light offline Tamil STT slip tolerance (`ல/ள/ழ`, `ன/ண/ந`, `ர/ற`, edit distance `<= 1` on words `>= 5` chars), optional `EN Couplet / TA Verse` recitation toggle, Kids-only `Tell Story` / `கதை சொல்` button backed by `kural_child` stories, `#practice-nav-btn` / `#pi-practice-btn` entry points on Kids/Youth/Adult preserving exact `previous_state`, R13-507 push-to-talk routing in `controller.rs` (`gpio_button.rs` untouched), and `/kural/practice/*` safe asset server with traversal/symlink/MIME/size guards.
+- **Full-Detail Left Hero Stage (`assets/practice/{images,video}/`)**: Rebuilt clean duplicate-free `640×480` Light Kalvettu stone lotus-arch (`practice_bg_light.webp`, `practice_hero_light.webp`) and Dark golden-lit Dravidian temple gopuram (`practice_bg_dark.webp`, `practice_hero_dark.webp`) plates with chroma-keyed Thiruvalluvar (sparkle watermark cropped out, solid white robes, zero green halo). Replaced the stacked bounce loop with seamless forward-reverse ping-pong muted VP8 loops (`valluvar_light.webm`, `valluvar_dark.webm`, `audio_streams=[]`) and a single GPU-composited `.practice-hero-float` layer (`translate3d`, `backface-visibility: hidden`, `prefers-reduced-motion: reduce`), ornate gold corner accents, pure-script subtitle (`அறிவுத்துணை • குரல் பயிற்சி` | `AI Voice Practice Guide`), and framed prompt card across all 4 breakpoints (`1280×720`, `1024×600`, `800×480`, `480×320`).
+- **Audio Tail Drain & Zero-Delay Replay**: Added `OUTPUT_TAIL_SILENCE_MS = 160` trailing zero-PCM pad in `actor.rs` after completed `play_pcm_i16`, `play_cached_tts_by_key`, and `play_pcm_stream` utterances so ALSA/PipeWire buffers drain final Tamil syllables completely without delaying instant cancellation. Added bounded in-memory directory & PCM caching in `practice_sfx.rs`, grouped consecutive same-language Practice TTS segments into single continuous streams with `TtsPcmCache` replay commits, and preserved `v4` `Qwen3.5-2B-Q4_K_M.gguf` (`f9d86245...`).
+- **Packaging (`4.1.0`)**: Bundled `assets/practice/` (`0755`/`0644`, regular files only, `1.8M`) into `/usr/share/raspi-thiruvalluvar/assets/practice/` in both `packaging/arch/PKGBUILD` (`4.1.0-1`) and `packaging/linux/build_deb.sh` (`4.1.0`), keeping `backups/`, `training/`, `training_datasets/`, `eval_lab/`, and `.py` files strictly excluded (`LEAKS=NONE`).
+
+---
+
 ## [4.0.0] — 2026-12-20
 
 **Major release** swapping in the `v4` fine-tuned `Qwen3.5-2B-Q4_K_M.gguf` model, isolating model backups outside `models/llm/`, fixing Tamil TTS latency and choppy couplet flow, repairing bilingual topic search, tuning `llama-server` for Raspberry Pi 4B, fixing `#46Who` cited-badge spacing, disabling WebKit DMABUF in the desktop launcher, and hardening packaging backup/GGUF guards.

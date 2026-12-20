@@ -34,6 +34,26 @@ const MAX_TICKS_RING_DRAIN_CHUNKS: usize = 16;
 pub const STREAM_PREBUFFER_MS: u64 = 250;
 const OUTPUT_RING_CAPACITY_SECS: usize = 6;
 const MAX_STREAM_FRAMES_PER_TICK: usize = 256;
+/// Trailing zero-PCM silence appended after completed speech/SFX so the ALSA/PipeWire hardware
+/// buffer drains the final spoken syllable (especially Tamil word endings) before capture or the
+/// next utterance interrupts playback. Cancellation via `stop_and_clear()` remains instant.
+pub(crate) const OUTPUT_TAIL_SILENCE_MS: u32 = 160;
+
+fn append_trailing_silence_interleaved(
+    buf: &mut Vec<f32>,
+    sample_rate_hz: u32,
+    channels: u16,
+    silence_ms: u32,
+) {
+    if sample_rate_hz == 0 || channels == 0 || silence_ms == 0 {
+        return;
+    }
+    let frames = ((u64::from(sample_rate_hz) * u64::from(silence_ms)) / 1000) as usize;
+    let ch = usize::from(channels);
+    if frames > 0 {
+        buf.resize(buf.len().saturating_add(frames.saturating_mul(ch)), 0.0);
+    }
+}
 
 /// Sub-phases of the strict half-duplex Echo Guard state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2127,7 +2147,7 @@ impl AudioActor {
 
         self.prepare_for_new_playback();
         let f32_samples = i16_to_f32_vec(&play_samples);
-        if let Err(err) = self.append_output_f32(f32_samples, play_rate, now) {
+        if let Err(err) = self.append_output_f32_with_tail(f32_samples, play_rate, now) {
             let _ = self.echo_guard.stop_playback(now);
             let _ = reply.send(Err(err));
             self.publish_state();
@@ -2249,7 +2269,7 @@ impl AudioActor {
         self.cache.mark_last_completed(clip.clone(), synth_speed);
         self.prepare_for_new_playback();
         let f32_samples = i16_to_f32_vec(&clip.samples);
-        if let Err(err) = self.append_output_f32(f32_samples, clip.sample_rate_hz, now) {
+        if let Err(err) = self.append_output_f32_with_tail(f32_samples, clip.sample_rate_hz, now) {
             let _ = self.echo_guard.stop_playback(now);
             let _ = reply.send(Err(err));
             self.publish_state();
@@ -2762,8 +2782,16 @@ impl AudioActor {
                     existing_cond,
                     finish_now,
                 ) {
-                    Ok((out, next_cond)) => {
+                    Ok((mut out, next_cond)) => {
                         job.stream_conditioner = next_cond;
+                        if finish_now && (job.played_any_audio || !out.is_empty()) {
+                            append_trailing_silence_interleaved(
+                                &mut out,
+                                dst_rate,
+                                dst_channels,
+                                OUTPUT_TAIL_SILENCE_MS,
+                            );
+                        }
                         if !out.is_empty() {
                             if let Err(err) = self.output.push_stream_conditioned_f32(out, now) {
                                 fatal_err = Some((err, false));
@@ -2792,6 +2820,36 @@ impl AudioActor {
             }
             let _ = self.echo_guard.stop_playback(now);
         }
+    }
+
+    fn append_output_f32_with_tail(
+        &mut self,
+        samples: Vec<f32>,
+        sample_rate_hz: u32,
+        now: Instant,
+    ) -> Result<(), AudioError> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        if !self.output.is_available() {
+            return Err(AudioError::DeviceUnavailable(
+                "audio output device unavailable".to_string(),
+            ));
+        }
+        let (dst_rate, dst_channels) = self.output.format();
+        let mut conditioned = self.reusable_conditioners.condition(
+            &samples,
+            sample_rate_hz,
+            dst_rate,
+            dst_channels,
+        )?;
+        append_trailing_silence_interleaved(
+            &mut conditioned,
+            dst_rate,
+            dst_channels,
+            OUTPUT_TAIL_SILENCE_MS,
+        );
+        self.output.append_conditioned_f32(conditioned, now)
     }
 
     fn append_output_f32(
@@ -3634,8 +3692,12 @@ mod tests {
         assert!(handle.play_cached_tts_by_key(777, 1.25).await.unwrap());
         tokio::time::sleep(Duration::from_millis(70)).await;
         assert_eq!(*state_rx.borrow(), AudioState::Idle);
-        // 100 ms @ 22.05 kHz conditioned to 48 kHz stereo (4800 * 2 = 9600 samples) at 1.0x speed.
-        assert_eq!(sim_out.appended_meta()[0], (9_600, 48_000, 1.0));
+        // 100 ms @ 22.05 kHz conditioned to 48 kHz stereo (9_600) + 160 ms trailing drain pad (15_360).
+        let tail_samples = (48_000_usize * OUTPUT_TAIL_SILENCE_MS as usize / 1000) * 2;
+        assert_eq!(
+            sim_out.appended_meta()[0],
+            (9_600 + tail_samples, 48_000, 1.0)
+        );
         assert_eq!(sim_out.appended_channels()[0], 2);
 
         // Record Voice-to-Voice turn -> UserVoiceOnly -> AiReplyOnly -> FullExchange -> abort
@@ -4183,5 +4245,17 @@ mod tests {
         let _ = pool.condition(&tone_16k, 44_100, 48_000, 2).expect("44.1k");
         let _ = pool.condition(&tone_16k, 48_000, 48_000, 2).expect("48k");
         assert_eq!(pool.items.len(), MAX_REUSABLE_CONDITIONERS);
+    }
+
+    #[test]
+    fn trailing_silence_pad_preserves_last_word_samples_and_is_frame_aligned() {
+        let mut buf = vec![0.25_f32, -0.25_f32, 0.5_f32, -0.5_f32];
+        let orig = buf.clone();
+        append_trailing_silence_interleaved(&mut buf, 48_000, 2, OUTPUT_TAIL_SILENCE_MS);
+        let expected_tail_frames = (48_000_usize * OUTPUT_TAIL_SILENCE_MS as usize) / 1000;
+        assert_eq!(buf[..orig.len()], orig[..]);
+        assert_eq!(buf.len(), orig.len() + expected_tail_frames * 2);
+        assert!(buf[orig.len()..].iter().all(|&s| s == 0.0));
+        assert_eq!(buf.len() % 2, 0);
     }
 }

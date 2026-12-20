@@ -21,6 +21,7 @@ path = "src/bin/gen_icons.rs"
 [dependencies]
 dioxus.workspace = true
 image.workspace = true
+kural-audio = { path = "../kural-audio", default-features = false }
 kural-backend = { path = "../kural-backend" }
 kural-core = { path = "../kural-core" }
 serde_json.workspace = true

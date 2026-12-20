@@ -91,7 +91,7 @@ log() {
 }
 
 PKG_VERSION="${PKG_VERSION:-$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' "${ROOT_DIR}/Cargo.toml")}"
-PKG_VERSION="${PKG_VERSION:-4.0.0}"
+PKG_VERSION="${PKG_VERSION:-4.1.0}"
 
 if [[ -z "${BIN_DIR}" ]]; then
     if [[ "${DEB_ARCH}" == "${DEFAULT_DEB_ARCH}" ]]; then
@@ -246,6 +246,20 @@ install -m 0644 "${ROOT_DIR}/packaging/linux/raspi-thiruvalluvar-kiosk.service" 
 
 if [[ -f "${ROOT_DIR}/README.md" ]]; then
     install -m 0644 "${ROOT_DIR}/README.md" "${STAGE_DIR}/usr/share/doc/raspi-thiruvalluvar/README.md"
+fi
+
+# Practice-mode media (small WAV/WebP/WebM clips): regular files only, no hidden files or symlinks.
+if [[ -d "${ROOT_DIR}/assets/practice" ]]; then
+    PRACTICE_DST="${STAGE_DIR}/usr/share/raspi-thiruvalluvar/assets/practice"
+    install -d -m 0755 "${PRACTICE_DST}"
+    while IFS= read -r -d '' practice_rel; do
+        install -d -m 0755 "${PRACTICE_DST}/${practice_rel}"
+    done < <(cd "${ROOT_DIR}/assets/practice" && find . -mindepth 1 -type d ! -name '.*' ! -path '*/.*' -printf '%P\0')
+    while IFS= read -r -d '' practice_rel; do
+        install -D -m 0644 "${ROOT_DIR}/assets/practice/${practice_rel}" "${PRACTICE_DST}/${practice_rel}"
+    done < <(cd "${ROOT_DIR}/assets/practice" && find . -type f ! -name '.*' ! -path '*/.*' \( -name '*.wav' -o -name '*.webp' -o -name '*.png' -o -name '*.webm' -o -name '*.txt' \) -printf '%P\0')
+    find "${PRACTICE_DST}" -type d -exec chmod 0755 {} +
+    find "${PRACTICE_DST}" -type f -exec chmod 0644 {} +
 fi
 
 for sz in 32 48 64 128 256 512; do

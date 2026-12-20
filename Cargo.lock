@@ -3326,7 +3326,7 @@ dependencies = [
 
 [[package]]
 name = "kural-ai"
-version = "4.0.0"
+version = "4.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3351,10 +3351,11 @@ dependencies = [
 
 [[package]]
 name = "kural-app"
-version = "4.0.0"
+version = "4.1.0"
 dependencies = [
  "dioxus",
  "image",
+ "kural-audio",
  "kural-backend",
  "kural-core",
  "serde_json",
@@ -3365,7 +3366,7 @@ dependencies = [
 
 [[package]]
 name = "kural-audio"
-version = "4.0.0"
+version = "4.1.0"
 dependencies = [
  "anyhow",
  "audioadapter-buffers",
@@ -3381,7 +3382,7 @@ dependencies = [
 
 [[package]]
 name = "kural-backend"
-version = "4.0.0"
+version = "4.1.0"
 dependencies = [
  "chrono",
  "gpiocdev",
@@ -3400,7 +3401,7 @@ dependencies = [
 
 [[package]]
 name = "kural-core"
-version = "4.0.0"
+version = "4.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3414,7 +3415,7 @@ dependencies = [
 
 [[package]]
 name = "kural-db"
-version = "4.0.0"
+version = "4.1.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3434,7 +3435,7 @@ dependencies = [
 
 [[package]]
 name = "kural-enricher"
-version = "4.0.0"
+version = "4.1.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3447,7 +3448,7 @@ dependencies = [
 
 [[package]]
 name = "kural-lab"
-version = "4.0.0"
+version = "4.1.0"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -3477,7 +3478,7 @@ dependencies = [
 
 [[package]]
 name = "kural-voice-cmd"
-version = "4.0.0"
+version = "4.1.0"
 dependencies = [
  "kural-core",
  "strsim",

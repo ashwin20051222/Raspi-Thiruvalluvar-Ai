@@ -6,6 +6,8 @@ mod ai_worker;
 mod controller;
 mod error;
 mod gpio_button;
+pub mod practice_diff;
+pub mod practice_engine;
 mod speech_text;
 
 pub use controller::{BackendHandle, synthesize_voice_age_probe_pcm};

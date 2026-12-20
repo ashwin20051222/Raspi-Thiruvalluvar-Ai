@@ -76,6 +76,7 @@ enum StaticAction {
     OpenDeepDive,
     ToggleBookmark,
     SelectScholar(Scholar),
+    EnterPractice,
 }
 
 impl StaticAction {
@@ -151,6 +152,7 @@ impl StaticAction {
                 BackendCommand::SelectCommentary(scholar),
                 Some(CompactTabHint::Commentary),
             ),
+            Self::EnterPractice => (BackendCommand::EnterPractice, None),
         }
     }
 }
@@ -166,6 +168,10 @@ const COMMAND_TABLE: &[(&str, StaticAction)] = &[
     ("main screen", StaticAction::Navigate(AppScreen::Start)),
     ("முகப்பு", StaticAction::Navigate(AppScreen::Start)),
     ("தொடக்கம்", StaticAction::Navigate(AppScreen::Start)),
+    ("practice", StaticAction::EnterPractice),
+    ("start practice", StaticAction::EnterPractice),
+    ("open practice", StaticAction::EnterPractice),
+    ("பயிற்சி", StaticAction::EnterPractice),
     ("kids", StaticAction::SelectAge(AgeGroup::Kids)),
     ("kid", StaticAction::SelectAge(AgeGroup::Kids)),
     ("child", StaticAction::SelectAge(AgeGroup::Kids)),
@@ -720,7 +726,7 @@ fn find_fuzzy_command(phrase: &str) -> Option<StaticAction> {
 /// Map the current screen and active scholar onto the default `SpeakCurrent` target.
 pub const fn screen_default_target(screen: AppScreen, active_scholar: Scholar) -> SpeakTarget {
     match screen {
-        AppScreen::Start => SpeakTarget::KuralOnly,
+        AppScreen::Start | AppScreen::Practice => SpeakTarget::KuralOnly,
         AppScreen::Kids => SpeakTarget::KuralAndMeaning,
         AppScreen::Youth => SpeakTarget::YouthBriefing,
         AppScreen::Adult => SpeakTarget::ScholarCommentary(active_scholar),

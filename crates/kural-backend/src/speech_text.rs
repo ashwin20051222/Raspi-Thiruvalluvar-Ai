@@ -120,7 +120,7 @@ fn push_kural_and_meaning(
                     &full.kural.meaning_mu_va,
                     non_empty_or(&full.kural.meaning_solomon, ""),
                 ),
-                AppScreen::Adult | AppScreen::Start => {
+                AppScreen::Adult | AppScreen::Start | AppScreen::Practice => {
                     tamil_scholar_meaning(full, effective_scholar)
                 }
             };
@@ -135,7 +135,7 @@ fn push_kural_and_meaning(
                     .map(|c| normalize_english_tts_text(&c.simple_meaning_en))
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| non_empty_english_meaning(full)),
-                AppScreen::Youth | AppScreen::Adult | AppScreen::Start => {
+                AppScreen::Youth | AppScreen::Adult | AppScreen::Start | AppScreen::Practice => {
                     non_empty_english_meaning(full)
                 }
             };
@@ -285,7 +285,7 @@ pub fn govern_speech_payload(
     let age = match screen {
         AppScreen::Kids => AgeGroup::Kids,
         AppScreen::Youth => AgeGroup::Youth,
-        AppScreen::Adult | AppScreen::Start => AgeGroup::Adult,
+        AppScreen::Adult | AppScreen::Start | AppScreen::Practice => AgeGroup::Adult,
     };
 
     let provenance = if target == SpeakTarget::AiAnswer {

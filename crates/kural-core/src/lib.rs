@@ -18,10 +18,11 @@ pub use config::{
 pub use contract::{
     ActiveFilter, AgeDetection, AgeOutcome, AiTurnStage, AppScreen, AudioPlaybackStatus,
     AudioState, BackendCommand, BookmarkEntry, CaptureMode, CompactTabHint, CorpusCatalog,
-    GroundedAnswer, KidsProgress, ModalKind, RetryReason, SPEECH_SPEED_PRESETS, Scholar, SearchTab,
+    GroundedAnswer, KidsProgress, ModalKind, PracticeSessionSnapshot, PracticeStage,
+    PracticeWordDiff, RecitationDiff, RetryReason, SPEECH_SPEED_PRESETS, Scholar, SearchTab,
     SpeakTarget, SystemHealth, Theme, UiSnapshot, UiTransientEvent, UserPrefs, VoiceReplayMode,
-    VoiceTurnSummary, YouthProgress, age_cadence_factor, effective_tts_speed, snap_speech_speed,
-    step_speech_speed,
+    VoiceTurnSummary, WordDiffKind, YouthProgress, age_cadence_factor, effective_tts_speed,
+    snap_speech_speed, step_speech_speed,
 };
 pub use copy::{
     AGE_MODE_OPENED_ADULT, AGE_MODE_OPENED_KIDS, AGE_MODE_OPENED_YOUTH, AUTO_SPEAK_OFF_NOTICE,

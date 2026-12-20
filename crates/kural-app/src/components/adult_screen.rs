@@ -488,19 +488,30 @@ pub fn AdultScreen() -> Element {
                     }
                 }
 
-                button {
-                    id: "desktop-voice-btn",
-                    r#type: "button",
-                    class: if voice_active { "royal-btn voice-bar-btn is-listening" } else { "royal-btn voice-bar-btn" },
-                    onclick: move |_| {
-                        if voice_cancellable {
-                            ctx.dispatch(BackendCommand::CancelVoice);
-                        } else {
-                            ctx.dispatch(BackendCommand::StartVoiceCommand);
-                        }
-                    },
-                    MicIcon { size: 16 }
-                    span { "{tr(lang, \"\\\"குறள் 423\\\", \\\"சேமி\\\", \\\"பரிமேலழகர்\\\"\", \"Say \\\"Kural 423\\\", \\\"Bookmark\\\", or \\\"Parimel\\\"\")}" }
+                div { class: "dock-center-group",
+                    button {
+                        id: "desktop-voice-btn",
+                        r#type: "button",
+                        class: if voice_active { "royal-btn voice-bar-btn is-listening" } else { "royal-btn voice-bar-btn" },
+                        onclick: move |_| {
+                            if voice_cancellable {
+                                ctx.dispatch(BackendCommand::CancelVoice);
+                            } else {
+                                ctx.dispatch(BackendCommand::StartVoiceCommand);
+                            }
+                        },
+                        MicIcon { size: 16 }
+                        span { "{tr(lang, \"\\\"குறள் 423\\\", \\\"சேமி\\\", \\\"பரிமேலழகர்\\\"\", \"Say \\\"Kural 423\\\", \\\"Bookmark\\\", or \\\"Parimel\\\"\")}" }
+                    }
+                    button {
+                        id: "practice-nav-btn",
+                        r#type: "button",
+                        class: "royal-btn dock-pill-btn practice-nav-pill",
+                        aria_label: tr(lang, "பயிற்சி", "Practice"),
+                        onclick: move |_| ctx.dispatch(BackendCommand::EnterPractice),
+                        span { aria_hidden: "true", "🎙" }
+                        span { "{tr(lang, \"பயிற்சி\", \"Practice\")}" }
+                    }
                 }
 
                 div { style: "display:flex; align-items:center; gap:8px;",
@@ -561,6 +572,15 @@ pub fn AdultScreen() -> Element {
                     },
                     MicIcon { size: 20 }
                     span { "{tr(lang, \"பேசு\", \"Speak\")}" }
+                }
+                button {
+                    id: "pi-practice-btn",
+                    r#type: "button",
+                    class: "pi-dock-tile pi-practice-tile",
+                    aria_label: tr(lang, "பயிற்சி", "Practice"),
+                    onclick: move |_| ctx.dispatch(BackendCommand::EnterPractice),
+                    span { style: "font-size:15px; line-height:1;", aria_hidden: "true", "🎙" }
+                    span { class: "pi-dock-label", "{tr(lang, \"பயிற்சி\", \"Practice\")}" }
                 }
                 button {
                     r#type: "button",

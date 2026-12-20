@@ -1,6 +1,6 @@
 # Maintainer: Raspi Thiruvalluvar Contributors <https://github.com/ashwin20051222/Raspi-Thiruvalluvar-Ai>
 pkgname=raspi-thiruvalluvar
-pkgver=4.0.0
+pkgver=4.1.0
 pkgrel=1
 pkgdesc="Raspi Thiruvalluvar — 100% offline bilingual Tamil & English Thirukkural companion with voice interaction"
 arch=('x86_64' 'aarch64')
@@ -81,6 +81,21 @@ package() {
 
     if [[ -f "${src_root}/README.md" ]]; then
         install -Dm644 "${src_root}/README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+    fi
+
+    # Practice-mode media (small WAV/WebP/WebM clips): regular files only, no hidden files or symlinks.
+    if [[ -d "${src_root}/assets/practice" ]]; then
+        local practice_dst practice_rel
+        practice_dst="${pkgdir}/usr/share/raspi-thiruvalluvar/assets/practice"
+        install -dm755 "${practice_dst}"
+        while IFS= read -r -d '' practice_rel; do
+            install -dm755 "${practice_dst}/${practice_rel}"
+        done < <(cd "${src_root}/assets/practice" && find . -mindepth 1 -type d ! -name '.*' ! -path '*/.*' -printf '%P\0')
+        while IFS= read -r -d '' practice_rel; do
+            install -Dm644 "${src_root}/assets/practice/${practice_rel}" "${practice_dst}/${practice_rel}"
+        done < <(cd "${src_root}/assets/practice" && find . -type f ! -name '.*' ! -path '*/.*' \( -name '*.wav' -o -name '*.webp' -o -name '*.png' -o -name '*.webm' -o -name '*.txt' \) -printf '%P\0')
+        find "${practice_dst}" -type d -exec chmod 0755 {} +
+        find "${practice_dst}" -type f -exec chmod 0644 {} +
     fi
 
     local sz

@@ -39,7 +39,7 @@ pub fn TopHeader() -> Element {
     let brand_pill_cls = match screen {
         AppScreen::Kids => "brand-pill brand-pill-kids",
         AppScreen::Youth | AppScreen::Adult => "brand-pill brand-pill-royal",
-        AppScreen::Start => "brand-pill",
+        AppScreen::Start | AppScreen::Practice => "brand-pill",
     };
 
     let offline_cls = if healthy {
@@ -98,6 +98,8 @@ pub fn TopHeader() -> Element {
                                 (AppScreen::Youth, Language::English) => "Youth Hub",
                                 (AppScreen::Adult, Language::Tamil) => "திருக்குறள் • பெரியோர்",
                                 (AppScreen::Adult, Language::English) => "Scholarly Mode",
+                                (AppScreen::Practice, Language::Tamil) => "பயிற்சி",
+                                (AppScreen::Practice, Language::English) => "Practice",
                                 _ => tr(lang, "திருவள்ளுவர் அறிவுத்துணை", "Thiruvalluvar AI"),
                             }
                         }

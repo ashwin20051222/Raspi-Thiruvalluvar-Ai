@@ -38,7 +38,7 @@ pub const fn age_cadence_factor(screen: AppScreen) -> f32 {
     match screen {
         AppScreen::Kids => 0.95,
         AppScreen::Youth => 1.02,
-        AppScreen::Adult | AppScreen::Start => 1.00,
+        AppScreen::Adult | AppScreen::Start | AppScreen::Practice => 1.00,
     }
 }
 
@@ -90,6 +90,7 @@ pub enum AppScreen {
     Kids,
     Youth,
     Adult,
+    Practice,
 }
 
 impl AppScreen {
@@ -99,6 +100,7 @@ impl AppScreen {
             Self::Kids => "kids",
             Self::Youth => "youth",
             Self::Adult => "adult",
+            Self::Practice => "practice",
         }
     }
 }
@@ -118,6 +120,7 @@ impl FromStr for AppScreen {
             "kids" | "child" => Ok(Self::Kids),
             "youth" | "teen" => Ok(Self::Youth),
             "adult" | "scholar" => Ok(Self::Adult),
+            "practice" | "payarchi" | "பயிற்சி" => Ok(Self::Practice),
             other => Err(CoreError::InvalidAppScreen(other.to_string())),
         }
     }
@@ -289,6 +292,74 @@ pub enum AiTurnStage {
     Transcribing,
     Searching,
     Thinking,
+}
+
+/// Interactive step of the `Practice` / `பயிற்சி` recitation loop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PracticeStage {
+    #[default]
+    AskWhichKural,
+    ListenRecitation,
+    Evaluating,
+    DeliverFeedback,
+    PlayingStory,
+    AskAnother,
+}
+
+/// Word-level alignment classification between an expected couplet word and spoken word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WordDiffKind {
+    Matched,
+    Wrong,
+    Missing,
+    Extra,
+}
+
+/// Single word entry in a structured [`RecitationDiff`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PracticeWordDiff {
+    pub kind: WordDiffKind,
+    pub expected: Option<String>,
+    pub spoken: Option<String>,
+}
+
+/// Complete sequence-aligned diff for a Kural recitation attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecitationDiff {
+    pub is_correct: bool,
+    pub matched_words: Vec<String>,
+    pub missing_words: Vec<String>,
+    pub wrong_words: Vec<(String, String)>,
+    pub extra_words: Vec<String>,
+    pub accuracy_pct: u8,
+    pub word_diffs: Vec<PracticeWordDiff>,
+}
+
+/// Live Practice mode state synchronized in [`UiSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PracticeSessionSnapshot {
+    pub caller_screen: AppScreen,
+    pub age_tier: AgeGroup,
+    pub stage: PracticeStage,
+    pub recite_lang: Language,
+    pub target_kural_number: Option<u16>,
+    pub target_couplet_line1: String,
+    pub target_couplet_line2: String,
+    pub target_meaning: String,
+    pub last_transcript: String,
+    pub diff: Option<RecitationDiff>,
+    pub prompt_text_ta: String,
+    pub prompt_text_en: String,
+    pub feedback_summary_ta: String,
+    pub feedback_summary_en: String,
+    pub story_title: Option<String>,
+    pub story_body: Option<String>,
+    pub story_moral: Option<String>,
+    pub showing_story: bool,
+    pub clarify_attempts: u8,
+    pub turn_count: u32,
 }
 
 /// Microphone capture mode requested from `AudioHandle`.
@@ -553,6 +624,17 @@ pub enum BackendCommand {
         query: String,
         seed_kural: Option<u16>,
     },
+
+    EnterPractice,
+    ExitPractice,
+    PracticeResetAnother,
+    PracticeStartMic,
+    PracticeStopMic,
+    PracticeToggleReciteLang,
+    PracticeTellStory,
+    PracticeSubmitTranscript {
+        transcript: String,
+    },
 }
 
 const fn default_auto_age_route_on_start() -> bool {
@@ -591,6 +673,8 @@ pub struct UiSnapshot {
     pub ai_stage: AiTurnStage,
     #[serde(default)]
     pub pending_ai_query: Option<String>,
+    #[serde(default)]
+    pub practice: Option<PracticeSessionSnapshot>,
 }
 
 /// One-shot transient events delivered via bounded `mpsc::Receiver<UiTransientEvent>`.
@@ -682,9 +766,15 @@ mod tests {
             AppScreen::Kids,
             AppScreen::Youth,
             AppScreen::Adult,
+            AppScreen::Practice,
         ] {
             assert_eq!(screen.to_string().parse::<AppScreen>().unwrap(), screen);
         }
+        assert_eq!("பயிற்சி".parse::<AppScreen>().unwrap(), AppScreen::Practice);
+        assert_eq!(
+            "payarchi".parse::<AppScreen>().unwrap(),
+            AppScreen::Practice
+        );
     }
 
     #[test]
@@ -855,15 +945,18 @@ mod tests {
             },
             ai_stage: AiTurnStage::Thinking,
             pending_ai_query: Some("Explain Kural 135".into()),
+            practice: None,
         };
 
         let mut legacy_val = serde_json::to_value(&snapshot).unwrap();
         let obj = legacy_val.as_object_mut().unwrap();
         obj.remove("ai_stage");
         obj.remove("pending_ai_query");
+        obj.remove("practice");
         let legacy_snap: UiSnapshot =
             serde_json::from_value(legacy_val).expect("legacy UiSnapshot");
         assert_eq!(legacy_snap.ai_stage, AiTurnStage::Idle);
         assert_eq!(legacy_snap.pending_ai_query, None);
+        assert_eq!(legacy_snap.practice, None);
     }
 }

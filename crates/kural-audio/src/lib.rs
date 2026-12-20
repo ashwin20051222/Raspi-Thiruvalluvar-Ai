@@ -6,6 +6,7 @@ mod devices;
 mod dsp;
 mod earcon;
 mod error;
+mod practice_sfx;
 mod types;
 mod vad;
 
@@ -29,6 +30,10 @@ pub use dsp::{
 };
 pub use earcon::{EARCON_SAMPLE_RATE_HZ, EarconBank};
 pub use error::AudioError;
+pub use practice_sfx::{
+    FALLBACK_CUE_SAMPLE_RATE_HZ, FallbackCueKind, load_pcm16_wav_mono, load_practice_audio_clip,
+    parse_pcm16_wav, resolve_practice_assets_dir, synthesize_fallback_cue,
+};
 pub use types::{
     AudioDeviceInfo, AudioHealthStatus, CapturedAudio, EarconKind, PcmChunk, VadBackend,
 };

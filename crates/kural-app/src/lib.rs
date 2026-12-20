@@ -12,6 +12,7 @@ mod state;
 use components::adult_screen::AdultScreen;
 use components::kids_screen::KidsScreen;
 use components::modals::ModalHost;
+use components::practice_screen::PracticeScreen;
 use components::start_screen::StartScreen;
 use components::voice_hud::VoiceHud;
 use components::youth_screen::YouthScreen;
@@ -434,6 +435,7 @@ fn app() -> Element {
             AppScreen::Kids => rsx! { KidsScreen {} },
             AppScreen::Youth => rsx! { YouthScreen {} },
             AppScreen::Adult => rsx! { AdultScreen {} },
+            AppScreen::Practice => rsx! { PracticeScreen {} },
         }
         ModalHost {}
         VoiceHud {}
@@ -598,6 +600,26 @@ async fn check_dom_state(label: &str, viewport: AuditViewport, expect_kural: boo
                         if (dKids[i - 1].right > dKids[i].left + 2) errs.push(`dockOverlap(${{i}})`);
                         if (Math.abs(dKids[i].top - dKids[0].top) > 20) errs.push(`dockWrap(${{i}})`);
                     }}
+                    const cGrp = dock.querySelector('.dock-center-group');
+                    if (cGrp) {{
+                        const gKids = Array.from(cGrp.children).map(el => el.getBoundingClientRect()).filter(r => r.width > 0 && r.height > 0);
+                        for (let i = 1; i < gKids.length; i++) {{
+                            if (gKids[i - 1].right > gKids[i].left + 2) errs.push(`dockCenterOverlap(${{i}})`);
+                        }}
+                    }}
+                }}
+                const piDock = document.getElementById('pi-zone-3');
+                if (piDock && {is_pi35}) {{
+                    const pTiles = Array.from(piDock.children).map(el => ({{ el, r: el.getBoundingClientRect() }})).filter(x => x.r.width > 0 && x.r.height > 0);
+                    for (let i = 1; i < pTiles.length; i++) {{
+                        if (pTiles[i - 1].r.right > pTiles[i].r.left + 2) errs.push(`piDockOverlap(${{i}})`);
+                        if (pTiles[i].r.width < 43.5 || pTiles[i].r.height < 43.5) errs.push(`piDockTapSmall(${{pTiles[i].el.id || i}}:${{pTiles[i].r.width.toFixed(0)}}x${{pTiles[i].r.height.toFixed(0)}})`);
+                    }}
+                    const piPr = document.getElementById('pi-practice-btn');
+                    if (piPr) {{
+                        const pr = piPr.getBoundingClientRect();
+                        if (pr.width < 44 || pr.height < 44) errs.push(`piPracticeTapSmall(${{pr.width.toFixed(0)}}x${{pr.height.toFixed(0)}})`);
+                    }}
                 }}
             }}
 
@@ -636,6 +658,7 @@ async fn check_dom_state(label: &str, viewport: AuditViewport, expect_kural: boo
                     const el = node.nodeType === Node.TEXT_NODE ? node.parentElement : node;
                     if (!el) return true;
                     if (toggleEl && (el === toggleEl || toggleEl.contains(el))) return true;
+                    if (el.closest('[data-script-exempt="true"]')) return true;
                     const tag = el.tagName;
                     if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return true;
                     const cs = getComputedStyle(el);
@@ -764,6 +787,55 @@ async fn run_layout_audit(ctx: &mut state::AppContext, viewport: AuditViewport) 
                 all_ok &= check_dom_state(&label, viewport, *expect_kural).await;
             }
         }
+    }
+
+    // Practice screen across both languages & themes, plus ExitPractice restore check
+    ctx.dispatch(BackendCommand::SetAutoSpeakText(false));
+    ctx.dispatch(BackendCommand::SelectAge(AgeGroup::Kids));
+    ctx.dispatch(BackendCommand::OpenKural(1));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    ctx.dispatch(BackendCommand::EnterPractice);
+    for _ in 0..40 {
+        if ctx.snapshot.peek().screen == AppScreen::Practice {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for (lang_lbl, lang) in [("ta", Language::Tamil), ("en", Language::English)] {
+        ctx.dispatch(BackendCommand::SetLanguage(lang));
+        for (theme_lbl, theme) in [("dark", Theme::Dark), ("light", Theme::Light)] {
+            ctx.dispatch(BackendCommand::SetTheme(theme));
+            for _ in 0..40 {
+                let ready = {
+                    let s = ctx.snapshot.peek();
+                    s.prefs.lang == lang
+                        && s.prefs.theme == theme
+                        && s.screen == AppScreen::Practice
+                };
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let expected_html_lang = match lang {
+                Language::Tamil => "ta",
+                Language::English => "en",
+            };
+            let _ = dioxus::document::eval(&format!(
+                "document.documentElement.lang = '{expected_html_lang}';"
+            ))
+            .join::<()>()
+            .await;
+            let label = format!("Practice/{lang_lbl}/{theme_lbl}");
+            all_ok &= check_dom_state(&label, viewport, false).await;
+        }
+    }
+    ctx.dispatch(BackendCommand::ExitPractice);
+    for _ in 0..40 {
+        if ctx.snapshot.peek().screen == AppScreen::Kids {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
     if is_touch {
@@ -1167,12 +1239,17 @@ mod tests {
             ) {
                 let node = &self.nodes[idx];
                 let is_toggle = node.attrs.get("id").is_some_and(|id| id == "lang-toggle");
+                let is_exempt = node
+                    .attrs
+                    .get("data-script-exempt")
+                    .is_some_and(|v| v == "true");
                 let is_hidden = node
                     .attrs
                     .get("class")
                     .is_some_and(|c| c.split_whitespace().any(|tok| tok == "hidden"));
                 let skip = ignored_subtree
                     || is_toggle
+                    || is_exempt
                     || is_hidden
                     || node.tag == "script"
                     || node.tag == "style";
@@ -1426,6 +1503,7 @@ mod tests {
                     AppScreen::Kids => rsx! { KidsScreen {} },
                     AppScreen::Youth => rsx! { YouthScreen {} },
                     AppScreen::Adult => rsx! { AdultScreen {} },
+                    AppScreen::Practice => rsx! { PracticeScreen {} },
                 }
                 ModalHost {}
                 VoiceHud {}
@@ -1825,6 +1903,106 @@ mod tests {
                         assert!(txt.contains("Choose the matching English meaning"));
                         assert!(!has_tamil_unicode(&txt));
                     }
+                }
+            }
+
+            // 4. Isolated Practice / பயிற்சி screen (Kids & Adult tiers, TA & EN, feedback + story)
+            for tier in [AgeGroup::Kids, AgeGroup::Adult] {
+                for lang in [Language::Tamil, Language::English] {
+                    let mut snap = base_snap.clone();
+                    snap.prefs.lang = lang;
+                    snap.screen = AppScreen::Practice;
+                    snap.practice = Some(kural_core::PracticeSessionSnapshot {
+                        caller_screen: AppScreen::from(tier),
+                        age_tier: tier,
+                        stage: kural_core::PracticeStage::AskAnother,
+                        recite_lang: lang,
+                        target_kural_number: Some(1),
+                        target_couplet_line1: match lang {
+                            Language::Tamil => k1.kural.line1_ta.clone(),
+                            Language::English => k1.kural.couplet_en.clone(),
+                        },
+                        target_couplet_line2: match lang {
+                            Language::Tamil => k1.kural.line2_ta.clone(),
+                            Language::English => String::new(),
+                        },
+                        target_meaning: match lang {
+                            Language::Tamil => k1.kural.meaning_mu_va.clone(),
+                            Language::English => k1.kural.translation_en.clone(),
+                        },
+                        last_transcript: match lang {
+                            Language::Tamil => "அகர முதல".to_string(),
+                            Language::English => "As the letter A".to_string(),
+                        },
+                        diff: Some(kural_core::RecitationDiff {
+                            is_correct: false,
+                            matched_words: vec![match lang {
+                                Language::Tamil => "அகர".to_string(),
+                                Language::English => "As".to_string(),
+                            }],
+                            missing_words: vec![match lang {
+                                Language::Tamil => "முதல".to_string(),
+                                Language::English => "first".to_string(),
+                            }],
+                            wrong_words: Vec::new(),
+                            extra_words: Vec::new(),
+                            accuracy_pct: 50,
+                            word_diffs: vec![kural_core::PracticeWordDiff {
+                                kind: kural_core::WordDiffKind::Matched,
+                                expected: Some(match lang {
+                                    Language::Tamil => "அகர".to_string(),
+                                    Language::English => "As".to_string(),
+                                }),
+                                spoken: Some(match lang {
+                                    Language::Tamil => "அகர".to_string(),
+                                    Language::English => "As".to_string(),
+                                }),
+                            }],
+                        }),
+                        prompt_text_ta: "இன்னொரு குறளைச் சொல்ல விரும்புகிறீர்களா?".to_string(),
+                        prompt_text_en: "Would you like to recite another Kural?".to_string(),
+                        feedback_summary_ta: "ஓப்ஸ்! நீங்கள் 'முதல' என்ற வார்த்தையை விட்டுவிட்டீர்கள்."
+                            .to_string(),
+                        feedback_summary_en: "Oops! You missed 'first'.".to_string(),
+                        story_title: (tier == AgeGroup::Kids).then(|| match lang {
+                            Language::Tamil => "கதைத் தலைப்பு".to_string(),
+                            Language::English => "Story Title".to_string(),
+                        }),
+                        story_body: (tier == AgeGroup::Kids).then(|| match lang {
+                            Language::Tamil => "சிறிய கதை.".to_string(),
+                            Language::English => "A short kind story.".to_string(),
+                        }),
+                        story_moral: (tier == AgeGroup::Kids).then(|| match lang {
+                            Language::Tamil => "நீதி: அன்பு.".to_string(),
+                            Language::English => "Moral: Be kind.".to_string(),
+                        }),
+                        showing_story: tier == AgeGroup::Kids,
+                        clarify_attempts: 0,
+                        turn_count: 1,
+                    });
+
+                    let dom = render_dom(TestRenderProps {
+                        backend: backend.clone(),
+                        snap: Arc::new(snap),
+                        toast: None,
+                        age_result: None,
+                        search_outcome: None,
+                        ai_answer: None,
+                        kids_eval: None,
+                        youth_eval: None,
+                    });
+                    let leaks = dom.collect_violations(lang);
+                    assert!(
+                        leaks.is_empty(),
+                        "Practice {tier:?} ({lang:?}) had script leaks: {leaks:?}"
+                    );
+                    if tier == AgeGroup::Kids {
+                        assert!(dom.find_by_id("practice-story-btn").is_some());
+                    } else {
+                        assert!(dom.find_by_id("practice-story-btn").is_none());
+                    }
+                    assert!(dom.find_by_id("practice-exit-btn").is_some());
+                    assert!(dom.find_by_id("practice-another-btn").is_some());
                 }
             }
 

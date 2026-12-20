@@ -1364,6 +1364,7 @@ button:focus-visible, [role="button"]:focus-visible, input:focus-visible {
   font-weight: 800;
 }
 .cited-badge-btn {
+  gap: 4px;
   padding: 3px 9px;
   border-radius: 9999px;
   font-size: 12px;
@@ -1689,6 +1690,7 @@ button:focus-visible, [role="button"]:focus-visible, input:focus-visible {
     padding: 0 10px;
     display: inline-flex;
     align-items: center;
+    gap: 4px;
   }
   .quiz-option-btn { min-height: 44px; padding: 6px 10px; font-size: 13px; }
   #voice-hud, #toast-banner { bottom: 60px; font-size: 13px; }
@@ -2050,6 +2052,7 @@ button:focus-visible, [role="button"]:focus-visible, input:focus-visible {
     display: inline-flex !important;
     align-items: center !important;
     justify-content: center !important;
+    gap: 4px !important;
   }
   .quiz-2x2-grid { gap: 5px !important; }
   .quiz-option-btn {

@@ -4,7 +4,6 @@ use crate::devices::{
 };
 use crate::dsp::{
     AudioConditioner, OutputPcmConditioner, Resampler16k, TARGET_SAMPLE_RATE_HZ, compute_rms,
-    condition_output_pcm,
 };
 use crate::earcon::{EARCON_SAMPLE_RATE_HZ, EarconBank};
 use crate::error::AudioError;
@@ -523,12 +522,29 @@ impl AudioHandle {
         vad: Option<Box<dyn VadBackend>>,
         max_cache_bytes: usize,
     ) -> Self {
-        Self::spawn_with_backend(config, vad, max_cache_bytes, BackendMode::Hardware)
+        Self::spawn_with_cache_limits(config, vad, DEFAULT_TTS_CACHE_MAX_ENTRIES, max_cache_bytes)
+    }
+
+    /// Spawn the dedicated `"kural-audio-actor"` OS thread with explicit entry and byte cache bounds.
+    pub fn spawn_with_cache_limits(
+        config: &AudioConfig,
+        vad: Option<Box<dyn VadBackend>>,
+        max_cache_entries: usize,
+        max_cache_bytes: usize,
+    ) -> Self {
+        Self::spawn_with_backend(
+            config,
+            vad,
+            max_cache_entries.max(1),
+            max_cache_bytes,
+            BackendMode::Hardware,
+        )
     }
 
     fn spawn_with_backend(
         config: &AudioConfig,
         vad: Option<Box<dyn VadBackend>>,
+        max_cache_entries: usize,
         max_cache_bytes: usize,
         backend_mode: BackendMode,
     ) -> Self {
@@ -554,6 +570,7 @@ impl AudioHandle {
                 let mut actor = AudioActor::boot(
                     cfg,
                     vad_impl,
+                    max_cache_entries,
                     max_cache_bytes,
                     cmd_rx,
                     rms_tx,
@@ -1392,35 +1409,6 @@ impl OutputSink {
         }
     }
 
-    fn append_f32(
-        &mut self,
-        samples: Vec<f32>,
-        sample_rate_hz: u32,
-        now: Instant,
-    ) -> Result<(), AudioError> {
-        if samples.is_empty() {
-            return Ok(());
-        }
-        if !self.is_available() {
-            return Err(AudioError::DeviceUnavailable(
-                "audio output device unavailable".to_string(),
-            ));
-        }
-        let (dst_rate, dst_channels) = self.format();
-        let conditioned = condition_output_pcm(&samples, sample_rate_hz, dst_rate, dst_channels)?;
-        self.append_conditioned_f32(conditioned, now)
-    }
-
-    fn append_f32_with_speed(
-        &mut self,
-        samples: Vec<f32>,
-        sample_rate_hz: u32,
-        _speed: f32,
-        now: Instant,
-    ) -> Result<(), AudioError> {
-        self.append_f32(samples, sample_rate_hz, now)
-    }
-
     fn is_empty(&self, _now: Instant) -> bool {
         match self {
             Self::Unavailable => true,
@@ -1543,11 +1531,60 @@ struct ActivePlaybackJob {
     reply: Option<PlaybackReply>,
 }
 
+const MAX_REUSABLE_CONDITIONERS: usize = 4;
+
+struct OutputConditionerPool {
+    items: Vec<OutputPcmConditioner>,
+}
+
+impl OutputConditionerPool {
+    fn new() -> Self {
+        Self {
+            items: Vec::with_capacity(MAX_REUSABLE_CONDITIONERS),
+        }
+    }
+
+    fn condition(
+        &mut self,
+        mono_samples: &[f32],
+        src_rate_hz: u32,
+        dst_rate_hz: u32,
+        dst_channels: u16,
+    ) -> Result<Vec<f32>, AudioError> {
+        if mono_samples.is_empty() {
+            if src_rate_hz == 0 || dst_rate_hz == 0 || dst_channels == 0 {
+                return Err(AudioError::StreamError(
+                    "output sample rates and channel count must be > 0".to_string(),
+                ));
+            }
+            return Ok(Vec::new());
+        }
+        if let Some(idx) = self
+            .items
+            .iter()
+            .position(|c| c.matches(src_rate_hz, dst_rate_hz, dst_channels))
+        {
+            if idx != 0 {
+                self.items.swap(0, idx);
+            }
+            return self.items[0].condition_slice(mono_samples);
+        }
+        let mut cond = OutputPcmConditioner::new(src_rate_hz, dst_rate_hz, dst_channels)?;
+        let out = cond.condition_slice(mono_samples)?;
+        if self.items.len() >= MAX_REUSABLE_CONDITIONERS {
+            self.items.pop();
+        }
+        self.items.insert(0, cond);
+        Ok(out)
+    }
+}
+
 struct AudioActor {
     config: AudioConfig,
     origin: Instant,
     input: Option<InputCaptureSlot>,
     output: OutputSink,
+    reusable_conditioners: OutputConditionerPool,
     conditioner: AudioConditioner,
     vad: Box<dyn VadBackend>,
     earcons: EarconBank,
@@ -1573,6 +1610,7 @@ impl AudioActor {
     fn boot(
         config: AudioConfig,
         vad: Box<dyn VadBackend>,
+        max_cache_entries: usize,
         max_cache_bytes: usize,
         cmd_rx: mpsc::Receiver<ActorCommand>,
         rms_tx: watch::Sender<f32>,
@@ -1658,10 +1696,11 @@ impl AudioActor {
             origin,
             input,
             output,
+            reusable_conditioners: OutputConditionerPool::new(),
             conditioner: AudioConditioner::new(TARGET_SAMPLE_RATE_HZ),
             vad,
             earcons: EarconBank::new(),
-            cache: TtsPcmCache::new(DEFAULT_TTS_CACHE_MAX_ENTRIES, max_cache_bytes),
+            cache: TtsPcmCache::new(max_cache_entries.max(1), max_cache_bytes),
             voice_turns: VoiceTurnAudioStore::default(),
             watchdog: WatchdogState::new(watchdog_enabled),
             health,
@@ -1945,7 +1984,7 @@ impl AudioActor {
         match action {
             CaptureStartAction::PlayListenStart { .. } => {
                 let samples = self.earcons.samples_f32(EarconKind::ListenStart).to_vec();
-                if let Err(err) = self.output.append_f32(samples, EARCON_SAMPLE_RATE_HZ, now) {
+                if let Err(err) = self.append_output_f32(samples, EARCON_SAMPLE_RATE_HZ, now) {
                     self.echo_guard.cancel_capture();
                     let _ = reply.send(Err(err));
                     return;
@@ -2088,7 +2127,7 @@ impl AudioActor {
 
         self.prepare_for_new_playback();
         let f32_samples = i16_to_f32_vec(&play_samples);
-        if let Err(err) = self.output.append_f32(f32_samples, play_rate, now) {
+        if let Err(err) = self.append_output_f32(f32_samples, play_rate, now) {
             let _ = self.echo_guard.stop_playback(now);
             let _ = reply.send(Err(err));
             self.publish_state();
@@ -2128,7 +2167,7 @@ impl AudioActor {
         }
         self.prepare_for_new_playback();
         let samples = self.earcons.samples_f32(kind).to_vec();
-        if let Err(err) = self.output.append_f32(samples, EARCON_SAMPLE_RATE_HZ, now) {
+        if let Err(err) = self.append_output_f32(samples, EARCON_SAMPLE_RATE_HZ, now) {
             let _ = self.echo_guard.stop_playback(now);
             let _ = reply.send(Err(err));
             self.publish_state();
@@ -2210,10 +2249,7 @@ impl AudioActor {
         self.cache.mark_last_completed(clip.clone(), synth_speed);
         self.prepare_for_new_playback();
         let f32_samples = i16_to_f32_vec(&clip.samples);
-        if let Err(err) = self
-            .output
-            .append_f32(f32_samples, clip.sample_rate_hz, now)
-        {
+        if let Err(err) = self.append_output_f32(f32_samples, clip.sample_rate_hz, now) {
             let _ = self.echo_guard.stop_playback(now);
             let _ = reply.send(Err(err));
             self.publish_state();
@@ -2243,12 +2279,10 @@ impl AudioActor {
         reply: oneshot::Sender<Result<(), AudioError>>,
         now: Instant,
     ) {
+        let _ = playback_speed;
         self.prepare_for_new_playback();
         let f32_samples = i16_to_f32_vec(samples);
-        if let Err(err) =
-            self.output
-                .append_f32_with_speed(f32_samples, sample_rate_hz, playback_speed, now)
-        {
+        if let Err(err) = self.append_output_f32(f32_samples, sample_rate_hz, now) {
             let _ = self.echo_guard.stop_playback(now);
             let _ = reply.send(Err(err));
             self.publish_state();
@@ -2334,7 +2368,7 @@ impl AudioActor {
 
         self.prepare_for_new_playback();
         for (samples, rate) in segments {
-            if let Err(err) = self.output.append_f32(samples, rate, now) {
+            if let Err(err) = self.append_output_f32(samples, rate, now) {
                 self.output.stop_and_clear();
                 let _ = self.echo_guard.stop_playback(now);
                 let _ = reply.send(Err(err));
@@ -2758,6 +2792,30 @@ impl AudioActor {
             }
             let _ = self.echo_guard.stop_playback(now);
         }
+    }
+
+    fn append_output_f32(
+        &mut self,
+        samples: Vec<f32>,
+        sample_rate_hz: u32,
+        now: Instant,
+    ) -> Result<(), AudioError> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        if !self.output.is_available() {
+            return Err(AudioError::DeviceUnavailable(
+                "audio output device unavailable".to_string(),
+            ));
+        }
+        let (dst_rate, dst_channels) = self.output.format();
+        let conditioned = self.reusable_conditioners.condition(
+            &samples,
+            sample_rate_hz,
+            dst_rate,
+            dst_channels,
+        )?;
+        self.output.append_conditioned_f32(conditioned, now)
     }
 
     fn advance_echo_guard(&mut self, now: Instant) {
@@ -3262,6 +3320,7 @@ mod tests {
         let handle = AudioHandle::spawn_with_backend(
             &cfg,
             Some(Box::new(AlwaysSpeechVad)),
+            DEFAULT_TTS_CACHE_MAX_ENTRIES,
             1024 * 1024,
             BackendMode::Simulated {
                 input_cons: Some(cons),
@@ -3347,6 +3406,7 @@ mod tests {
         let handle = AudioHandle::spawn_with_backend(
             &cfg,
             Some(Box::new(AlwaysSpeechVad)),
+            DEFAULT_TTS_CACHE_MAX_ENTRIES,
             1024 * 1024,
             BackendMode::Simulated {
                 input_cons: Some(cons),
@@ -3421,6 +3481,7 @@ mod tests {
         let handle = AudioHandle::spawn_with_backend(
             &cfg,
             Some(Box::new(AlwaysSilenceVad)),
+            DEFAULT_TTS_CACHE_MAX_ENTRIES,
             1024 * 1024,
             BackendMode::Simulated {
                 input_cons: Some(cons),
@@ -3493,6 +3554,7 @@ mod tests {
         let handle = AudioHandle::spawn_with_backend(
             &cfg,
             Some(Box::new(AlwaysSilenceVad)),
+            DEFAULT_TTS_CACHE_MAX_ENTRIES,
             1024 * 1024,
             BackendMode::Simulated {
                 input_cons: Some(cons),
@@ -3551,6 +3613,7 @@ mod tests {
         let handle = AudioHandle::spawn_with_backend(
             &cfg,
             Some(Box::new(AlwaysSilenceVad)),
+            DEFAULT_TTS_CACHE_MAX_ENTRIES,
             2 * 1024 * 1024,
             BackendMode::Simulated {
                 input_cons: Some(cons),
@@ -3645,6 +3708,7 @@ mod tests {
         let handle = AudioHandle::spawn_with_backend(
             &cfg,
             Some(Box::new(AlwaysSilenceVad)),
+            DEFAULT_TTS_CACHE_MAX_ENTRIES,
             1024 * 1024,
             BackendMode::Simulated {
                 input_cons: Some(cons),
@@ -3922,6 +3986,7 @@ mod tests {
         let handle = AudioHandle::spawn_with_backend(
             &cfg,
             Some(Box::new(AlwaysSilenceVad)),
+            DEFAULT_TTS_CACHE_MAX_ENTRIES,
             1024 * 1024,
             BackendMode::Simulated {
                 input_cons: Some(cons),
@@ -4033,6 +4098,7 @@ mod tests {
         let handle = AudioHandle::spawn_with_backend(
             &cfg,
             Some(Box::new(AlwaysSilenceVad)),
+            DEFAULT_TTS_CACHE_MAX_ENTRIES,
             1024 * 1024,
             BackendMode::Simulated {
                 input_cons: Some(cons),
@@ -4095,5 +4161,27 @@ mod tests {
         );
         assert_eq!(*state_rx.borrow(), AudioState::Idle);
         handle.shutdown();
+    }
+
+    #[test]
+    fn output_conditioner_pool_reuses_and_bounds_entries() {
+        let mut pool = OutputConditionerPool::new();
+        let tone_16k: Vec<f32> = (0..1_600).map(|i| (i as f32 * 0.08).sin() * 0.3).collect();
+        let a = pool
+            .condition(&tone_16k, 16_000, 48_000, 2)
+            .expect("16k pass 1");
+        let b = pool
+            .condition(&tone_16k, 16_000, 48_000, 2)
+            .expect("16k pass 2");
+        assert_eq!(a, b);
+        assert_eq!(pool.items.len(), 1);
+
+        let _ = pool
+            .condition(&tone_16k, 22_050, 48_000, 2)
+            .expect("22.05k");
+        let _ = pool.condition(&tone_16k, 24_000, 48_000, 2).expect("24k");
+        let _ = pool.condition(&tone_16k, 44_100, 48_000, 2).expect("44.1k");
+        let _ = pool.condition(&tone_16k, 48_000, 48_000, 2).expect("48k");
+        assert_eq!(pool.items.len(), MAX_REUSABLE_CONDITIONERS);
     }
 }

@@ -4,6 +4,19 @@ All notable changes to **Raspi Thiruvalluvar** (`raspi-thiruvalluvar`) are docum
 
 ---
 
+## [4.0.0] — 2026-12-20
+
+**Major release** swapping in the `v4` fine-tuned `Qwen3.5-2B-Q4_K_M.gguf` model, isolating model backups outside `models/llm/`, fixing Tamil TTS latency and choppy couplet flow, repairing bilingual topic search, tuning `llama-server` for Raspberry Pi 4B, fixing `#46Who` cited-badge spacing, disabling WebKit DMABUF in the desktop launcher, and hardening packaging backup/GGUF guards.
+
+- **Model Swap & Backup Isolation (`Q5=A`)**: Installed `v4` `models/llm/Qwen3.5-2B-Q4_K_M.gguf` (SHA-256 `f9d86245f02efe682cc6124570c772ab272123708d8b730f1c7a28be902b0119`), updated `models/manifest.json`, and moved prior weights to gitignored `backups/models/` (`Qwen3.5-2B-Q4_K_M.pre-v4.backup.gguf` and `Qwen3.5-2B-Q4_K_M.v2.backup.gguf`).
+- **Tamil TTS Speed, Reloads & Smooth Flow (Bugs 1, 2, 5)**: Replaced dynamic speed-change reloads with `GenerationConfig.speed`, unified Kural couplet synthesis into a single pass with inter-sentence lookahead, lightened `OutputPcmConditioner` (fast exact 3:1 `16k -> 48k` 61-tap Blackman-Harris polyphase FIR and actor conditioner pool reuse), wired `tts_cache_max_entries` + dialogue/couplet `TtsPcmCache` lookup, and A/B-benchmarked offline `vits-mms-tam` `QUInt8` quantization against FP32 — retaining FP32 (`RTF = 0.526`, `clipped = 0`) because `QUInt8` (`DynamicQuantizeLinear`/`ConvInteger`) was `1.78x` slower (`RTF = 0.932`).
+- **Bilingual Topic Search & Kids Safety (Bug 3)**: Expanded Tamil/English/STT filler stripping and stopword unification (`search.rs`, `explainer.rs`), added lightweight Tamil case-suffix/vallinam sandhi stemming, upgraded multi-word `adhikarams`/tag matching, and applied Kids Division 3 filtering and Adhikaram 8 rescue inside `retrieve_and_rerank_kurals`.
+- **Pi 4B Local LLM Stability & Error Transparency (Bugs 4, 5)**: Passed `--parallel 1 --no-warmup --poll 0 -b 256 -ub 128` to `llama-server`, raised startup health wait to `25 s`, tuned defaults (`llm_ctx_size = 1024`, `llm_max_tokens = 200`, `llm_first_token_timeout_ms = 30000`, `llm_timeout_ms = 75000`), compacted grounding to 1 primary Kural, serialized TTS behind LLM prefill to avoid 4-core starvation, and surfaced categorized failure reasons instead of generic unavailability messages.
+- **UI & Desktop Fixes (`Q4=A`)**: Added `gap: 4px;` to `.cited-badge-btn` in `app.css` to fix `#46Who` chip abutment, and set `Exec=env WEBKIT_DISABLE_DMABUF_RENDERER=1 raspi-thiruvalluvar` in `packaging/linux/raspi-thiruvalluvar.desktop`.
+- **Packaging Guards & Version Bump (`4.0.0`)**: Updated `Cargo.toml`, `CONFIG_SCHEMA_VERSION`, `packaging/arch/PKGBUILD` (`4.0.0-1`), and `packaging/linux/build_deb.sh` (`4.0.0`); added `.gitignore` rule for `backups/`; excluded `backups/`, `backup_prev_*`, and `*.backup.*` from model copying; and extended both packaging isolation guards to fail hard on backup artifacts or `> 1` `.gguf` file (while enforcing `0644` permissions on packaged model files).
+
+---
+
 ## [2.0.0] — 2026-12-18
 
 **Major release** fixing five end-to-end usability bugs, upgrading the offline English speech recognizer to Whisper `tiny.en` INT8, swapping in the fine-tuned `v2` `Qwen3.5-2B-Q4_K_M.gguf` model, enforcing strict Tamil/English UI script purity, and packaging `raspi-thiruvalluvar-2.0.0-1-x86_64.pkg.tar.zst` for Arch Linux (`x86_64`).

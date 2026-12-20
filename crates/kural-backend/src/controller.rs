@@ -4,10 +4,10 @@ use crate::speech_text::{build_speech_payload, govern_speech_payload, resolve_ef
 use chrono::{Days, Local};
 use kural_ai::{
     AgeClassifier, AiError, GroundedKuralContext, GuardrailDecision, GuardrailStage,
-    LlamaServerGuard, LlmRequest, LocalLlmClient, RagTraceSpan, RerankCorpusCache, SherpaSileroVad,
-    Stage2Reranker, StageLatencies, TraceSinkHandle, check_input, current_utc_rfc3339,
-    detect_text_language, extract_reranker_features, extract_reranker_features_cached,
-    next_trace_id, validate_grounded_context, validate_output,
+    LlamaServerGuard, LlmRequest, LocalLlmClient, RagTraceSpan, RerankCorpusCache,
+    SemanticExplainer, SherpaSileroVad, Stage2Reranker, StageLatencies, TraceSinkHandle,
+    check_input, current_utc_rfc3339, detect_text_language, extract_reranker_features,
+    extract_reranker_features_cached, next_trace_id, validate_grounded_context, validate_output,
 };
 use kural_audio::{
     AudioError, AudioHandle, CapturedAudio, EarconKind, MAX_VOICE_TURNS, VadBackend,
@@ -213,6 +213,23 @@ fn verified_direct_couplet_speech(k: &FullKural, lang: kural_core::Language) -> 
     (primary, dedup_prefix)
 }
 
+fn direct_couplet_cache_key(
+    kural_num: u16,
+    direct_speech: &str,
+    speed_pct: u32,
+    lang: kural_core::Language,
+    model_fingerprint: u64,
+) -> u64 {
+    compute_tts_cache_key(
+        hash_tts_content(&format!(
+            "couplet-s{speed_pct}:#{kural_num}:{direct_speech}"
+        )),
+        lang_code(lang),
+        3,
+        model_fingerprint,
+    )
+}
+
 fn merge_governor_stats(dst: &mut SentenceGovernorStats, src: &SentenceGovernorStats) {
     dst.chunks_emitted = dst.chunks_emitted.saturating_add(src.chunks_emitted);
     dst.sentences_trimmed = dst.sentences_trimmed.saturating_add(src.sentences_trimmed);
@@ -289,10 +306,16 @@ fn retrieve_and_rerank_kurals(
         }
     });
     let direct_kural_num = effective_seed_kural.or(extracted_kural_id);
-    let retrieval_query = if cleaned_query.trim().is_empty() {
+    let cleaned_or_raw = if cleaned_query.trim().is_empty() {
         query
     } else {
         cleaned_query.as_str()
+    };
+    let prepared_topic = SemanticExplainer::prepare_topic_query(cleaned_or_raw);
+    let retrieval_query = if prepared_topic.trim().is_empty() {
+        cleaned_or_raw
+    } else {
+        prepared_topic.as_str()
     };
 
     if let Some(num) = direct_kural_num {
@@ -311,6 +334,11 @@ fn retrieve_and_rerank_kurals(
         None,
     ) {
         rrf_ms = rrf_started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+        if age == AgeGroup::Kids {
+            hybrid
+                .candidates
+                .retain(|c| c.kural.division_id != 3 && c.kural.number <= 1080);
+        }
         max_vec_cosine = hybrid.max_vec_cosine;
         max_rrf_score = hybrid.max_rrf_score;
         let confident = hybrid.has_exact_or_fts_match
@@ -323,7 +351,7 @@ fn retrieve_and_rerank_kurals(
             {
                 let rr_started = Instant::now();
                 let slate_len = hybrid.candidates.len().min(reranker_top_k.clamp(3, 50));
-                let tokens: Vec<String> = query
+                let tokens: Vec<String> = retrieval_query
                     .split_whitespace()
                     .map(|w| {
                         w.trim_matches(|c: char| {
@@ -336,7 +364,7 @@ fn retrieve_and_rerank_kurals(
                 let feats = if let Some(cache) = rerank_cache {
                     extract_reranker_features_cached(
                         &tokens,
-                        query,
+                        retrieval_query,
                         &hybrid.candidates[..slate_len],
                         cache,
                         corpus.embedder(),
@@ -349,7 +377,7 @@ fn retrieve_and_rerank_kurals(
                     let ctxs = corpus.get_kural_rerank_context(&nums).unwrap_or_default();
                     extract_reranker_features(
                         &tokens,
-                        query,
+                        retrieval_query,
                         &hybrid.candidates[..slate_len],
                         &ctxs,
                         corpus.embedder(),
@@ -395,6 +423,23 @@ fn retrieve_and_rerank_kurals(
         rrf_ms = rrf_started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
     }
 
+    if direct_kural_num.is_none()
+        && age == AgeGroup::Kids
+        && raw_candidates.is_empty()
+        && (is_kids_love_search_query(query) || is_kids_love_search_query(retrieval_query))
+        && let Ok(adhikaram_8) = corpus.get_kurals_by_adhikaram(8)
+    {
+        for k in adhikaram_8
+            .into_iter()
+            .filter(|k| k.division_id != 3 && k.number <= 1080)
+            .take(2)
+        {
+            if let Ok(full) = corpus.get_kural_full(k.number) {
+                raw_candidates.push(full);
+            }
+        }
+    }
+
     let g_started = Instant::now();
     let mut g2 = validate_grounded_context(
         raw_candidates,
@@ -404,7 +449,7 @@ fn retrieve_and_rerank_kurals(
         Some(active_screen_kural),
         Some(corpus),
     );
-    g2.filtered.truncate(2);
+    g2.filtered.truncate(1);
     let guardrail_ms = g_started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
     let db_hit = !g2.filtered.is_empty();
 
@@ -422,33 +467,177 @@ fn retrieve_and_rerank_kurals(
     }
 }
 
-fn local_llm_unavailable_msg(err: &AiError) -> BilingualMsg {
+fn categorize_llm_error(err: &AiError) -> String {
     match err {
-        AiError::Timeout { timeout_ms, .. } => ai_inference_timeout_msg(*timeout_ms),
-        AiError::Inference(detail) if detail.contains("503") => BilingualMsg {
-            ta: "உள்ளூர் அறிவுத்துணை மாதிரி இன்னும் ஏற்றப்படுகிறது (503). சில வினாடிகள் கழித்து மீண்டும் முயற்சிக்கவும்.".to_string(),
-            en: "Local AI model is still loading (HTTP 503). Please try again in a few seconds.".to_string(),
-        },
-        AiError::Inference(detail) if detail.contains("empty response") => BilingualMsg {
-            ta: "உள்ளூர் அறிவுத்துணை மாதிரி வெற்றுப் பதிலை அளித்தது. தயவுசெய்து மீண்டும் கேட்கவும்.".to_string(),
-            en: "Local AI returned an empty response. Please try asking again.".to_string(),
-        },
-        AiError::Inference(detail)
-            if detail.contains("unreachable") || detail.contains("Connection") =>
-        {
-            BilingualMsg {
-                ta: "உள்ளூர் அறிவுத்துணை மாதிரி தயாராக இல்லை. சிறிது நேரம் கழித்து மீண்டும் முயற்சிக்கவும்.".to_string(),
-                en: "Local AI model is starting or unavailable. Please try again shortly.".to_string(),
+        AiError::Timeout {
+            operation: "llm_ttft",
+            timeout_ms,
+        } => format!("ttft_timeout_ms={timeout_ms}"),
+        AiError::Timeout {
+            operation: "llm_stream",
+            timeout_ms,
+        } => format!("stream_timeout_ms={timeout_ms}"),
+        AiError::Timeout {
+            operation: "llm_connect",
+            timeout_ms,
+        } => format!("connect_timeout_ms={timeout_ms}"),
+        AiError::Timeout {
+            operation: "llm_health",
+            timeout_ms,
+        } => format!("startup_loading_timeout_ms={timeout_ms}"),
+        AiError::Timeout {
+            operation,
+            timeout_ms,
+        } => format!("{operation}_timeout_ms={timeout_ms}"),
+        AiError::Inference(detail) => {
+            let lower = detail.to_ascii_lowercase();
+            if detail.contains("startup_loading")
+                || (detail.contains("503") && lower.contains("loading"))
+            {
+                "startup_loading".to_string()
+            } else if detail.contains("http_503") || detail.contains("503") {
+                "http_503".to_string()
+            } else if detail.contains("connect_refused") || lower.contains("connection refused") {
+                "connect_refused".to_string()
+            } else if detail.contains("connect_timeout") {
+                "connect_timeout".to_string()
+            } else if detail.contains("connect_unreachable")
+                || detail.contains("unreachable")
+                || detail.contains("Connection")
+            {
+                "connect_unreachable".to_string()
+            } else if detail.contains("empty_after_strip") {
+                "empty_after_strip".to_string()
+            } else if detail.contains("empty_response") || detail.contains("empty response") {
+                "empty_response".to_string()
+            } else if detail.contains("stream_error") {
+                "stream_error".to_string()
+            } else if let Some(code) = detail.strip_prefix("http_").and_then(|rest| {
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                (!digits.is_empty()).then(|| format!("http_{digits}"))
+            }) {
+                code
+            } else {
+                "inference_error".to_string()
             }
         }
-        AiError::Inference(detail) => BilingualMsg {
-            ta: "உள்ளூர் அறிவுத்துணை சேவையில் பிழை ஏற்பட்டது. மீண்டும் முயற்சிக்கவும்.".to_string(),
-            en: format!("Local AI service error: {detail}"),
+        AiError::Cancelled => "cancelled".to_string(),
+        _ => "unavailable".to_string(),
+    }
+}
+
+fn llm_error_reason_labels(err: &AiError) -> (String, String) {
+    let code = categorize_llm_error(err);
+    match err {
+        AiError::Timeout {
+            operation: "llm_ttft",
+            timeout_ms,
+        } => (
+            format!("முதல் சொல் நேர வரம்பு, {timeout_ms} மி.வி."),
+            format!("first-token timeout, {code}"),
+        ),
+        AiError::Timeout {
+            operation: "llm_stream",
+            timeout_ms,
+        } => (
+            format!("பதில் ஓட்ட நேர வரம்பு, {timeout_ms} மி.வி."),
+            format!("stream timeout, {code}"),
+        ),
+        AiError::Timeout {
+            operation: "llm_connect",
+            timeout_ms,
+        } => (
+            format!("இணைப்பு நேர வரம்பு, {timeout_ms} மி.வி."),
+            format!("connect timeout, {code}"),
+        ),
+        AiError::Timeout {
+            operation: "llm_health",
+            timeout_ms,
+        } => (
+            format!("மாதிரி ஏற்ற நேர வரம்பு, {timeout_ms} மி.வி."),
+            format!("server loading timeout, {code}"),
+        ),
+        AiError::Timeout {
+            operation,
+            timeout_ms,
+        } => (
+            format!("நேர வரம்பு, {timeout_ms} மி.வி."),
+            format!("{operation} timeout, {code}"),
+        ),
+        AiError::Inference(detail) => match code.as_str() {
+            "startup_loading" => (
+                "மாதிரி இன்னும் ஏற்றப்படுகிறது (503)".to_string(),
+                "server loading model (startup_loading, HTTP 503)".to_string(),
+            ),
+            "http_503" => (
+                "சேவையகம் தற்காலிகமாக தயாரில்லை (503)".to_string(),
+                "server unavailable (http_503)".to_string(),
+            ),
+            "connect_refused" => (
+                "இணைப்பு மறுக்கப்பட்டது".to_string(),
+                "server unreachable (connect_refused)".to_string(),
+            ),
+            "connect_timeout" => (
+                "இணைப்பு நேர வரம்பு முடிந்தது".to_string(),
+                "connection timed out (connect_timeout)".to_string(),
+            ),
+            "connect_unreachable" => (
+                "இணைப்பு கிடைக்கவில்லை".to_string(),
+                "server unreachable (connect_unreachable)".to_string(),
+            ),
+            "empty_after_strip" => (
+                "வடிகட்டிய பின் வெற்றுப் பதில்".to_string(),
+                "empty output after think-tag strip (empty_after_strip)".to_string(),
+            ),
+            "empty_response" => (
+                "வெற்றுப் பதில்".to_string(),
+                "empty response (empty_response)".to_string(),
+            ),
+            "stream_error" => (
+                "பதில் ஓட்டப் பிழை".to_string(),
+                "SSE stream error (stream_error)".to_string(),
+            ),
+            other if other.starts_with("http_") => {
+                let digits = other.trim_start_matches("http_");
+                (
+                    format!("சேவையகப் பிழை ({digits})"),
+                    format!("server HTTP error ({other})"),
+                )
+            }
+            _ => {
+                let ascii_detail: String = detail
+                    .chars()
+                    .filter(|c| !('\u{0B80}'..='\u{0BFF}').contains(c))
+                    .collect();
+                (
+                    "உள்ளூர் அறிவுத்துணை சேவைப் பிழை".to_string(),
+                    format!("inference_error: {}", ascii_detail.trim()),
+                )
+            }
         },
-        _ => BilingualMsg {
-            ta: "உள்ளூர் அறிவுத்துணை மாதிரி தயாராக இல்லை. சிறிது நேரம் கழித்து மீண்டும் முயற்சிக்கவும்.".to_string(),
-            en: "Local AI model is starting or unavailable. Please try again shortly.".to_string(),
-        },
+        _ => (
+            "உள்ளூர் அறிவுத்துணை தயாரில்லை".to_string(),
+            format!("local AI unavailable ({code})"),
+        ),
+    }
+}
+
+fn local_llm_unavailable_msg(err: &AiError, retrieval_miss: bool) -> BilingualMsg {
+    let (reason_ta, reason_en) = llm_error_reason_labels(err);
+    if retrieval_miss {
+        BilingualMsg {
+            ta: format!(
+                "பொருந்தும் திருக்குறள் கிடைக்கவில்லை; உள்ளூர் அறிவுத்துணையும் தோல்வியடைந்தது ({reason_ta}). மீண்டும் முயற்சிக்கவும்."
+            ),
+            en: format!(
+                "No matching Kural found, and local AI failed ({reason_en}). Please rephrase or try again."
+            ),
+        }
+    } else {
+        BilingualMsg {
+            ta: format!("உள்ளூர் அறிவுத்துணை தோல்வியடைந்தது ({reason_ta}). மீண்டும் முயற்சிக்கவும்."),
+            en: format!("Local AI failed ({reason_en}). Please try again."),
+        }
     }
 }
 
@@ -460,14 +649,10 @@ fn build_grounded_kural_context(fk: &FullKural) -> GroundedKuralContext {
     };
     let trans_en = fk.kural.translation_en.trim();
     let expl_en = fk.kural.explanation_en.trim();
-    let meaning_en = if !expl_en.is_empty() && expl_en != trans_en {
-        if trans_en.is_empty() {
-            expl_en.to_string()
-        } else {
-            format!("{trans_en} ({expl_en})")
-        }
-    } else {
+    let meaning_en = if !trans_en.is_empty() {
         trans_en.to_string()
+    } else {
+        expl_en.to_string()
     };
     GroundedKuralContext {
         number: fk.kural.number,
@@ -480,11 +665,16 @@ fn build_grounded_kural_context(fk: &FullKural) -> GroundedKuralContext {
     }
 }
 
-fn build_verified_db_fallback_answer(verified: &[FullKural], latency_ms: u32) -> GroundedAnswer {
+fn build_verified_db_fallback_answer(
+    verified: &[FullKural],
+    err: &AiError,
+    latency_ms: u32,
+) -> GroundedAnswer {
     let fk = &verified[0];
     let ctx = build_grounded_kural_context(fk);
+    let (reason_ta, reason_en) = llm_error_reason_labels(err);
     let answer_ta = format!(
-        "உள்ளூர் அறிவுத்துணை தற்காலிகமாக கிடைக்கவில்லை; சரிபார்க்கப்பட்ட திருக்குறள் #{} பொருள்: {} {}. {}",
+        "உள்ளூர் அறிவுத்துணை பிழை ({reason_ta}); சரிபார்க்கப்பட்ட திருக்குறள் #{} பொருள்: {} {}. {}",
         fk.kural.number,
         ctx.line1_ta.trim(),
         ctx.line2_ta.trim(),
@@ -502,12 +692,12 @@ fn build_verified_db_fallback_answer(verified: &[FullKural], latency_ms: u32) ->
     };
     let answer_en = if ctx.meaning_en.trim().is_empty() {
         format!(
-            "Local AI is temporarily unavailable; verified Kural #{}: {verse_en}",
+            "Local AI unavailable ({reason_en}); verified Kural #{}: {verse_en}",
             fk.kural.number
         )
     } else {
         format!(
-            "Local AI is temporarily unavailable; verified Kural #{} meaning: {verse_en} — {}",
+            "Local AI unavailable ({reason_en}); verified Kural #{} meaning: {verse_en} — {}",
             fk.kural.number,
             ctx.meaning_en.trim()
         )
@@ -762,7 +952,12 @@ impl BackendHandle {
 
         let (ai_worker, speech_caps) =
             AiWorkerHandle::spawn(&config.paths.models_dir, prefs.lang, &config.ai)?;
-        let audio = AudioHandle::spawn(&config.audio, vad_impl, config.ai.tts_cache_max_bytes);
+        let audio = AudioHandle::spawn_with_cache_limits(
+            &config.audio,
+            vad_impl,
+            config.ai.tts_cache_max_entries,
+            config.ai.tts_cache_max_bytes,
+        );
         let age_classifier = Arc::new(AgeClassifier::new(config.age_ai.clone()));
         let llm_server =
             LlamaServerGuard::start_if_configured(&config.paths.models_dir, &config.ai);
@@ -3596,6 +3791,7 @@ impl BackendController {
         let nav_epoch = self.nav_epoch;
         let kural_number = self.state.current_kural.kural.number;
         let speed_pct = (snap_speech_speed(launch.speed) * 100.0).round() as u32;
+        let tts_model_fingerprint = self.active_tts_model_fingerprint;
         let cache_key = compute_tts_cache_key(
             hash_tts_content(&format!(
                 "llm-s{speed_pct}:{:?}:{}",
@@ -3603,7 +3799,7 @@ impl BackendController {
             )),
             lang_code(launch.lang),
             4,
-            self.active_tts_model_fingerprint,
+            tts_model_fingerprint,
         );
         let corpus = self.corpus.clone();
         let stage2_reranker = self.stage2_reranker.clone();
@@ -3696,6 +3892,7 @@ impl BackendController {
             let verified_kurals = retrieval.verified_kurals;
             let grounded_kurals: Vec<GroundedKuralContext> = verified_kurals
                 .iter()
+                .take(1)
                 .map(build_grounded_kural_context)
                 .collect();
             let cited_nums: Vec<u16> = verified_kurals.iter().map(|k| k.kural.number).collect();
@@ -3722,6 +3919,7 @@ impl BackendController {
                 first_audio_ms: None,
             }));
 
+            let full_turn_cache_hit = Arc::new(AtomicBool::new(false));
             let mut llm_sent_tx: Option<mpsc::Sender<String>> = None;
             let mut tts_join: Option<JoinHandle<StreamedTtsResult>> = None;
             let mut synth_rtf_rx: Option<tokio::sync::oneshot::Receiver<Option<f32>>> = None;
@@ -3729,31 +3927,11 @@ impl BackendController {
             if launch.should_stream_tts {
                 let (rtf_tx, rtf_rx) = tokio::sync::oneshot::channel::<Option<f32>>();
                 synth_rtf_rx = Some(rtf_rx);
-                let (stx, mut srx) = mpsc::channel::<String>(24);
-                let (std_tx, std_rx) = std::sync::mpsc::channel::<String>();
-                let fwd_cancel = task_cancel.clone();
-                tokio::spawn(async move {
-                    while let Some(sentence) = tokio::select! {
-                        _ = fwd_cancel.cancelled() => None,
-                        msg = srx.recv() => msg,
-                    } {
-                        if std_tx.send(sentence).is_err() {
-                            break;
-                        }
-                    }
-                    drop(std_tx);
-                });
 
-                let (pcm_tx, pcm_rx) = mpsc::channel(8);
-                let tts_cancel = task_cancel.clone();
-                let tts_audio = audio.clone();
-                let tts_lang = launch.lang;
-                let tts_speed = launch.speed;
-                let tts_tid = launch.turn_id;
-
-                // Queue verified DB-direct couplet immediately for minimum time-to-first-audio
-                // while Qwen3.5-2B connects and streams the explanation right after it.
-                if let Some(primary) = verified_kurals.first() {
+                // Prepare governed DB-direct couplet plan and independent couplet cache key.
+                let direct_couplet_plan: Option<(u64, Vec<String>)> = if let Some(primary) =
+                    verified_kurals.first()
+                {
                     let (direct_speech, dedup_prefix) =
                         verified_direct_couplet_speech(primary, launch.lang);
                     if !direct_speech.trim().is_empty() {
@@ -3761,82 +3939,350 @@ impl BackendController {
                         let (chunks, adj, stats) = SentenceGovernor::new(gov_cfg.clone())
                             .govern_spoken_response(&direct_speech, launch.lang, launch.age, None);
                         let g_ms = g_t0.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
-                        for chunk in &chunks {
-                            let _ = stx.send(chunk.clone()).await;
-                        }
-                        if !chunks.is_empty()
-                            && let Ok(mut acc) = gov_accum.lock()
-                        {
-                            acc.spoken_prefix = dedup_prefix;
-                            for c in &chunks {
-                                acc.spoken_prefix.push('\n');
-                                acc.spoken_prefix.push_str(c);
+                        if !chunks.is_empty() {
+                            if let Ok(mut acc) = gov_accum.lock() {
+                                acc.spoken_prefix = dedup_prefix;
+                                for c in &chunks {
+                                    acc.spoken_prefix.push('\n');
+                                    acc.spoken_prefix.push_str(c);
+                                }
+                                merge_governor_stats(&mut acc.stats, &stats);
+                                merge_unique_strings(&mut acc.adjustments, adj);
+                                acc.governor_ms = acc.governor_ms.saturating_add(g_ms);
                             }
-                            merge_governor_stats(&mut acc.stats, &stats);
-                            merge_unique_strings(&mut acc.adjustments, adj);
-                            acc.governor_ms = acc.governor_ms.saturating_add(g_ms);
-                            acc.first_audio_ms =
-                                Some(turn_started.elapsed().as_millis().min(u128::from(u32::MAX))
-                                    as u32);
+                            let couplet_key = direct_couplet_cache_key(
+                                primary.kural.number,
+                                &chunks.join("\n"),
+                                speed_pct,
+                                launch.lang,
+                                tts_model_fingerprint,
+                            );
+                            Some((couplet_key, chunks))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let (raw_tx, mut raw_rx) = mpsc::channel::<String>(32);
+                llm_sent_tx = Some(raw_tx);
+
+                let tts_cancel = task_cancel.clone();
+                let tts_audio = audio.clone();
+                let tts_lang = launch.lang;
+                let tts_age = launch.age;
+                let tts_speed = launch.speed;
+                let tts_tid = launch.turn_id;
+                let tts_gov_cfg = gov_cfg.clone();
+                let tts_gov_acc = Arc::clone(&gov_accum);
+                let tts_cache_hit_flag = Arc::clone(&full_turn_cache_hit);
+                let mut rtf_tx = Some(rtf_tx);
+
+                tts_join = Some(tokio::spawn(async move {
+                    // 1. Fast path: full dialogue turn cached in TtsPcmCache (~0 CPU).
+                    let cache_probe_ms =
+                        turn_started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+                    match tts_audio.play_cached_tts_by_key(cache_key, tts_speed).await {
+                        Ok(true) => {
+                            tts_cache_hit_flag.store(true, Ordering::Release);
+                            if let Ok(mut acc) = tts_gov_acc.lock()
+                                && acc.first_audio_ms.is_none()
+                            {
+                                acc.first_audio_ms = Some(cache_probe_ms);
+                            }
+                            if let Some(tid) = tts_tid {
+                                if !has_user_audio {
+                                    let _ = tts_audio
+                                        .record_voice_turn_user(tid, Arc::from([0.0_f32]))
+                                        .await;
+                                }
+                                let _ = tts_audio
+                                    .attach_cached_tts_to_voice_turn(tid, cache_key)
+                                    .await;
+                            }
+                            if let Some(tx) = rtf_tx.take() {
+                                let _ = tx.send(Some(0.0));
+                            }
+                            // Drain LLM sentence channel so stream_answer does not abort with Cancelled.
+                            let drain_cancel = tts_cancel.clone();
+                            tokio::spawn(async move {
+                                while tokio::select! {
+                                    _ = drain_cancel.cancelled() => None,
+                                    msg = raw_rx.recv() => msg,
+                                }
+                                .is_some()
+                                {}
+                            });
+                            return StreamedTtsResult {
+                                caps: None,
+                                has_saved_audio: true,
+                                ok: true,
+                                error_msg: None,
+                                tts_rtf: Some(0.0),
+                            };
+                        }
+                        Err(AudioError::Cancelled) => {
+                            return StreamedTtsResult {
+                                caps: None,
+                                has_saved_audio: false,
+                                ok: false,
+                                error_msg: None,
+                                tts_rtf: None,
+                            };
+                        }
+                        Ok(false) | Err(_) => {}
+                    }
+
+                    // 2. If DB-direct couplet is already cached, play it now (~0 CPU) while LLM
+                    //    prefills uncontested on Pi 4B.
+                    let mut couplet_cache_hit = false;
+                    if let Some((couplet_key, _)) = direct_couplet_plan.as_ref() {
+                        let cp_probe_ms =
+                            turn_started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+                        match tts_audio
+                            .play_cached_tts_by_key(*couplet_key, tts_speed)
+                            .await
+                        {
+                            Ok(true) => {
+                                couplet_cache_hit = true;
+                                if let Ok(mut acc) = tts_gov_acc.lock()
+                                    && acc.first_audio_ms.is_none()
+                                {
+                                    acc.first_audio_ms = Some(cp_probe_ms);
+                                }
+                            }
+                            Err(AudioError::Cancelled) => {
+                                return StreamedTtsResult {
+                                    caps: None,
+                                    has_saved_audio: false,
+                                    ok: false,
+                                    error_msg: None,
+                                    tts_rtf: None,
+                                };
+                            }
+                            Ok(false) | Err(_) => {}
                         }
                     }
-                }
 
-                let (raw_tx, mut raw_rx) = mpsc::channel::<String>(16);
-                llm_sent_tx = Some(raw_tx);
-                let gov_fwd_cancel = task_cancel.clone();
-                let gov_fwd_cfg = gov_cfg.clone();
-                let gov_fwd_acc = Arc::clone(&gov_accum);
-                let gov_fwd_lang = launch.lang;
-                let gov_fwd_age = launch.age;
-                tokio::spawn(async move {
-                    let governor = SentenceGovernor::new(gov_fwd_cfg);
-                    while let Some(raw_chunk) = tokio::select! {
-                        _ = gov_fwd_cancel.cancelled() => None,
+                    // 3. Non-starving Q3 barrier: do NOT start TTS synthesis until LLM finishes
+                    //    prefill and emits Sentence 1 (or closes cleanly on error/empty).
+                    let first_raw = tokio::select! {
+                        _ = tts_cancel.cancelled() => None,
                         msg = raw_rx.recv() => msg,
-                    } {
-                        let g_t0 = Instant::now();
-                        let prefix_snap = gov_fwd_acc
-                            .lock()
-                            .ok()
-                            .map(|g| g.spoken_prefix.clone())
-                            .unwrap_or_default();
-                        let prefix_opt = (!prefix_snap.is_empty()).then_some(prefix_snap.as_str());
-                        let (chunks, adj, stats) = governor.govern_spoken_response(
-                            &raw_chunk,
-                            gov_fwd_lang,
-                            gov_fwd_age,
-                            prefix_opt,
+                    };
+                    let Some(first_raw) = first_raw else {
+                        if let Some(tx) = rtf_tx.take() {
+                            let _ = tx.send(None);
+                        }
+                        return StreamedTtsResult {
+                            caps: None,
+                            has_saved_audio: couplet_cache_hit,
+                            ok: !tts_cancel.is_cancelled() && couplet_cache_hit,
+                            error_msg: None,
+                            tts_rtf: None,
+                        };
+                    };
+
+                    // 4. Synthesize and independently cache uncached DB-direct couplet now that
+                    //    LLM prefill has completed.
+                    let mut last_caps: Option<SpeechCapabilities> = None;
+                    let mut couplet_pcm: Option<(Vec<i16>, u32)> = None;
+                    if !couplet_cache_hit
+                        && let Some((couplet_key, couplet_chunks)) = direct_couplet_plan
+                    {
+                        let (cp_pcm_tx, cp_pcm_rx) = mpsc::channel(8);
+                        let cp_synth = ai_worker.speak_collecting(
+                            couplet_chunks,
+                            tts_lang,
+                            tts_speed,
+                            tts_cancel.clone(),
+                            cp_pcm_tx,
                         );
-                        let g_ms = g_t0.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
-                        if let Ok(mut acc) = gov_fwd_acc.lock() {
-                            merge_governor_stats(&mut acc.stats, &stats);
-                            merge_unique_strings(&mut acc.adjustments, adj);
-                            acc.governor_ms = acc.governor_ms.saturating_add(g_ms);
-                            for c in &chunks {
-                                if !acc.spoken_prefix.is_empty() {
-                                    acc.spoken_prefix.push('\n');
+                        let cp_play = tts_audio.play_pcm_stream(cp_pcm_rx, None);
+                        let (cp_synth_res, cp_play_res) = tokio::join!(cp_synth, cp_play);
+                        match (cp_play_res, cp_synth_res) {
+                            (Ok(()), Ok((caps, maybe_cp_pcm))) => {
+                                last_caps = Some(caps);
+                                if !tts_cancel.is_cancelled()
+                                    && let Some((pcm, sr)) = maybe_cp_pcm
+                                    && !pcm.is_empty()
+                                {
+                                    let arc_pcm: Arc<[i16]> = Arc::from(pcm.clone());
+                                    let _ = tts_audio
+                                        .commit_completed_tts_with_speed(
+                                            couplet_key,
+                                            arc_pcm,
+                                            sr,
+                                            tts_speed,
+                                        )
+                                        .await;
+                                    couplet_pcm = Some((pcm, sr));
                                 }
-                                acc.spoken_prefix.push_str(c);
+                                if let Ok(mut acc) = tts_gov_acc.lock()
+                                    && acc.first_audio_ms.is_none()
+                                {
+                                    acc.first_audio_ms = Some(
+                                        turn_started.elapsed().as_millis().min(u128::from(u32::MAX))
+                                            as u32,
+                                    );
+                                }
                             }
-                            if !chunks.is_empty() && acc.first_audio_ms.is_none() {
-                                acc.first_audio_ms = Some(
-                                    turn_started.elapsed().as_millis().min(u128::from(u32::MAX))
-                                        as u32,
-                                );
+                            (Err(AudioError::Cancelled), _) | (_, Err(AiError::Cancelled)) => {
+                                return StreamedTtsResult {
+                                    caps: None,
+                                    has_saved_audio: false,
+                                    ok: false,
+                                    error_msg: None,
+                                    tts_rtf: None,
+                                };
+                            }
+                            (Err(e), _) => {
+                                let drain_cancel = tts_cancel.clone();
+                                tokio::spawn(async move {
+                                    while tokio::select! {
+                                        _ = drain_cancel.cancelled() => None,
+                                        msg = raw_rx.recv() => msg,
+                                    }
+                                    .is_some()
+                                    {}
+                                });
+                                return StreamedTtsResult {
+                                    caps: None,
+                                    has_saved_audio: false,
+                                    ok: false,
+                                    error_msg: Some(BilingualMsg {
+                                        ta: "ஒலி இயக்கத்தில் பிழை ஏற்பட்டது.".to_string(),
+                                        en: format!("Audio playback error: {e}"),
+                                    }),
+                                    tts_rtf: None,
+                                };
+                            }
+                            (Ok(()), Err(AiError::Timeout { timeout_ms, .. })) => {
+                                let drain_cancel = tts_cancel.clone();
+                                tokio::spawn(async move {
+                                    while tokio::select! {
+                                        _ = drain_cancel.cancelled() => None,
+                                        msg = raw_rx.recv() => msg,
+                                    }
+                                    .is_some()
+                                    {}
+                                });
+                                return StreamedTtsResult {
+                                    caps: None,
+                                    has_saved_audio: false,
+                                    ok: false,
+                                    error_msg: Some(tts_timeout_msg(timeout_ms)),
+                                    tts_rtf: None,
+                                };
+                            }
+                            (Ok(()), Err(e)) => {
+                                let drain_cancel = tts_cancel.clone();
+                                tokio::spawn(async move {
+                                    while tokio::select! {
+                                        _ = drain_cancel.cancelled() => None,
+                                        msg = raw_rx.recv() => msg,
+                                    }
+                                    .is_some()
+                                    {}
+                                });
+                                return StreamedTtsResult {
+                                    caps: None,
+                                    has_saved_audio: false,
+                                    ok: false,
+                                    error_msg: Some(BilingualMsg {
+                                        ta: "ஒலி இயக்கத்தில் பிழை ஏற்பட்டது.".to_string(),
+                                        en: format!("Audio playback error: {e}"),
+                                    }),
+                                    tts_rtf: None,
+                                };
                             }
                         }
-                        for chunk in chunks {
-                            if stx.send(chunk).await.is_err() {
+                    }
+
+                    // 5. Stream governed explanation sentences via 1-ahead lookahead TTS worker.
+                    let (stx, mut srx) = mpsc::channel::<String>(24);
+                    let (std_tx, std_rx) = std::sync::mpsc::channel::<String>();
+                    let fwd_cancel = tts_cancel.clone();
+                    tokio::spawn(async move {
+                        while let Some(sentence) = tokio::select! {
+                            _ = fwd_cancel.cancelled() => None,
+                            msg = srx.recv() => msg,
+                        } {
+                            if std_tx.send(sentence).is_err() {
                                 break;
                             }
                         }
-                    }
-                    drop(stx);
-                });
+                        drop(std_tx);
+                    });
 
-                let mut rtf_tx = Some(rtf_tx);
-                tts_join = Some(tokio::spawn(async move {
+                    let gov_fwd_cancel = tts_cancel.clone();
+                    tokio::spawn(async move {
+                        let governor = SentenceGovernor::new(tts_gov_cfg);
+                        let mut pending_first = Some(first_raw);
+                        loop {
+                            let raw_chunk = match pending_first.take() {
+                                Some(c) => c,
+                                None => match tokio::select! {
+                                    _ = gov_fwd_cancel.cancelled() => None,
+                                    msg = raw_rx.recv() => msg,
+                                } {
+                                    Some(c) => c,
+                                    None => break,
+                                },
+                            };
+                            let g_t0 = Instant::now();
+                            let prefix_snap = tts_gov_acc
+                                .lock()
+                                .ok()
+                                .map(|g| g.spoken_prefix.clone())
+                                .unwrap_or_default();
+                            let prefix_opt =
+                                (!prefix_snap.is_empty()).then_some(prefix_snap.as_str());
+                            let (chunks, adj, stats) = governor
+                                .govern_spoken_response(&raw_chunk, tts_lang, tts_age, prefix_opt);
+                            let g_ms = g_t0.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+                            if let Ok(mut acc) = tts_gov_acc.lock() {
+                                merge_governor_stats(&mut acc.stats, &stats);
+                                merge_unique_strings(&mut acc.adjustments, adj);
+                                acc.governor_ms = acc.governor_ms.saturating_add(g_ms);
+                                for c in &chunks {
+                                    if !acc.spoken_prefix.is_empty() {
+                                        acc.spoken_prefix.push('\n');
+                                    }
+                                    acc.spoken_prefix.push_str(c);
+                                }
+                                if !chunks.is_empty() && acc.first_audio_ms.is_none() {
+                                    acc.first_audio_ms = Some(
+                                        turn_started.elapsed().as_millis().min(u128::from(u32::MAX))
+                                            as u32,
+                                    );
+                                }
+                            }
+                            let mut send_closed = false;
+                            for chunk in chunks {
+                                if stx.send(chunk).await.is_err() {
+                                    send_closed = true;
+                                    break;
+                                }
+                            }
+                            if send_closed {
+                                while tokio::select! {
+                                    _ = gov_fwd_cancel.cancelled() => None,
+                                    msg = raw_rx.recv() => msg,
+                                }
+                                .is_some()
+                                {}
+                                break;
+                            }
+                        }
+                        drop(stx);
+                    });
+
+                    let (pcm_tx, pcm_rx) = mpsc::channel(8);
                     let s_t0 = Instant::now();
                     let synth_fut = async {
                         let res = ai_worker
@@ -3863,21 +4309,32 @@ impl BackendController {
 
                     match (play_res, synth_res) {
                         (Ok(()), Ok((caps, maybe_pcm))) => {
-                            let mut saved_audio = false;
+                            last_caps = Some(caps);
+                            let mut saved_audio = couplet_cache_hit;
                             if !tts_cancel.is_cancelled()
-                                && let Some((pcm, sr)) = maybe_pcm
-                                && !pcm.is_empty()
+                                && let Some((expl_pcm, expl_sr)) = maybe_pcm
+                                && !expl_pcm.is_empty()
                             {
-                                let arc_pcm: Arc<[i16]> = Arc::from(pcm);
-                                if tts_audio
-                                    .commit_completed_tts_with_speed(
-                                        cache_key,
-                                        arc_pcm.clone(),
-                                        sr,
-                                        tts_speed,
-                                    )
-                                    .await
-                                    .is_ok()
+                                let (full_turn_opt, turn_arc) = match couplet_pcm {
+                                    Some((mut cp_pcm, cp_sr)) if cp_sr == expl_sr => {
+                                        cp_pcm.extend_from_slice(&expl_pcm);
+                                        let arc: Arc<[i16]> = Arc::from(cp_pcm);
+                                        (Some((arc.clone(), expl_sr)), arc)
+                                    }
+                                    Some(_) => (None, Arc::from(expl_pcm)),
+                                    None if couplet_cache_hit => (None, Arc::from(expl_pcm)),
+                                    None => {
+                                        let arc: Arc<[i16]> = Arc::from(expl_pcm);
+                                        (Some((arc.clone(), expl_sr)), arc)
+                                    }
+                                };
+                                if let Some((full_arc, full_sr)) = full_turn_opt
+                                    && tts_audio
+                                        .commit_completed_tts_with_speed(
+                                            cache_key, full_arc, full_sr, tts_speed,
+                                        )
+                                        .await
+                                        .is_ok()
                                 {
                                     saved_audio = true;
                                 }
@@ -3889,14 +4346,14 @@ impl BackendController {
                                     }
                                     let _ = tts_audio
                                         .attach_voice_turn_ai_with_speed(
-                                            tid, arc_pcm, sr, tts_speed,
+                                            tid, turn_arc, expl_sr, tts_speed,
                                         )
                                         .await;
                                     saved_audio = true;
                                 }
                             }
                             StreamedTtsResult {
-                                caps: Some(caps),
+                                caps: last_caps,
                                 has_saved_audio: saved_audio,
                                 ok: true,
                                 error_msg: None,
@@ -3905,16 +4362,16 @@ impl BackendController {
                         }
                         (Err(AudioError::Cancelled), _) | (_, Err(AiError::Cancelled)) => {
                             StreamedTtsResult {
-                                caps: None,
-                                has_saved_audio: false,
+                                caps: last_caps,
+                                has_saved_audio: couplet_cache_hit,
                                 ok: false,
                                 error_msg: None,
                                 tts_rtf: None,
                             }
                         }
                         (Err(e), _) => StreamedTtsResult {
-                            caps: None,
-                            has_saved_audio: false,
+                            caps: last_caps,
+                            has_saved_audio: couplet_cache_hit,
                             ok: false,
                             error_msg: Some(BilingualMsg {
                                 ta: "ஒலி இயக்கத்தில் பிழை ஏற்பட்டது.".to_string(),
@@ -3923,15 +4380,15 @@ impl BackendController {
                             tts_rtf: None,
                         },
                         (Ok(()), Err(AiError::Timeout { timeout_ms, .. })) => StreamedTtsResult {
-                            caps: None,
-                            has_saved_audio: false,
+                            caps: last_caps,
+                            has_saved_audio: couplet_cache_hit,
                             ok: false,
                             error_msg: Some(tts_timeout_msg(timeout_ms)),
                             tts_rtf: None,
                         },
                         (Ok(()), Err(e)) => StreamedTtsResult {
-                            caps: None,
-                            has_saved_audio: false,
+                            caps: last_caps,
+                            has_saved_audio: couplet_cache_hit,
                             ok: false,
                             error_msg: Some(BilingualMsg {
                                 ta: "ஒலி இயக்கத்தில் பிழை ஏற்பட்டது.".to_string(),
@@ -4094,40 +4551,45 @@ impl BackendController {
                         return;
                     }
                     Err(err) => {
+                        let err_code = categorize_llm_error(&err);
+                        let err_s = format!("{err_code}: {err}");
                         tracing::warn!(
                             error = %err,
+                            error_code = %err_code,
+                            db_hit = retrieval.db_hit,
                             query = %launch.query.trim(),
                             ?effective_seed_kural,
                             db_hits = ?cited_nums,
                             "Local LLM inference failed"
                         );
-                        task_cancel.cancel();
-                        audio.stop_playback_nowait();
-                        if let Some(j) = tts_join {
-                            j.abort();
+                        if !full_turn_cache_hit.load(Ordering::Acquire) {
+                            task_cancel.cancel();
+                            audio.stop_playback_nowait();
+                            if let Some(j) = tts_join {
+                                j.abort();
+                            }
+                            if launch.should_stream_tts {
+                                let _ = internal_tx
+                                    .send(InternalMsg::TtsFinished {
+                                        tts_epoch,
+                                        nav_epoch,
+                                        target: kural_core::SpeakTarget::AiAnswer,
+                                        kural_number,
+                                        voice_turn_id: launch.turn_id,
+                                        has_saved_audio: false,
+                                        voice_loop_rearm: false,
+                                        ok: false,
+                                        error_msg: None,
+                                    })
+                                    .await;
+                            }
+                            tts_join = None;
                         }
-                        if launch.should_stream_tts {
-                            let _ = internal_tx
-                                .send(InternalMsg::TtsFinished {
-                                    tts_epoch,
-                                    nav_epoch,
-                                    target: kural_core::SpeakTarget::AiAnswer,
-                                    kural_number,
-                                    voice_turn_id: launch.turn_id,
-                                    has_saved_audio: false,
-                                    voice_loop_rearm: false,
-                                    ok: false,
-                                    error_msg: None,
-                                })
-                                .await;
-                        }
-                        tts_join = None;
                         let total_ms =
                             turn_started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
-                        let err_s = err.to_string();
                         if !verified_kurals.is_empty() {
                             let fallback_ans =
-                                build_verified_db_fallback_answer(&verified_kurals, total_ms);
+                                build_verified_db_fallback_answer(&verified_kurals, &err, total_ms);
                             let chars = fallback_ans.answer_en.chars().count();
                             let rec = TraceSpanRecord {
                                 age_group: launch.age,
@@ -4168,7 +4630,7 @@ impl BackendController {
                             };
                             (
                                 Ok(fallback_ans),
-                                false,
+                                full_turn_cache_hit.load(Ordering::Acquire),
                                 format!("db_fallback_after_err: {err_s}"),
                                 chars,
                                 Some(rec),
@@ -4208,8 +4670,8 @@ impl BackendController {
                                 degraded_mode: true,
                             };
                             (
-                                Err(local_llm_unavailable_msg(&err)),
-                                false,
+                                Err(local_llm_unavailable_msg(&err, !retrieval.db_hit)),
+                                full_turn_cache_hit.load(Ordering::Acquire),
                                 format!("error: {err_s}"),
                                 0,
                                 Some(rec),
@@ -5806,7 +6268,12 @@ mod tests {
         let pool = default_pool_or_fallback(&corpus, AppScreen::Start, 1).expect("pool");
         let (ai_worker, speech_caps) =
             AiWorkerHandle::spawn(&cfg.paths.models_dir, prefs.lang, &cfg.ai).expect("ai worker");
-        let audio = AudioHandle::spawn(&cfg.audio, None, cfg.ai.tts_cache_max_bytes);
+        let audio = AudioHandle::spawn_with_cache_limits(
+            &cfg.audio,
+            None,
+            cfg.ai.tts_cache_max_entries,
+            cfg.ai.tts_cache_max_bytes,
+        );
         let age_classifier = Arc::new(AgeClassifier::new(cfg.age_ai.clone()));
         let llm_client = LocalLlmClient::new(cfg.ai.clone());
         let requested_scholar = Scholar::MuVa;
@@ -7377,7 +7844,10 @@ mod tests {
         };
         assert!(!message_ta.trim().is_empty());
         assert!(
-            message_en.contains("unavailable") || message_en.contains("starting"),
+            message_en.contains("No matching Kural found")
+                && (message_en.contains("connect_unreachable")
+                    || message_en.contains("connect_refused")
+                    || message_en.contains("unreachable")),
             "unexpected offline error toast: {message_en}"
         );
 
@@ -8235,11 +8705,36 @@ mod tests {
         assert!(saw_startup);
         handle.shutdown();
 
+        let err_samples = [
+            AiError::Inference("startup_loading: http_503: HTTP 503 loading model".to_string()),
+            AiError::Inference("http_503: local LLM returned HTTP 503".to_string()),
+            AiError::Inference("empty_after_strip: local LLM returned empty response".to_string()),
+            AiError::Inference("connect_refused: Connection refused".to_string()),
+            AiError::Inference("unexpected TCP error".to_string()),
+            AiError::Timeout {
+                operation: "llm_ttft",
+                timeout_ms: 30_000,
+            },
+            AiError::Timeout {
+                operation: "llm_stream",
+                timeout_ms: 75_000,
+            },
+        ];
+        for err in &err_samples {
+            for miss in [false, true] {
+                let msg = local_llm_unavailable_msg(err, miss);
+                assert!(!has_latin(&msg.ta), "ta leaked Latin: {}", msg.ta);
+                assert!(!has_tamil(&msg.en), "en leaked Tamil: {}", msg.en);
+                if miss {
+                    assert!(
+                        msg.en.contains("No matching Kural found"),
+                        "expected retrieval miss label, got: {}",
+                        msg.en
+                    );
+                }
+            }
+        }
         for msg in [
-            local_llm_unavailable_msg(&AiError::Inference("HTTP 503 loading".to_string())),
-            local_llm_unavailable_msg(&AiError::Inference("empty response".to_string())),
-            local_llm_unavailable_msg(&AiError::Inference("Connection refused".to_string())),
-            local_llm_unavailable_msg(&AiError::Inference("unexpected TCP error".to_string())),
             ai_inference_timeout_msg(5000),
             stt_timeout_msg(8000),
             tts_timeout_msg(15000),
@@ -8254,7 +8749,16 @@ mod tests {
         )
         .expect("open db");
         let k1 = corpus.get_kural_full(1).expect("kural 1");
-        let fb = build_verified_db_fallback_answer(&[k1], 25);
+        let ttft_err = AiError::Timeout {
+            operation: "llm_ttft",
+            timeout_ms: 30_000,
+        };
+        let fb = build_verified_db_fallback_answer(std::slice::from_ref(&k1), &ttft_err, 25);
+        assert!(
+            fb.answer_en.contains("ttft_timeout_ms=30000"),
+            "fallback must surface categorized reason, got: {}",
+            fb.answer_en
+        );
         assert!(
             !has_latin(&fb.answer_ta),
             "fb.ta leaked Latin: {}",
@@ -8265,5 +8769,66 @@ mod tests {
             "fb.en leaked Tamil: {}",
             fb.answer_en
         );
+    }
+
+    #[test]
+    fn compact_grounding_kids_love_rescue_and_couplet_cache_key() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = test_config(&tmp);
+        let corpus = KuralDb::open_with_models_dir(&cfg.paths.kural_db, &cfg.paths.models_dir)
+            .expect("open db");
+        let k1 = corpus.get_kural_full(1).expect("kural 1");
+        let mut k1_verbose = k1.clone();
+        k1_verbose.kural.translation_en = "Short official translation.".to_string();
+        k1_verbose.kural.explanation_en =
+            "Very verbose redundant explanation that bloats Pi prefill tokens.".to_string();
+        let ctx = build_grounded_kural_context(&k1_verbose);
+        assert_eq!(ctx.meaning_en, "Short official translation.");
+
+        // retrieve_and_rerank_kurals truncates to 1 primary Kural and rescues Kids love queries
+        // to Adhikaram 8 (Aram #71..#80), never leaking Inbam (>1080).
+        for q in ["love", "tell me about love", "அன்பு பற்றி குறள் சொல்"]
+        {
+            let outcome = retrieve_and_rerank_kurals(
+                &corpus,
+                None,
+                None,
+                q,
+                AgeGroup::Kids,
+                None,
+                None,
+                false,
+                &k1,
+                cfg.ai.min_vec_candidate_cosine,
+                cfg.ai.oos_min_rrf_score,
+                cfg.ai.reranker_top_k,
+                cfg.ai.reranker_blend_alpha,
+            );
+            assert!(
+                outcome.verified_kurals.len() <= 1,
+                "expected at most 1 grounded kural for {q:?}, got {}",
+                outcome.verified_kurals.len()
+            );
+            assert!(
+                !outcome.verified_kurals.is_empty(),
+                "Kids retrieval for {q:?} must rescue to non-Inbam Kural"
+            );
+            let k = &outcome.verified_kurals[0].kural;
+            assert!(
+                k.division_id != 3 && k.number <= 1080,
+                "Kids retrieval for {q:?} leaked Inbam Kural #{} (div {})",
+                k.number,
+                k.division_id
+            );
+        }
+
+        // Independent DB-direct couplet cache key is deterministic and varies with speed/lang/fp.
+        let key_a = direct_couplet_cache_key(1, "அகர முதல", 100, Language::Tamil, 42);
+        let key_b = direct_couplet_cache_key(1, "அகர முதல", 100, Language::Tamil, 42);
+        let key_c = direct_couplet_cache_key(1, "அகர முதல", 110, Language::Tamil, 42);
+        let key_d = direct_couplet_cache_key(2, "அகர முதல", 100, Language::Tamil, 42);
+        assert_eq!(key_a, key_b);
+        assert_ne!(key_a, key_c);
+        assert_ne!(key_a, key_d);
     }
 }

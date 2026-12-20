@@ -752,11 +752,11 @@ impl Default for AiConfig {
             llm_server_bin: None,
             llm_auto_spawn: true,
             llm_threads,
-            llm_ctx_size: 2048,
-            llm_max_tokens: 384,
+            llm_ctx_size: 1024,
+            llm_max_tokens: 200,
             llm_temperature: 0.4,
-            llm_timeout_ms: 30_000,
-            llm_first_token_timeout_ms: 12_000,
+            llm_timeout_ms: 75_000,
+            llm_first_token_timeout_ms: 30_000,
             tts_noise_scale: 0.42,
             tts_noise_scale_w: 0.55,
             tts_length_scale: 1.08,
@@ -1117,8 +1117,11 @@ mod tests {
         assert_eq!(defaults.llm_model_name, "Qwen3.5-2B-Q4_K_M");
         assert!(defaults.llm_auto_spawn);
         assert_eq!(defaults.llm_threads, 3);
-        assert_eq!(defaults.llm_ctx_size, 2048);
-        assert_eq!(defaults.llm_max_tokens, 384);
+        assert_eq!(defaults.llm_ctx_size, 1024);
+        assert_eq!(defaults.llm_max_tokens, 200);
+        assert_eq!(defaults.llm_timeout_ms, 75_000);
+        assert_eq!(defaults.llm_first_token_timeout_ms, 30_000);
+        assert_eq!(defaults.tts_cache_max_entries, 16);
         assert!((defaults.llm_temperature - 0.4).abs() < 1e-6);
 
         let dir = TempDir::new().expect("tempdir");

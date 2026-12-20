@@ -37,6 +37,13 @@ const DEFAULT_FALLBACK_SAMPLE_RATE_HZ: u32 = 22_050;
 const BASE_ESPEAK_WPM: f32 = 165.0;
 const SEND_BACKOFF_MS: u64 = 2;
 const VITS_PEAK_CEILING: f32 = 0.8595;
+/// Avoid over-splitting short clauses at `,`, `;`, `:` so prosody stays smooth and VITS incurs fewer calls.
+const MIN_CLAUSE_SPLIT_WORDS: usize = 12;
+const MIN_CLAUSE_SPLIT_CHARS: usize = 90;
+const MIN_CLAUSE_TAIL_WORDS: usize = 4;
+const MIN_CLAUSE_TAIL_CHARS: usize = 24;
+/// Bounded 1-sentence lookahead slot so `Sentence N+1` pre-synthesizes while `Sentence N` streams.
+const TTS_LOOKAHEAD_CAPACITY: usize = 1;
 
 /// Normalize raw text into NFC-normalized, TTS-friendly prose.
 ///
@@ -958,7 +965,6 @@ struct PiperTts {
     uses_espeak: bool,
     valid_phoneme_chars: HashSet<char>,
     espeak_voice: String,
-    loaded_speed: f32,
 }
 
 impl fmt::Debug for PiperTts {
@@ -968,7 +974,6 @@ impl fmt::Debug for PiperTts {
             .field("has_lexicon", &self.has_lexicon)
             .field("uses_espeak", &self.uses_espeak)
             .field("espeak_voice", &self.espeak_voice)
-            .field("loaded_speed", &self.loaded_speed)
             .finish_non_exhaustive()
     }
 }
@@ -1055,6 +1060,7 @@ pub struct SpeechEngine {
     tts: Option<PiperTts>,
     espeak_bin: Option<PathBuf>,
     active_tts_model_fingerprint: u64,
+    tts_load_count: usize,
 }
 
 impl fmt::Debug for SpeechEngine {
@@ -1098,6 +1104,7 @@ impl SpeechEngine {
             tts: None,
             espeak_bin,
             active_tts_model_fingerprint: 0,
+            tts_load_count: 0,
         };
         engine.ensure_language(initial_lang)?;
         Ok(engine)
@@ -1141,8 +1148,9 @@ impl SpeechEngine {
             self.loaded_stt_lang = Some(lang);
         }
         if !tts_ok {
-            self.tts = load_tts_for_language(&self.models_dir, lang, &self.ai_cfg, 1.0)?;
+            self.tts = load_tts_for_language(&self.models_dir, lang, &self.ai_cfg)?;
             self.loaded_tts_lang = Some(lang);
+            self.tts_load_count = self.tts_load_count.saturating_add(1);
             if !self.tts_loaded() {
                 tracing::warn!(%lang, "Neither Piper VITS nor espeak-ng TTS is available");
             }
@@ -1151,28 +1159,31 @@ impl SpeechEngine {
         Ok(())
     }
 
-    fn ensure_tts_for_run(&mut self, lang: Language, speed: f32) -> Result<(), AiError> {
-        let needs_reload = match &self.tts {
-            Some(piper) => {
-                self.loaded_tts_lang != Some(lang) || (piper.loaded_speed - speed).abs() > 0.005
-            }
-            None => self.loaded_tts_lang != Some(lang),
-        };
-        if !needs_reload {
+    /// Ensure the TTS model for `lang` is resident without reloading on speed changes.
+    ///
+    /// Speed (`0.95` Kids / `1.00` Adult / `1.02` Youth) is applied per inference call via
+    /// [`GenerationConfig::speed`] so switching audiences incurs zero cold model reload.
+    fn ensure_tts_for_run(&mut self, lang: Language) -> Result<(), AiError> {
+        if self.loaded_tts_lang == Some(lang) {
             return Ok(());
         }
-        if self.loaded_tts_lang != Some(lang)
-            && discover_piper_files(&self.models_dir, lang).is_none()
-        {
+        if discover_piper_files(&self.models_dir, lang).is_none() {
             return Ok(());
         }
 
         self.tts = None;
         self.loaded_tts_lang = None;
-        self.tts = load_tts_for_language(&self.models_dir, lang, &self.ai_cfg, speed)?;
+        self.tts = load_tts_for_language(&self.models_dir, lang, &self.ai_cfg)?;
         self.loaded_tts_lang = Some(lang);
+        self.tts_load_count = self.tts_load_count.saturating_add(1);
         self.active_tts_model_fingerprint = self.compute_active_tts_fingerprint(lang);
         Ok(())
+    }
+
+    /// Number of times the TTS model has been loaded (useful for verifying zero speed-change reloads).
+    #[must_use]
+    pub fn tts_load_count(&self) -> usize {
+        self.tts_load_count
     }
 
     /// Return the currently configured language.
@@ -1351,103 +1362,116 @@ impl SpeechEngine {
         }
 
         let mut last_sample_rate_hz: Option<u32> = None;
-        let mut collected_sample_rate_hz: Option<u32> = None;
-        let mut collected = Vec::<i16>::new();
-        let mut first_chunk_ms: Option<u64> = None;
         let mut emitted_any_speech = false;
+        let (lookahead_tx, lookahead_rx) =
+            std::sync::mpsc::sync_channel::<PcmChunk>(TTS_LOOKAHEAD_CAPACITY);
 
-        while let Ok(sentence) = sentence_rx.recv() {
-            if cancel.is_cancelled() || pcm_tx.is_closed() {
-                return Err(AiError::Cancelled);
-            }
-            let plan = build_synthesis_plan(&[sentence.as_str()], lang);
-            if plan.is_empty() {
-                continue;
-            }
-            if emitted_any_speech {
-                let sr = last_sample_rate_hz.unwrap_or_else(|| self.active_sample_rate_hz());
-                let pause_samples =
-                    ((u64::from(sr) * u64::from(SENTENCE_PAUSE_MS)) / 1000) as usize;
-                let pause_chunk = PcmChunk {
-                    samples: vec![0_i16; pause_samples],
-                    sample_rate_hz: sr,
-                    is_final: false,
-                };
-                if !pause_chunk.samples.is_empty() {
-                    let dst_sr = *collected_sample_rate_hz.get_or_insert(sr);
-                    append_resampled_i16(&mut collected, &pause_chunk.samples, sr, dst_sr);
-                    send_chunk_cancellable(pcm_tx, pause_chunk, cancel)?;
+        let (prod_res, fwd_res) = std::thread::scope(|scope| {
+            let fwd_cancel = cancel.clone();
+            let fwd = scope.spawn(move || {
+                forward_lookahead_chunks(lookahead_rx, pcm_tx, &fwd_cancel, t0, true)
+            });
+
+            let prod_res = (|| -> Result<(), AiError> {
+                while let Ok(sentence) = sentence_rx.recv() {
+                    if cancel.is_cancelled() || pcm_tx.is_closed() {
+                        return Err(AiError::Cancelled);
+                    }
+                    let plan = build_synthesis_plan(&[sentence.as_str()], lang);
+                    if plan.is_empty() {
+                        continue;
+                    }
+                    if emitted_any_speech {
+                        let sr =
+                            last_sample_rate_hz.unwrap_or_else(|| self.active_sample_rate_hz());
+                        let pause_samples =
+                            ((u64::from(sr) * u64::from(SENTENCE_PAUSE_MS)) / 1000) as usize;
+                        if pause_samples > 0 {
+                            let pause_chunk = PcmChunk {
+                                samples: vec![0_i16; pause_samples],
+                                sample_rate_hz: sr,
+                                is_final: false,
+                            };
+                            send_lookahead_cancellable(&lookahead_tx, pause_chunk, cancel)?;
+                        }
+                    }
+
+                    for step in plan {
+                        if cancel.is_cancelled() || pcm_tx.is_closed() {
+                            return Err(AiError::Cancelled);
+                        }
+                        let chunk = match step {
+                            SynthStep::PauseMs(pause_ms) => {
+                                let sr = last_sample_rate_hz
+                                    .unwrap_or_else(|| self.active_sample_rate_hz());
+                                let zero_samples =
+                                    ((u64::from(sr) * u64::from(pause_ms)) / 1000) as usize;
+                                PcmChunk {
+                                    samples: vec![0_i16; zero_samples],
+                                    sample_rate_hz: sr,
+                                    is_final: false,
+                                }
+                            }
+                            SynthStep::Speak(runs) => {
+                                let (samples, sr) =
+                                    self.synthesize_bilingual_runs(&runs, clamped_speed)?;
+                                last_sample_rate_hz = Some(sr);
+                                if !samples.is_empty() {
+                                    emitted_any_speech = true;
+                                }
+                                PcmChunk {
+                                    samples,
+                                    sample_rate_hz: sr,
+                                    is_final: false,
+                                }
+                            }
+                        };
+                        if chunk.samples.is_empty() {
+                            continue;
+                        }
+                        send_lookahead_cancellable(&lookahead_tx, chunk, cancel)?;
+                    }
                 }
-            }
 
-            for step in plan {
                 if cancel.is_cancelled() || pcm_tx.is_closed() {
                     return Err(AiError::Cancelled);
                 }
-                let chunk = match step {
-                    SynthStep::PauseMs(pause_ms) => {
-                        let sr =
-                            last_sample_rate_hz.unwrap_or_else(|| self.active_sample_rate_hz());
-                        let zero_samples = ((u64::from(sr) * u64::from(pause_ms)) / 1000) as usize;
-                        PcmChunk {
-                            samples: vec![0_i16; zero_samples],
-                            sample_rate_hz: sr,
-                            is_final: false,
-                        }
-                    }
-                    SynthStep::Speak(runs) => {
-                        let (samples, sr) = self.synthesize_bilingual_runs(&runs, clamped_speed)?;
-                        last_sample_rate_hz = Some(sr);
-                        if !samples.is_empty() {
-                            emitted_any_speech = true;
-                        }
-                        PcmChunk {
-                            samples,
-                            sample_rate_hz: sr,
-                            is_final: false,
-                        }
-                    }
-                };
-                if chunk.samples.is_empty() {
-                    continue;
-                }
-                let copy_samples = chunk.samples.clone();
-                let chunk_sr = chunk.sample_rate_hz;
-                send_chunk_cancellable(pcm_tx, chunk, cancel)?;
-                if first_chunk_ms.is_none() {
-                    first_chunk_ms = Some(t0.elapsed().as_millis() as u64);
-                }
-                let dst_sr = *collected_sample_rate_hz.get_or_insert(chunk_sr);
-                append_resampled_i16(&mut collected, &copy_samples, chunk_sr, dst_sr);
-            }
-        }
 
-        if cancel.is_cancelled() || pcm_tx.is_closed() {
-            return Err(AiError::Cancelled);
-        }
+                if emitted_any_speech {
+                    let term_sr =
+                        last_sample_rate_hz.unwrap_or_else(|| self.active_sample_rate_hz());
+                    send_lookahead_cancellable(
+                        &lookahead_tx,
+                        PcmChunk {
+                            samples: Vec::new(),
+                            sample_rate_hz: term_sr,
+                            is_final: true,
+                        },
+                        cancel,
+                    )?;
+                }
+                Ok(())
+            })();
 
-        let term_sr = last_sample_rate_hz.unwrap_or_else(|| self.active_sample_rate_hz());
-        if emitted_any_speech {
-            send_chunk_cancellable(
-                pcm_tx,
-                PcmChunk {
-                    samples: Vec::new(),
-                    sample_rate_hz: term_sr,
-                    is_final: true,
-                },
-                cancel,
-            )?;
-        }
+            drop(lookahead_tx);
+            let fwd_res = fwd.join().unwrap_or_else(|_| {
+                Err(AiError::Inference("TTS lookahead thread panicked".into()))
+            });
+            (prod_res, fwd_res)
+        });
+
+        prod_res?;
+        let (collected_audio, first_chunk_ms) = fwd_res?;
 
         let total_ms = t0.elapsed().as_millis() as u64;
         let metrics = TtsSynthMetrics {
             first_chunk_ms: first_chunk_ms.unwrap_or(total_ms),
             total_ms,
         };
-        if collected.is_empty() || cancel.is_cancelled() {
-            return Ok((None, metrics));
+        if cancel.is_cancelled() {
+            return Err(AiError::Cancelled);
         }
-        Ok((collected_sample_rate_hz.map(|sr| (collected, sr)), metrics))
+        Ok((collected_audio, metrics))
     }
 
     fn synthesize_streaming_inner(
@@ -1491,58 +1515,64 @@ impl SpeechEngine {
         }
 
         let mut last_sample_rate_hz: Option<u32> = None;
-        let mut collected_sample_rate_hz: Option<u32> = None;
-        let mut collected = Vec::<i16>::new();
-        let mut first_chunk_ms: Option<u64> = None;
         let total_steps = plan.len();
+        let (lookahead_tx, lookahead_rx) =
+            std::sync::mpsc::sync_channel::<PcmChunk>(TTS_LOOKAHEAD_CAPACITY);
 
-        for (idx, step) in plan.into_iter().enumerate() {
-            if cancel.is_cancelled() || pcm_tx.is_closed() {
-                return Err(AiError::Cancelled);
-            }
+        let (prod_res, fwd_res) = std::thread::scope(|scope| {
+            let fwd_cancel = cancel.clone();
+            let fwd = scope.spawn(move || {
+                forward_lookahead_chunks(lookahead_rx, pcm_tx, &fwd_cancel, t0, collect)
+            });
 
-            let is_final = idx + 1 == total_steps;
-            let chunk = match step {
-                SynthStep::PauseMs(pause_ms) => {
-                    let sr = last_sample_rate_hz.unwrap_or_else(|| self.active_sample_rate_hz());
-                    let zero_samples = ((u64::from(sr) * u64::from(pause_ms)) / 1000) as usize;
-                    PcmChunk {
-                        samples: vec![0_i16; zero_samples],
-                        sample_rate_hz: sr,
-                        is_final,
+            let prod_res = (|| -> Result<(), AiError> {
+                for (idx, step) in plan.into_iter().enumerate() {
+                    if cancel.is_cancelled() || pcm_tx.is_closed() {
+                        return Err(AiError::Cancelled);
                     }
-                }
-                SynthStep::Speak(runs) => {
-                    let (samples, sr) = self.synthesize_bilingual_runs(&runs, clamped_speed)?;
-                    last_sample_rate_hz = Some(sr);
-                    PcmChunk {
-                        samples,
-                        sample_rate_hz: sr,
-                        is_final,
+
+                    let is_final = idx + 1 == total_steps;
+                    let chunk = match step {
+                        SynthStep::PauseMs(pause_ms) => {
+                            let sr =
+                                last_sample_rate_hz.unwrap_or_else(|| self.active_sample_rate_hz());
+                            let zero_samples =
+                                ((u64::from(sr) * u64::from(pause_ms)) / 1000) as usize;
+                            PcmChunk {
+                                samples: vec![0_i16; zero_samples],
+                                sample_rate_hz: sr,
+                                is_final,
+                            }
+                        }
+                        SynthStep::Speak(runs) => {
+                            let (samples, sr) =
+                                self.synthesize_bilingual_runs(&runs, clamped_speed)?;
+                            last_sample_rate_hz = Some(sr);
+                            PcmChunk {
+                                samples,
+                                sample_rate_hz: sr,
+                                is_final,
+                            }
+                        }
+                    };
+
+                    if cancel.is_cancelled() || pcm_tx.is_closed() {
+                        return Err(AiError::Cancelled);
                     }
+                    send_lookahead_cancellable(&lookahead_tx, chunk, cancel)?;
                 }
-            };
+                Ok(())
+            })();
 
-            if cancel.is_cancelled() || pcm_tx.is_closed() {
-                return Err(AiError::Cancelled);
-            }
+            drop(lookahead_tx);
+            let fwd_res = fwd.join().unwrap_or_else(|_| {
+                Err(AiError::Inference("TTS lookahead thread panicked".into()))
+            });
+            (prod_res, fwd_res)
+        });
 
-            let copy_for_cache = if collect {
-                Some((chunk.samples.clone(), chunk.sample_rate_hz))
-            } else {
-                None
-            };
-
-            send_chunk_cancellable(pcm_tx, chunk, cancel)?;
-            if first_chunk_ms.is_none() {
-                first_chunk_ms = Some(t0.elapsed().as_millis() as u64);
-            }
-
-            if let Some((samples, chunk_sr)) = copy_for_cache {
-                let dst_sr = *collected_sample_rate_hz.get_or_insert(chunk_sr);
-                append_resampled_i16(&mut collected, &samples, chunk_sr, dst_sr);
-            }
-        }
+        prod_res?;
+        let (collected_audio, first_chunk_ms) = fwd_res?;
 
         let total_ms = t0.elapsed().as_millis() as u64;
         let metrics = TtsSynthMetrics {
@@ -1557,11 +1587,11 @@ impl SpeechEngine {
             "TTS synthesis completed"
         );
 
-        if !collect || collected.is_empty() || cancel.is_cancelled() {
+        if !collect || cancel.is_cancelled() {
             return Ok((None, metrics));
         }
 
-        Ok((collected_sample_rate_hz.map(|sr| (collected, sr)), metrics))
+        Ok((collected_audio, metrics))
     }
 
     fn active_sample_rate_hz(&self) -> u32 {
@@ -1599,11 +1629,12 @@ impl SpeechEngine {
         lang: Language,
         speed: f32,
     ) -> Result<(Vec<i16>, u32), AiError> {
-        let _ = self.ensure_tts_for_run(lang, speed);
+        let _ = self.ensure_tts_for_run(lang);
 
         if self.loaded_tts_lang == Some(lang)
             && let Some(piper) = &self.tts
-            && let Some(audio) = try_synthesize_piper(piper, sentence, self.espeak_bin.as_deref())
+            && let Some(audio) =
+                try_synthesize_piper(piper, sentence, self.espeak_bin.as_deref(), speed)
         {
             return Ok(audio);
         }
@@ -1613,7 +1644,7 @@ impl SpeechEngine {
         }
 
         if let Some(piper) = &self.tts
-            && let Some(audio) = try_synthesize_piper(piper, sentence, None)
+            && let Some(audio) = try_synthesize_piper(piper, sentence, None, speed)
         {
             return Ok(audio);
         }
@@ -1845,52 +1876,63 @@ type ClauseRuns = Vec<BilingualRun>;
 type SentenceClauses = Vec<ClauseRuns>;
 type LineSentences = Vec<SentenceClauses>;
 
+fn merge_tamil_couplet_chunks(text_chunks: &[&str], lang: Language) -> Vec<String> {
+    if lang != Language::Tamil {
+        return text_chunks.iter().map(|s| s.to_string()).collect();
+    }
+    let mut merged = Vec::with_capacity(text_chunks.len());
+    let mut i = 0usize;
+    while i < text_chunks.len() {
+        if i + 1 < text_chunks.len() && is_couplet_adi_pair(text_chunks[i], text_chunks[i + 1]) {
+            let l1 = text_chunks[i]
+                .trim()
+                .trim_end_matches([',', ';', ':', '.'])
+                .trim_end();
+            let l2 = text_chunks[i + 1].trim();
+            merged.push(format!("{l1}, {l2}"));
+            i += 2;
+        } else {
+            merged.push(text_chunks[i].to_string());
+            i += 1;
+        }
+    }
+    merged
+}
+
 fn build_synthesis_plan(text_chunks: &[&str], lang: Language) -> Vec<SynthStep> {
-    // Structure: chunks -> lines -> sentences -> clauses -> bilingual runs.
-    let mut grouped_lines: Vec<(String, Vec<LineSentences>)> = Vec::new();
-    for &raw_chunk in text_chunks {
+    // Structure: chunks (with Tamil Adi 1 + Adi 2 merged into one natural pass) -> lines ->
+    // sentences -> long clauses -> bilingual runs.
+    let effective_chunks = merge_tamil_couplet_chunks(text_chunks, lang);
+    let mut grouped_lines: Vec<Vec<LineSentences>> = Vec::new();
+    for raw_chunk in &effective_chunks {
         let mut lines_in_chunk: Vec<LineSentences> = Vec::new();
         for raw_line in raw_chunk.lines() {
             let expanded_line = expand_scholar_abbreviations(raw_line, lang);
-            let sub_lines: Vec<String> = if lang == Language::Tamil {
-                if let Some((adi1, adi2)) = split_thirukkural_couplet_if_single_line(&expanded_line)
-                {
-                    vec![adi1, adi2]
-                } else {
-                    vec![expanded_line]
-                }
-            } else {
-                vec![expanded_line]
-            };
-
-            for sub_line in sub_lines {
-                let mut sentences_in_line = Vec::new();
-                for raw_sentence in split_tts_sentences(&sub_line) {
-                    let mut clauses_in_sentence = Vec::new();
-                    for raw_clause in split_tts_clauses(&raw_sentence) {
-                        let runs = normalize_bilingual_sentence(&raw_clause, lang);
-                        if !runs.is_empty() {
-                            clauses_in_sentence.push(runs);
-                        }
-                    }
-                    if !clauses_in_sentence.is_empty() {
-                        sentences_in_line.push(clauses_in_sentence);
+            let mut sentences_in_line = Vec::new();
+            for raw_sentence in split_tts_sentences(&expanded_line) {
+                let mut clauses_in_sentence = Vec::new();
+                for raw_clause in split_tts_clauses(&raw_sentence) {
+                    let runs = normalize_bilingual_sentence(&raw_clause, lang);
+                    if !runs.is_empty() {
+                        clauses_in_sentence.push(runs);
                     }
                 }
-                if !sentences_in_line.is_empty() {
-                    lines_in_chunk.push(sentences_in_line);
+                if !clauses_in_sentence.is_empty() {
+                    sentences_in_line.push(clauses_in_sentence);
                 }
+            }
+            if !sentences_in_line.is_empty() {
+                lines_in_chunk.push(sentences_in_line);
             }
         }
         if !lines_in_chunk.is_empty() {
-            grouped_lines.push((raw_chunk.trim().to_string(), lines_in_chunk));
+            grouped_lines.push(lines_in_chunk);
         }
     }
 
     let mut plan = Vec::new();
     let group_count = grouped_lines.len();
-    for group_idx in 0..group_count {
-        let lines = &grouped_lines[group_idx].1;
+    for (group_idx, lines) in grouped_lines.iter().enumerate() {
         let line_count = lines.len();
         for (line_idx, sentences) in lines.iter().enumerate() {
             let sentence_count = sentences.len();
@@ -1911,14 +1953,7 @@ fn build_synthesis_plan(text_chunks: &[&str], lang: Language) -> Vec<SynthStep> 
             }
         }
         if group_idx + 1 < group_count {
-            let pause_ms = if lang == Language::Tamil
-                && is_couplet_adi_pair(&grouped_lines[group_idx].0, &grouped_lines[group_idx + 1].0)
-            {
-                COUPLET_PAUSE_MS
-            } else {
-                SENTENCE_PAUSE_MS
-            };
-            plan.push(SynthStep::PauseMs(pause_ms));
+            plan.push(SynthStep::PauseMs(SENTENCE_PAUSE_MS));
         }
     }
     plan
@@ -1929,30 +1964,18 @@ fn contains_tamil_letter(s: &str) -> bool {
         .any(|c| ('\u{0B80}'..='\u{0BFF}').contains(&c) && !('\u{0BE6}'..='\u{0BEF}').contains(&c))
 }
 
-fn split_thirukkural_couplet_if_single_line(line: &str) -> Option<(String, String)> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| matches!(c, '?' | '!' | '।' | '॥')) {
-        return None;
-    }
-    let words: Vec<&str> = trimmed.split_whitespace().collect();
-    if words.len() != 7 || !words.iter().all(|w| contains_tamil_letter(w)) {
-        return None;
-    }
-    // Single-line 7-word Tamil couplets only trigger if there isn't a mid-line period separating
-    // separate sentences before the end.
-    if words[..6].iter().any(|w| w.ends_with('.')) {
-        return None;
-    }
-    Some((words[..4].join(" "), words[4..].join(" ")))
-}
-
 fn is_couplet_adi_pair(left: &str, right: &str) -> bool {
-    let left_words = left.split_whitespace().count();
-    let right_words = right.split_whitespace().count();
+    let left_trimmed = left.trim();
+    let right_trimmed = right.trim();
+    if left_trimmed.contains('\n') || right_trimmed.contains('\n') {
+        return false;
+    }
+    let left_words = left_trimmed.split_whitespace().count();
+    let right_words = right_trimmed.split_whitespace().count();
     left_words == 4
         && right_words == 3
-        && contains_tamil_letter(left)
-        && contains_tamil_letter(right)
+        && contains_tamil_letter(left_trimmed)
+        && contains_tamil_letter(right_trimmed)
 }
 
 fn split_tts_clauses(sentence: &str) -> Vec<String> {
@@ -1973,7 +1996,19 @@ fn split_tts_clauses(sentence: &str) -> Vec<String> {
                 i += 1;
                 continue;
             }
-            push_if_speakable(&mut out, &mut current);
+            let cur_trimmed = current.trim();
+            let cur_long_enough = cur_trimmed.split_whitespace().count() >= MIN_CLAUSE_SPLIT_WORDS
+                || cur_trimmed.chars().count() >= MIN_CLAUSE_SPLIT_CHARS;
+            let tail_str: String = chars[i + 1..].iter().collect();
+            let tail_trimmed = tail_str.trim();
+            let tail_long_enough = tail_trimmed.split_whitespace().count() >= MIN_CLAUSE_TAIL_WORDS
+                || tail_trimmed.chars().count() >= MIN_CLAUSE_TAIL_CHARS;
+            if cur_long_enough && tail_long_enough {
+                push_if_speakable(&mut out, &mut current);
+                i += 1;
+                continue;
+            }
+            current.push(ch);
             i += 1;
             continue;
         }
@@ -2014,6 +2049,67 @@ fn normalize_bilingual_sentence(raw_sentence: &str, default_lang: Language) -> V
     out
 }
 
+fn send_lookahead_cancellable(
+    lookahead_tx: &std::sync::mpsc::SyncSender<PcmChunk>,
+    mut chunk: PcmChunk,
+    cancel: &CancellationToken,
+) -> Result<(), AiError> {
+    loop {
+        if cancel.is_cancelled() {
+            return Err(AiError::Cancelled);
+        }
+        match lookahead_tx.try_send(chunk) {
+            Ok(()) => return Ok(()),
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return Err(AiError::Cancelled),
+            Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                chunk = returned;
+                std::thread::sleep(Duration::from_millis(SEND_BACKOFF_MS));
+            }
+        }
+    }
+}
+
+fn forward_lookahead_chunks(
+    lookahead_rx: std::sync::mpsc::Receiver<PcmChunk>,
+    pcm_tx: &mpsc::Sender<PcmChunk>,
+    cancel: &CancellationToken,
+    t0: Instant,
+    collect: bool,
+) -> Result<(Option<CollectedTtsAudio>, Option<u64>), AiError> {
+    let mut collected_sample_rate_hz: Option<u32> = None;
+    let mut collected = Vec::<i16>::new();
+    let mut first_chunk_ms: Option<u64> = None;
+
+    while let Ok(chunk) = lookahead_rx.recv() {
+        if cancel.is_cancelled() || pcm_tx.is_closed() {
+            return Err(AiError::Cancelled);
+        }
+        let copy_for_cache = if collect && !chunk.samples.is_empty() {
+            Some((chunk.samples.clone(), chunk.sample_rate_hz))
+        } else {
+            None
+        };
+        send_chunk_cancellable(pcm_tx, chunk, cancel)?;
+        if first_chunk_ms.is_none() {
+            first_chunk_ms = Some(t0.elapsed().as_millis() as u64);
+        }
+        if let Some((samples, chunk_sr)) = copy_for_cache {
+            let dst_sr = *collected_sample_rate_hz.get_or_insert(chunk_sr);
+            append_resampled_i16(&mut collected, &samples, chunk_sr, dst_sr);
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return Err(AiError::Cancelled);
+    }
+    let audio = if collect && !collected.is_empty() {
+        collected_sample_rate_hz.map(|sr| (collected, sr))
+    } else {
+        None
+    };
+    Ok((audio, first_chunk_ms))
+}
+
 fn send_chunk_cancellable(
     pcm_tx: &mpsc::Sender<PcmChunk>,
     mut chunk: PcmChunk,
@@ -2038,12 +2134,18 @@ fn try_synthesize_piper(
     piper: &PiperTts,
     sentence: &str,
     espeak_bin: Option<&Path>,
+    speed: f32,
 ) -> Option<(Vec<i16>, u32)> {
-    // Speed is applied via `OfflineTtsVitsModelConfig.length_scale`; keep GenerationConfig.speed = 1.0
-    // so pitch stays natural and downstream playback stays 1.0x.
+    // Apply per-utterance speed dynamically via `GenerationConfig.speed` so one loaded VITS
+    // session serves Kids (0.95), Adult (1.00), and Youth (1.02) with zero cold model reload.
+    let gen_speed = if speed.is_finite() {
+        speed.clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
     let generated = if piper.has_lexicon {
         let gen_cfg = GenerationConfig {
-            speed: 1.0,
+            speed: gen_speed,
             ..Default::default()
         };
         piper
@@ -2055,7 +2157,7 @@ fn try_synthesize_piper(
             return None;
         }
         let gen_cfg = GenerationConfig {
-            speed: 1.0,
+            speed: gen_speed,
             ..Default::default()
         };
         piper
@@ -2067,7 +2169,7 @@ fn try_synthesize_piper(
                     return None;
                 }
                 let cp_cfg = GenerationConfig {
-                    speed: 1.0,
+                    speed: gen_speed,
                     phoneme_codepoints: Some(vec![cps]),
                     ..Default::default()
                 };
@@ -2087,7 +2189,7 @@ fn try_synthesize_piper(
             return None;
         }
         let gen_cfg = GenerationConfig {
-            speed: 1.0,
+            speed: gen_speed,
             phoneme_codepoints: Some(vec![codepoints]),
             ..Default::default()
         };
@@ -2472,7 +2574,6 @@ fn load_tts_for_language(
     models_dir: &Path,
     lang: Language,
     ai_cfg: &AiConfig,
-    speed: f32,
 ) -> Result<Option<PiperTts>, AiError> {
     let Some(discovery) = discover_piper_files(models_dir, lang) else {
         tracing::warn!(
@@ -2509,13 +2610,7 @@ fn load_tts_for_language(
         .and_then(|m| m.espeak_voice.clone())
         .unwrap_or_else(|| default_espeak_voice(lang).to_string());
 
-    let clamped_speed = if speed.is_finite() {
-        speed.clamp(0.5, 2.0)
-    } else {
-        1.0
-    };
     let (noise_scale, noise_scale_w, base_length_scale) = prosody_params_from_config(lang, ai_cfg);
-    let effective_length_scale = base_length_scale / clamped_speed;
 
     let Ok(model_str) = path_to_c_safe_string(&compatible_onnx) else {
         return Ok(None);
@@ -2547,7 +2642,7 @@ fn load_tts_for_language(
                 data_dir: None,
                 noise_scale,
                 noise_scale_w,
-                length_scale: effective_length_scale,
+                length_scale: base_length_scale,
                 ..Default::default()
             },
             num_threads: ai_cfg.tts_num_threads.max(1),
@@ -2582,7 +2677,6 @@ fn load_tts_for_language(
         uses_espeak,
         valid_phoneme_chars,
         espeak_voice,
-        loaded_speed: clamped_speed,
     }))
 }
 
@@ -3590,7 +3684,7 @@ mod tests {
 
         // `load_tts_for_language` should extract tokens.txt and then gracefully return `Ok(None)`
         // when `OfflineTts::create` rejects the corrupt ONNX payload.
-        let loaded = load_tts_for_language(dir.path(), Language::Tamil, &AiConfig::default(), 1.0)
+        let loaded = load_tts_for_language(dir.path(), Language::Tamil, &AiConfig::default())
             .expect("graceful fallback");
         assert!(loaded.is_none());
 
@@ -3662,7 +3756,7 @@ mod tests {
         .expect("init with espeak");
         assert!(engine.tts_loaded());
 
-        // 1. Tamil couplet [line1_ta, line2_ta] emits speech + 220ms zero-PCM silence + speech (is_final=true).
+        // 1. Tamil couplet [line1_ta, line2_ta] synthesizes in a single smooth pass (no inter-Adi stall).
         let (tx, mut rx) = mpsc::channel(16);
         let cancel = CancellationToken::new();
         engine
@@ -3681,19 +3775,13 @@ mod tests {
             chunks.push(c);
         }
 
-        assert_eq!(chunks.len(), 3, "expected line1, 220ms silence, line2");
+        assert_eq!(
+            chunks.len(),
+            1,
+            "expected single-pass synthesis for Tamil couplet"
+        );
         assert!(!chunks[0].samples.is_empty());
-        assert!(!chunks[0].is_final);
-
-        let sr = chunks[0].sample_rate_hz;
-        let expected_silence_len = ((u64::from(sr) * u64::from(COUPLET_PAUSE_MS)) / 1000) as usize;
-        assert_eq!(chunks[1].sample_rate_hz, sr);
-        assert_eq!(chunks[1].samples.len(), expected_silence_len);
-        assert!(chunks[1].samples.iter().all(|&s| s == 0));
-        assert!(!chunks[1].is_final);
-
-        assert!(!chunks[2].samples.is_empty());
-        assert!(chunks[2].is_final);
+        assert!(chunks[0].is_final);
 
         // 2. Mid-stream cancellation when receiver drops or cancel token fires never emits is_final: true.
         let (tx2, mut rx2) = mpsc::channel(1);
@@ -3748,12 +3836,12 @@ mod tests {
         .expect("ta json");
 
         assert!(
-            load_tts_for_language(dir.path(), Language::English, &AiConfig::default(), 1.0)
+            load_tts_for_language(dir.path(), Language::English, &AiConfig::default())
                 .unwrap()
                 .is_none()
         );
         assert!(
-            load_tts_for_language(dir.path(), Language::Tamil, &AiConfig::default(), 1.0)
+            load_tts_for_language(dir.path(), Language::Tamil, &AiConfig::default())
                 .unwrap()
                 .is_none()
         );
@@ -4106,7 +4194,8 @@ mod tests {
         assert_eq!(plan[1], SynthStep::PauseMs(LINE_PAUSE_MS));
         assert_eq!(plan[3], SynthStep::PauseMs(SENTENCE_PAUSE_MS));
 
-        // 4+3 word Adi1 + Adi2 couplet chunks inject COUPLET_PAUSE_MS (220 ms), then 420 ms before explanation.
+        // 4+3 word Adi1 + Adi2 couplet chunks merge into ONE single-pass speech step, then 420 ms before explanation.
+        // Short clause punctuation ("அறம், பொருள்.") is NOT over-split into separate VITS calls.
         let couplet_plan = build_synthesis_plan(
             &[
                 "அகர முதல எழுத்தெல்லாம் ஆதி",
@@ -4115,18 +4204,26 @@ mod tests {
             ],
             Language::Tamil,
         );
-        assert_eq!(couplet_plan[1], SynthStep::PauseMs(COUPLET_PAUSE_MS));
+        assert_eq!(couplet_plan.len(), 5);
+        assert_eq!(couplet_plan[1], SynthStep::PauseMs(SENTENCE_PAUSE_MS));
         assert_eq!(couplet_plan[3], SynthStep::PauseMs(SENTENCE_PAUSE_MS));
-        assert_eq!(couplet_plan[5], SynthStep::PauseMs(CLAUSE_PAUSE_MS));
-        assert_eq!(couplet_plan[7], SynthStep::PauseMs(SENTENCE_PAUSE_MS));
 
-        // Single-line 7-word couplet automatically splits between Adi 1 (4) and Adi 2 (3).
+        // Long multi-clause prose still splits cleanly at `,` with CLAUSE_PAUSE_MS.
+        let long_prose = build_synthesis_plan(
+            &[
+                "Virtue guides our daily decisions across family and work and community throughout every single season of life, while steady patience helps us respond wisely under pressure.",
+            ],
+            Language::English,
+        );
+        assert_eq!(long_prose.len(), 3);
+        assert_eq!(long_prose[1], SynthStep::PauseMs(CLAUSE_PAUSE_MS));
+
+        // Single-line 7-word couplet remains ONE smooth inference pass (no forced 4+3 split).
         let single_line = build_synthesis_plan(
             &["அகர முதல எழுத்தெல்லாம் ஆதி பகவன் முதற்றே உலகு"],
             Language::Tamil,
         );
-        assert_eq!(single_line.len(), 3);
-        assert_eq!(single_line[1], SynthStep::PauseMs(COUPLET_PAUSE_MS));
+        assert_eq!(single_line.len(), 1);
     }
 
     #[test]
@@ -4346,5 +4443,104 @@ mod tests {
         assert!(mixed.contains("ஏஐ"));
         assert!(mixed.contains("வைஃபை"));
         assert!(mixed.contains("யூஐ"));
+    }
+
+    #[test]
+    fn speed_changes_do_not_reload_tts_model() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut engine = SpeechEngine::new(dir.path(), Language::Tamil, &AiConfig::default())
+            .expect("init engine");
+        let initial_loads = engine.tts_load_count();
+        assert_eq!(initial_loads, 1);
+
+        // Simulate Kids (0.95), Youth (1.02), and Adult (1.00) runs against the same language:
+        // `ensure_tts_for_run` must never trigger a model reload regardless of speed.
+        engine
+            .ensure_tts_for_run(Language::Tamil)
+            .expect("kids run");
+        engine
+            .ensure_tts_for_run(Language::Tamil)
+            .expect("youth run");
+        engine
+            .ensure_tts_for_run(Language::Tamil)
+            .expect("adult run");
+        assert_eq!(engine.tts_load_count(), initial_loads);
+
+        if let Some(espeak) = find_espeak_ng_binary() {
+            let mut eng_with_espeak = SpeechEngine::with_espeak_bin(
+                dir.path(),
+                Language::Tamil,
+                &AiConfig::default(),
+                Some(espeak),
+            )
+            .expect("init with espeak");
+            let loads_before = eng_with_espeak.tts_load_count();
+            for spd in [0.95_f32, 1.02, 1.00, 0.85, 1.25] {
+                let _ = eng_with_espeak
+                    .synthesize_single_run("அறம்", Language::Tamil, spd)
+                    .expect("synth across speeds");
+            }
+            assert_eq!(eng_with_espeak.tts_load_count(), loads_before);
+        }
+    }
+
+    #[test]
+    fn lookahead_buffers_next_chunk_and_cancels_cleanly() {
+        let (lookahead_tx, lookahead_rx) =
+            std::sync::mpsc::sync_channel::<PcmChunk>(TTS_LOOKAHEAD_CAPACITY);
+        let (pcm_tx, mut pcm_rx) = mpsc::channel::<PcmChunk>(1);
+        let cancel = CancellationToken::new();
+
+        // Pre-fill pcm_tx so forwarder blocks delivering chunk 0 while producer stages chunk 1.
+        pcm_tx
+            .try_send(PcmChunk {
+                samples: vec![1_i16; 4],
+                sample_rate_hz: 16_000,
+                is_final: false,
+            })
+            .expect("fill pcm_tx");
+
+        let t0 = Instant::now();
+        let fwd_cancel = cancel.clone();
+        let fwd_tx = pcm_tx.clone();
+        let fwd = std::thread::spawn(move || {
+            forward_lookahead_chunks(lookahead_rx, &fwd_tx, &fwd_cancel, t0, true)
+        });
+
+        send_lookahead_cancellable(
+            &lookahead_tx,
+            PcmChunk {
+                samples: vec![2_i16; 4],
+                sample_rate_hz: 16_000,
+                is_final: false,
+            },
+            &cancel,
+        )
+        .expect("chunk 0 sent to forwarder");
+        // Give forwarder a moment to pull chunk 0 and block on full pcm_tx.
+        std::thread::sleep(Duration::from_millis(15));
+        // Chunk 1 fits in the bounded 1-ahead slot while chunk 0 is still waiting on pcm_tx!
+        send_lookahead_cancellable(
+            &lookahead_tx,
+            PcmChunk {
+                samples: vec![3_i16; 4],
+                sample_rate_hz: 16_000,
+                is_final: true,
+            },
+            &cancel,
+        )
+        .expect("chunk 1 pre-buffered ahead of chunk 0 delivery");
+
+        // Now trigger cancellation and verify lookahead aborts cleanly without emitting is_final.
+        cancel.cancel();
+        let _ = pcm_rx.try_recv();
+        let res = fwd.join().expect("join forwarder");
+        assert!(matches!(res, Err(AiError::Cancelled)));
+        while let Ok(rem) = pcm_rx.try_recv() {
+            assert!(
+                !rem.is_final,
+                "cancelled lookahead must never emit is_final"
+            );
+        }
     }
 }

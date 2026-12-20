@@ -32,6 +32,89 @@ const OUTPUT_SOFT_LIMIT_KNEE: f32 = 0.70;
 /// Chunk size used for asynchronous output sinc resampling.
 const OUTPUT_RESAMPLER_CHUNK_FRAMES: usize = 256;
 
+/// Number of FIR taps per phase for the exact `3:1` (`16 kHz -> 48 kHz`) polyphase interpolator.
+const POLYPHASE_3X_TAPS: usize = 21;
+/// Linear-phase causal delay (`10` input samples = `30` output samples at `48 kHz`) trimmed at start.
+const POLYPHASE_3X_DELAY_OUT: usize = 30;
+/// Trailing zero-input frames pushed during flush to recover the exact `3 * total_in_frames` length.
+const POLYPHASE_3X_FLUSH_IN: usize = 10;
+
+/// 61-tap Blackman-Harris windowed-sinc low-pass filter (`fc = 7.2 kHz` @ `48 kHz`), decomposed
+/// into 3 unit-DC-gain polyphase branches (`p = 0, 1, 2`). Flat within `< 0.01 dB` across `0..4 kHz`
+/// and `< -80 dB` at `>= 10 kHz` (eliminating `16 -> 48 kHz` spectral imaging without `rubato`).
+#[allow(clippy::excessive_precision)]
+const POLYPHASE_3X_COEFFS: [[f32; POLYPHASE_3X_TAPS]; 3] = [
+    [
+        2.105016009e-21_f32,
+        1.957651693e-05_f32,
+        -2.568467233e-04_f32,
+        1.441763620e-03_f32,
+        -5.197464515e-03_f32,
+        1.384459136e-02_f32,
+        -2.920543327e-02_f32,
+        5.073057818e-02_f32,
+        -7.426238781e-02_f32,
+        9.288493442e-02_f32,
+        9.000013764e-01_f32,
+        9.288493442e-02_f32,
+        -7.426238781e-02_f32,
+        5.073057818e-02_f32,
+        -2.920543327e-02_f32,
+        1.384459136e-02_f32,
+        -5.197464515e-03_f32,
+        1.441763620e-03_f32,
+        -2.568467233e-04_f32,
+        1.957651693e-05_f32,
+        2.105016009e-21_f32,
+    ],
+    [
+        5.840982246e-06_f32,
+        -7.772533494e-05_f32,
+        2.246915534e-04_f32,
+        -1.952233469e-18_f32,
+        -2.343862667e-03_f32,
+        1.074434163e-02_f32,
+        -3.172491003e-02_f32,
+        7.506955734e-02_f32,
+        -1.627707593e-01_f32,
+        4.426934446e-01_f32,
+        7.676648085e-01_f32,
+        -1.267083200e-01_f32,
+        3.075364502e-02_f32,
+        1.826370632e-17_f32,
+        -7.362295533e-03_f32,
+        6.073451356e-03_f32,
+        -3.119432321e-03_f32,
+        1.102292689e-03_f32,
+        -2.489878775e-04_f32,
+        2.421938866e-05_f32,
+        0.000000000e+00_f32,
+    ],
+    [
+        2.421938866e-05_f32,
+        -2.489878775e-04_f32,
+        1.102292689e-03_f32,
+        -3.119432321e-03_f32,
+        6.073451356e-03_f32,
+        -7.362295533e-03_f32,
+        1.826370632e-17_f32,
+        3.075364502e-02_f32,
+        -1.267083200e-01_f32,
+        7.676648085e-01_f32,
+        4.426934446e-01_f32,
+        -1.627707593e-01_f32,
+        7.506955734e-02_f32,
+        -3.172491003e-02_f32,
+        1.074434163e-02_f32,
+        -2.343862667e-03_f32,
+        -1.952233469e-18_f32,
+        2.246915534e-04_f32,
+        -7.772533494e-05_f32,
+        5.840982246e-06_f32,
+        0.000000000e+00_f32,
+    ],
+];
+
 /// Default peak amplitude threshold for clipping detection.
 pub const DEFAULT_CLIPPING_THRESHOLD: f32 = 0.99;
 
@@ -517,13 +600,30 @@ pub fn pcm_i16_to_f32(samples: &[i16]) -> Vec<f32> {
     samples.iter().map(|&s| f32::from(s) / 32_768.0).collect()
 }
 
+/// Resampling strategy used by [`OutputPcmConditioner`].
+#[derive(Debug)]
+enum OutputResampler {
+    /// `src_rate_hz == dst_rate_hz`: zero resampling overhead.
+    Bypass,
+    /// Exact `3:1` integer upsampling (e.g. `16,000 Hz -> 48,000 Hz`) via a 61-tap
+    /// Blackman-Harris polyphase FIR filter (`21` MACs per output sample, zero heap tables).
+    Polyphase3x {
+        /// Double-buffered circular history so each phase dot product reads a contiguous slice.
+        hist: [f32; POLYPHASE_3X_TAPS * 2],
+        pos: usize,
+    },
+    /// General non-integer ratio via `rubato` BlackmanHarris2 cubic sinc (`sinc_len=64, os=128`).
+    Sinc(Async<f32>),
+}
+
 /// Stateful pure-Rust output PCM conditioner for continuous streaming or single-utterance playback.
 ///
 /// Applies in order:
 /// 1. `NaN`/`±Inf` sanitization to `0.0`,
 /// 2. 1-pole DC-blocking high-pass filter (`DC_BLOCKER_POLE = 0.995`),
-/// 3. High-quality `rubato::Async::<f32>::new_sinc` resampling from `src_rate_hz` to `dst_rate_hz`
-///    (bypassed when `src_rate_hz == dst_rate_hz`),
+/// 3. Exact `3:1` Blackman-Harris polyphase FIR upsampling (for `16 kHz -> 48 kHz`), bypassed
+///    when `src_rate_hz == dst_rate_hz`, or lightweight `rubato::Async::<f32>::new_sinc`
+///    (`sinc_len=64, oversampling=128`) for non-integer ratios such as `22.05 kHz -> 48 kHz`,
 /// 4. Smooth `tanh` knee soft-limiter capping output amplitude strictly at `0.84` (and within `±0.98`),
 /// 5. `8 ms` raised-cosine (`0.5 * (1 - cos(pi * t))`) fade-in and fade-out at utterance boundaries,
 /// 6. Clean mono-to-interleaved channel adaptation for `dst_channels`.
@@ -533,7 +633,8 @@ pub struct OutputPcmConditioner {
     dst_rate_hz: u32,
     dst_channels: usize,
     dc_blocker: DcBlocker,
-    resampler: Option<Async<f32>>,
+    resampler: OutputResampler,
+    initial_trim_delay: usize,
     pending_in: Vec<f32>,
     scratch_out: Vec<f32>,
     trim_delay_remaining: usize,
@@ -557,11 +658,20 @@ impl OutputPcmConditioner {
             ));
         }
 
-        let (resampler, trim_delay_remaining, scratch_len) = if src_rate_hz == dst_rate_hz {
-            (None, 0, 0)
+        let (resampler, initial_trim_delay, scratch_len) = if src_rate_hz == dst_rate_hz {
+            (OutputResampler::Bypass, 0, 0)
+        } else if dst_rate_hz == src_rate_hz.saturating_mul(3) {
+            (
+                OutputResampler::Polyphase3x {
+                    hist: [0.0_f32; POLYPHASE_3X_TAPS * 2],
+                    pos: 0,
+                },
+                POLYPHASE_3X_DELAY_OUT,
+                0,
+            )
         } else {
-            let params = SincInterpolationParameters::new(128, WindowFunction::BlackmanHarris2)
-                .oversampling_factor(256)
+            let params = SincInterpolationParameters::new(64, WindowFunction::BlackmanHarris2)
+                .oversampling_factor(128)
                 .interpolation(SincInterpolationType::Cubic);
             let resampler = Async::<f32>::new_sinc(
                 f64::from(dst_rate_hz) / f64::from(src_rate_hz),
@@ -581,19 +691,24 @@ impl OutputPcmConditioner {
             }
             let delay = resampler.output_delay();
             let max_out = resampler.output_frames_max();
-            (Some(resampler), delay, max_out)
+            (OutputResampler::Sinc(resampler), delay, max_out)
         };
 
         let fade_samples = ((dst_rate_hz as usize) * (OUTPUT_FADE_MS as usize)) / 1000;
+        let pending_cap = match &resampler {
+            OutputResampler::Sinc(_) => OUTPUT_RESAMPLER_CHUNK_FRAMES * 2,
+            OutputResampler::Bypass | OutputResampler::Polyphase3x { .. } => 0,
+        };
         Ok(Self {
             src_rate_hz,
             dst_rate_hz,
             dst_channels: usize::from(dst_channels),
             dc_blocker: DcBlocker::default(),
             resampler,
-            pending_in: Vec::with_capacity(OUTPUT_RESAMPLER_CHUNK_FRAMES * 2),
+            initial_trim_delay,
+            pending_in: Vec::with_capacity(pending_cap),
             scratch_out: vec![0.0_f32; scratch_len],
-            trim_delay_remaining,
+            trim_delay_remaining: initial_trim_delay,
             total_in_frames: 0,
             emitted_mono_frames: 0,
             tail_buf: VecDeque::with_capacity(fade_samples * 2 + 64),
@@ -607,6 +722,46 @@ impl OutputPcmConditioner {
         self.src_rate_hz
     }
 
+    /// Return `true` if this conditioner matches `(src_rate_hz, dst_rate_hz, dst_channels)`.
+    #[must_use]
+    pub fn matches(&self, src_rate_hz: u32, dst_rate_hz: u32, dst_channels: u16) -> bool {
+        self.src_rate_hz == src_rate_hz
+            && self.dst_rate_hz == dst_rate_hz
+            && self.dst_channels == usize::from(dst_channels)
+    }
+
+    /// Reset all filter/resampler delay lines and utterance boundary counters so this conditioner
+    /// can be reused across clips without reallocating sinc lookup tables.
+    pub fn reset(&mut self) {
+        self.dc_blocker.reset();
+        match &mut self.resampler {
+            OutputResampler::Bypass => {}
+            OutputResampler::Polyphase3x { hist, pos } => {
+                hist.fill(0.0);
+                *pos = 0;
+            }
+            OutputResampler::Sinc(r) => {
+                r.reset();
+            }
+        }
+        self.pending_in.clear();
+        self.trim_delay_remaining = self.initial_trim_delay;
+        self.total_in_frames = 0;
+        self.emitted_mono_frames = 0;
+        self.tail_buf.clear();
+    }
+
+    /// Condition a complete mono clip in place while reusing this conditioner's pre-built resampler.
+    pub fn condition_slice(&mut self, mono_samples: &[f32]) -> Result<Vec<f32>, AudioError> {
+        self.reset();
+        if mono_samples.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = self.push_mono(mono_samples)?;
+        out.extend(self.flush_and_reset()?);
+        Ok(out)
+    }
+
     /// Push a chunk of mono `f32` samples and emit ready conditioned interleaved frames.
     pub fn push_mono(&mut self, mono_samples: &[f32]) -> Result<Vec<f32>, AudioError> {
         if mono_samples.is_empty() {
@@ -614,96 +769,52 @@ impl OutputPcmConditioner {
         }
         self.total_in_frames = self.total_in_frames.saturating_add(mono_samples.len());
 
-        if self.resampler.is_none() {
-            for &sample in mono_samples {
-                let clean = sanitize_output_sample(sample);
-                let dc_blocked = self.dc_blocker.process_sample(clean);
-                self.tail_buf.push_back(soft_limit_output(dc_blocked));
-            }
-            return Ok(self.drain_ready_interleaved());
-        }
-
-        self.pending_in.reserve(mono_samples.len());
-        for &sample in mono_samples {
-            let clean = sanitize_output_sample(sample);
-            self.pending_in.push(self.dc_blocker.process_sample(clean));
-        }
-
-        let mut consumed = 0usize;
-        if let Some(resampler) = &mut self.resampler {
-            while self.pending_in.len() - consumed >= resampler.input_frames_next() {
-                let in_frames = resampler.input_frames_next();
-                let out_frames_cap = resampler.output_frames_next();
-                if out_frames_cap == 0 {
-                    break;
+        match &mut self.resampler {
+            OutputResampler::Bypass => {
+                for &sample in mono_samples {
+                    let clean = sanitize_output_sample(sample);
+                    let dc_blocked = self.dc_blocker.process_sample(clean);
+                    self.tail_buf.push_back(soft_limit_output(dc_blocked));
                 }
-                if self.scratch_out.len() < out_frames_cap {
-                    self.scratch_out.resize(out_frames_cap, 0.0);
+                Ok(self.drain_ready_interleaved())
+            }
+            OutputResampler::Polyphase3x { hist, pos } => {
+                self.tail_buf.reserve(mono_samples.len() * 3);
+                for &sample in mono_samples {
+                    let clean = sanitize_output_sample(sample);
+                    let x = self.dc_blocker.process_sample(clean);
+                    push_polyphase_3x_sample(
+                        x,
+                        hist,
+                        pos,
+                        &mut self.trim_delay_remaining,
+                        &mut self.tail_buf,
+                    );
+                }
+                Ok(self.drain_ready_interleaved())
+            }
+            OutputResampler::Sinc(resampler) => {
+                self.pending_in.reserve(mono_samples.len());
+                for &sample in mono_samples {
+                    let clean = sanitize_output_sample(sample);
+                    self.pending_in.push(self.dc_blocker.process_sample(clean));
                 }
 
-                let in_slice = &self.pending_in[consumed..consumed + in_frames];
-                let in_adapter = InterleavedSlice::new(in_slice, 1, in_frames).map_err(|err| {
-                    AudioError::StreamError(format!("output resampler input error: {err}"))
-                })?;
-                let mut out_adapter = InterleavedSlice::new_mut(
-                    &mut self.scratch_out[..out_frames_cap],
-                    1,
-                    out_frames_cap,
-                )
-                .map_err(|err| {
-                    AudioError::StreamError(format!("output resampler output error: {err}"))
-                })?;
-
-                let (frames_in, frames_out) = resampler
-                    .process_into_buffer(&in_adapter, &mut out_adapter, None)
-                    .map_err(|err| {
-                        AudioError::StreamError(format!("output resampling error: {err}"))
-                    })?;
-
-                consumed += frames_in;
-                push_trimmed_soft_limited(
-                    &self.scratch_out[..frames_out],
-                    &mut self.trim_delay_remaining,
-                    &mut self.tail_buf,
-                );
-            }
-        }
-        if consumed > 0 {
-            self.pending_in.drain(..consumed);
-        }
-
-        Ok(self.drain_ready_interleaved())
-    }
-
-    /// Flush all buffered resampler frames, apply the `10 ms` raised-cosine fade-out, and return
-    /// the remaining conditioned interleaved frames.
-    pub fn finish(mut self) -> Result<Vec<f32>, AudioError> {
-        if self.total_in_frames == 0 {
-            return Ok(Vec::new());
-        }
-
-        let expected_total_out = if self.src_rate_hz == self.dst_rate_hz {
-            self.total_in_frames
-        } else {
-            (((self.total_in_frames as f64) * f64::from(self.dst_rate_hz)
-                / f64::from(self.src_rate_hz))
-            .round() as usize)
-                .max(1)
-        };
-
-        if let Some(resampler) = &mut self.resampler {
-            if !self.pending_in.is_empty() {
-                let rem = self.pending_in.len();
-                let out_frames_cap = resampler.output_frames_next();
-                if out_frames_cap > 0 {
+                let mut consumed = 0usize;
+                while self.pending_in.len() - consumed >= resampler.input_frames_next() {
+                    let in_frames = resampler.input_frames_next();
+                    let out_frames_cap = resampler.output_frames_next();
+                    if out_frames_cap == 0 {
+                        break;
+                    }
                     if self.scratch_out.len() < out_frames_cap {
                         self.scratch_out.resize(out_frames_cap, 0.0);
                     }
+
+                    let in_slice = &self.pending_in[consumed..consumed + in_frames];
                     let in_adapter =
-                        InterleavedSlice::new(&self.pending_in, 1, rem).map_err(|err| {
-                            AudioError::StreamError(format!(
-                                "output resampler final input error: {err}"
-                            ))
+                        InterleavedSlice::new(in_slice, 1, in_frames).map_err(|err| {
+                            AudioError::StreamError(format!("output resampler input error: {err}"))
                         })?;
                     let mut out_adapter = InterleavedSlice::new_mut(
                         &mut self.scratch_out[..out_frames_cap],
@@ -711,68 +822,154 @@ impl OutputPcmConditioner {
                         out_frames_cap,
                     )
                     .map_err(|err| {
-                        AudioError::StreamError(format!(
-                            "output resampler final output error: {err}"
-                        ))
+                        AudioError::StreamError(format!("output resampler output error: {err}"))
                     })?;
-                    let indexing = Indexing {
-                        input_offset: 0,
-                        output_offset: 0,
-                        active_channels_mask: None,
-                        partial_len: Some(rem),
-                    };
-                    let (_frames_in, frames_out) = resampler
-                        .process_into_buffer(&in_adapter, &mut out_adapter, Some(&indexing))
+
+                    let (frames_in, frames_out) = resampler
+                        .process_into_buffer(&in_adapter, &mut out_adapter, None)
                         .map_err(|err| {
-                            AudioError::StreamError(format!("output resampling tail error: {err}"))
+                            AudioError::StreamError(format!("output resampling error: {err}"))
                         })?;
+
+                    consumed += frames_in;
                     push_trimmed_soft_limited(
                         &self.scratch_out[..frames_out],
                         &mut self.trim_delay_remaining,
                         &mut self.tail_buf,
                     );
                 }
-                self.pending_in.clear();
-            }
+                if consumed > 0 {
+                    self.pending_in.drain(..consumed);
+                }
 
-            let empty_in = InterleavedSlice::new(&[], 1, 0).map_err(|err| {
-                AudioError::StreamError(format!("output resampler flush input error: {err}"))
-            })?;
-            while self.emitted_mono_frames + self.tail_buf.len() < expected_total_out {
-                let out_frames_cap = resampler.output_frames_next();
-                if out_frames_cap == 0 {
-                    break;
+                Ok(self.drain_ready_interleaved())
+            }
+        }
+    }
+
+    /// Flush all buffered resampler frames, apply the `8 ms` raised-cosine fade-out, and return
+    /// the remaining conditioned interleaved frames.
+    pub fn finish(mut self) -> Result<Vec<f32>, AudioError> {
+        self.flush_and_reset()
+    }
+
+    fn flush_and_reset(&mut self) -> Result<Vec<f32>, AudioError> {
+        if self.total_in_frames == 0 {
+            self.reset();
+            return Ok(Vec::new());
+        }
+
+        let expected_total_out = if self.src_rate_hz == self.dst_rate_hz {
+            self.total_in_frames
+        } else if self.dst_rate_hz == self.src_rate_hz.saturating_mul(3) {
+            self.total_in_frames.saturating_mul(3)
+        } else {
+            (((self.total_in_frames as f64) * f64::from(self.dst_rate_hz)
+                / f64::from(self.src_rate_hz))
+            .round() as usize)
+                .max(1)
+        };
+
+        match &mut self.resampler {
+            OutputResampler::Bypass => {}
+            OutputResampler::Polyphase3x { hist, pos } => {
+                for _ in 0..POLYPHASE_3X_FLUSH_IN {
+                    push_polyphase_3x_sample(
+                        0.0,
+                        hist,
+                        pos,
+                        &mut self.trim_delay_remaining,
+                        &mut self.tail_buf,
+                    );
                 }
-                if self.scratch_out.len() < out_frames_cap {
-                    self.scratch_out.resize(out_frames_cap, 0.0);
+            }
+            OutputResampler::Sinc(resampler) => {
+                if !self.pending_in.is_empty() {
+                    let rem = self.pending_in.len();
+                    let out_frames_cap = resampler.output_frames_next();
+                    if out_frames_cap > 0 {
+                        if self.scratch_out.len() < out_frames_cap {
+                            self.scratch_out.resize(out_frames_cap, 0.0);
+                        }
+                        let in_adapter =
+                            InterleavedSlice::new(&self.pending_in, 1, rem).map_err(|err| {
+                                AudioError::StreamError(format!(
+                                    "output resampler final input error: {err}"
+                                ))
+                            })?;
+                        let mut out_adapter = InterleavedSlice::new_mut(
+                            &mut self.scratch_out[..out_frames_cap],
+                            1,
+                            out_frames_cap,
+                        )
+                        .map_err(|err| {
+                            AudioError::StreamError(format!(
+                                "output resampler final output error: {err}"
+                            ))
+                        })?;
+                        let indexing = Indexing {
+                            input_offset: 0,
+                            output_offset: 0,
+                            active_channels_mask: None,
+                            partial_len: Some(rem),
+                        };
+                        let (_frames_in, frames_out) = resampler
+                            .process_into_buffer(&in_adapter, &mut out_adapter, Some(&indexing))
+                            .map_err(|err| {
+                                AudioError::StreamError(format!(
+                                    "output resampling tail error: {err}"
+                                ))
+                            })?;
+                        push_trimmed_soft_limited(
+                            &self.scratch_out[..frames_out],
+                            &mut self.trim_delay_remaining,
+                            &mut self.tail_buf,
+                        );
+                    }
+                    self.pending_in.clear();
                 }
-                let mut out_adapter = InterleavedSlice::new_mut(
-                    &mut self.scratch_out[..out_frames_cap],
-                    1,
-                    out_frames_cap,
-                )
-                .map_err(|err| {
-                    AudioError::StreamError(format!("output resampler flush output error: {err}"))
+
+                let empty_in = InterleavedSlice::new(&[], 1, 0).map_err(|err| {
+                    AudioError::StreamError(format!("output resampler flush input error: {err}"))
                 })?;
-                let indexing = Indexing {
-                    input_offset: 0,
-                    output_offset: 0,
-                    active_channels_mask: None,
-                    partial_len: Some(0),
-                };
-                let (_frames_in, frames_out) = resampler
-                    .process_into_buffer(&empty_in, &mut out_adapter, Some(&indexing))
+                while self.emitted_mono_frames + self.tail_buf.len() < expected_total_out {
+                    let out_frames_cap = resampler.output_frames_next();
+                    if out_frames_cap == 0 {
+                        break;
+                    }
+                    if self.scratch_out.len() < out_frames_cap {
+                        self.scratch_out.resize(out_frames_cap, 0.0);
+                    }
+                    let mut out_adapter = InterleavedSlice::new_mut(
+                        &mut self.scratch_out[..out_frames_cap],
+                        1,
+                        out_frames_cap,
+                    )
                     .map_err(|err| {
-                        AudioError::StreamError(format!("output resampling flush error: {err}"))
+                        AudioError::StreamError(format!(
+                            "output resampler flush output error: {err}"
+                        ))
                     })?;
-                if frames_out == 0 {
-                    break;
+                    let indexing = Indexing {
+                        input_offset: 0,
+                        output_offset: 0,
+                        active_channels_mask: None,
+                        partial_len: Some(0),
+                    };
+                    let (_frames_in, frames_out) = resampler
+                        .process_into_buffer(&empty_in, &mut out_adapter, Some(&indexing))
+                        .map_err(|err| {
+                            AudioError::StreamError(format!("output resampling flush error: {err}"))
+                        })?;
+                    if frames_out == 0 {
+                        break;
+                    }
+                    push_trimmed_soft_limited(
+                        &self.scratch_out[..frames_out],
+                        &mut self.trim_delay_remaining,
+                        &mut self.tail_buf,
+                    );
                 }
-                push_trimmed_soft_limited(
-                    &self.scratch_out[..frames_out],
-                    &mut self.trim_delay_remaining,
-                    &mut self.tail_buf,
-                );
             }
         }
 
@@ -785,6 +982,7 @@ impl OutputPcmConditioner {
 
         let remaining = self.tail_buf.len();
         if remaining == 0 {
+            self.reset();
             return Ok(Vec::new());
         }
 
@@ -824,7 +1022,9 @@ impl OutputPcmConditioner {
             }
         }
 
-        Ok(interleave_mono_to_channels(&tail, self.dst_channels))
+        let out = interleave_mono_to_channels(&tail, self.dst_channels);
+        self.reset();
+        Ok(out)
     }
 
     fn drain_ready_interleaved(&mut self) -> Vec<f32> {
@@ -921,6 +1121,36 @@ pub fn apply_raised_cosine_fade(samples: &mut [f32], sample_rate_hz: u32, fade_m
     for (i, sample) in samples[out_start..].iter_mut().enumerate() {
         let rem = fade_frames - 1 - i;
         *sample *= raised_cosine_fade_gain(rem, fade_frames);
+    }
+}
+
+fn push_polyphase_3x_sample(
+    x: f32,
+    hist: &mut [f32; POLYPHASE_3X_TAPS * 2],
+    pos: &mut usize,
+    trim_delay_remaining: &mut usize,
+    tail_buf: &mut VecDeque<f32>,
+) {
+    let next_pos = if *pos == 0 {
+        POLYPHASE_3X_TAPS - 1
+    } else {
+        *pos - 1
+    };
+    *pos = next_pos;
+    hist[next_pos] = x;
+    hist[next_pos + POLYPHASE_3X_TAPS] = x;
+
+    let window = &hist[next_pos..next_pos + POLYPHASE_3X_TAPS];
+    for coeffs in &POLYPHASE_3X_COEFFS {
+        let mut acc = 0.0_f32;
+        for j in 0..POLYPHASE_3X_TAPS {
+            acc += coeffs[j] * window[j];
+        }
+        if *trim_delay_remaining > 0 {
+            *trim_delay_remaining -= 1;
+        } else {
+            tail_buf.push_back(soft_limit_output(acc));
+        }
     }
 }
 
@@ -1408,6 +1638,47 @@ mod tests {
         assert!(
             max_abs > 0.25,
             "mid-stream chunk boundary should sustain peak > 0.25, got max_abs={max_abs}"
+        );
+    }
+
+    #[test]
+    fn polyphase_3x_upsampler_rejects_imaging_and_reuses_cleanly() {
+        let src_rate = 16_000_u32;
+        let dst_rate = 48_000_u32;
+        let n_in = 8_000_usize; // 0.5 s @ 16 kHz
+        let tone_hz = 1_000.0_f64;
+        let input: Vec<f32> = (0..n_in)
+            .map(|i| (2.0 * PI * tone_hz * (i as f64) / f64::from(src_rate)).sin() as f32 * 0.5)
+            .collect();
+
+        let mut cond = OutputPcmConditioner::new(src_rate, dst_rate, 2).expect("3x cond");
+        assert!(cond.matches(src_rate, dst_rate, 2));
+        assert!(!cond.matches(22_050, dst_rate, 2));
+
+        let out1 = cond.condition_slice(&input).expect("first pass");
+        let out2 = cond.condition_slice(&input).expect("reused pass");
+        assert_eq!(out1.len(), n_in * 3 * 2);
+        assert_eq!(
+            out1, out2,
+            "reusing conditioner must reset state identically"
+        );
+
+        let left: Vec<f32> = out1.chunks_exact(2).map(|p| p[0]).collect();
+        let steady = &left[7_200..left.len() - 480];
+        let zc_freq = zero_crossing_frequency_hz(steady, f64::from(dst_rate));
+        assert!(
+            (zc_freq - tone_hz).abs() <= 5.0,
+            "3x polyphase frequency {zc_freq:.2} Hz outside 1000 ± 5 Hz"
+        );
+
+        let fund = dft_magnitude_at_hz(steady, f64::from(dst_rate), 1_000.0);
+        let img_15k = dft_magnitude_at_hz(steady, f64::from(dst_rate), 15_000.0).max(1e-12);
+        let img_17k = dft_magnitude_at_hz(steady, f64::from(dst_rate), 17_000.0).max(1e-12);
+        let rej_15_db = 20.0 * (fund / img_15k).log10();
+        let rej_17_db = 20.0 * (fund / img_17k).log10();
+        assert!(
+            rej_15_db >= 60.0 && rej_17_db >= 60.0,
+            "expected >= 60 dB image rejection, got 15k={rej_15_db:.1} dB, 17k={rej_17_db:.1} dB"
         );
     }
 }

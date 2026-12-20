@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 const CLAUSE_SPLIT_MIN_CHARS: usize = 60;
 const CLAUSE_SPLIT_MIN_WORDS: usize = 6;
 const TCP_PROBE_TIMEOUT_MS: u64 = 120;
-const STARTUP_HEALTH_MAX_WAIT_MS: u64 = 3_000;
+const STARTUP_HEALTH_MAX_WAIT_MS: u64 = 25_000;
 const HEALTH_POLL_INTERVAL_MS: u64 = 150;
 const STDERR_RING_CAP: usize = 32;
 
@@ -507,6 +507,15 @@ pub fn build_llama_server_command(
         &ai_cfg.llm_threads.max(1).to_string(),
         "--ctx-size",
         &ai_cfg.llm_ctx_size.to_string(),
+        "--parallel",
+        "1",
+        "--no-warmup",
+        "--poll",
+        "0",
+        "-b",
+        "256",
+        "-ub",
+        "128",
         "--reasoning",
         "off",
         "--reasoning-budget",
@@ -542,7 +551,7 @@ pub fn build_system_prompt(
         String::new()
     } else {
         let mut s = String::new();
-        for g in grounded_kurals.iter().take(2) {
+        for g in grounded_kurals.iter().take(1) {
             match lang {
                 Language::Tamil => {
                     s.push_str(&format!(
@@ -947,9 +956,19 @@ impl LocalLlmClient {
                 match res {
                     Ok(Ok(r)) => r,
                     Ok(Err(err)) => {
+                        let lower = err.to_string().to_ascii_lowercase();
+                        let category = if lower.contains("refused") {
+                            "connect_refused"
+                        } else if err.is_connect() {
+                            "connect_unreachable"
+                        } else if err.is_timeout() {
+                            "connect_timeout"
+                        } else {
+                            "request_error"
+                        };
                         return Err(AttemptFailure {
                             err: AiError::Inference(format!(
-                                "local LLM endpoint '{}' unreachable: {err}",
+                                "{category}: local LLM endpoint '{}' unreachable: {err}",
                                 self.ai_cfg.llm_endpoint
                             )),
                             retryable: err.is_connect(),
@@ -969,12 +988,28 @@ impl LocalLlmClient {
         let status = resp.status();
         if !status.is_success() {
             let status_u16 = status.as_u16();
-            let err = AiError::Inference(format!("local LLM returned HTTP {status}"));
             let is_503 = status_u16 == 503;
+            let body_snippet = tokio::time::timeout(Duration::from_millis(500), resp.text())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let body_lower = body_snippet.to_ascii_lowercase();
+            let err = if is_503 && body_lower.contains("loading") {
+                AiError::Inference(format!(
+                    "startup_loading: http_503: local LLM returned HTTP {status} (loading model)"
+                ))
+            } else if is_503 {
+                AiError::Inference(format!("http_503: local LLM returned HTTP {status}"))
+            } else {
+                AiError::Inference(format!(
+                    "http_{status_u16}: local LLM returned HTTP {status}"
+                ))
+            };
             return Err(AttemptFailure {
                 err,
                 retryable: is_503,
-                wait_health_ms: if is_503 { 4_000 } else { 0 },
+                wait_health_ms: if is_503 { 8_000 } else { 0 },
             });
         }
 
@@ -1016,7 +1051,7 @@ impl LocalLlmClient {
                         Ok(Ok(opt)) => opt,
                         Ok(Err(err)) => {
                             return Err(AttemptFailure::fatal(AiError::Inference(format!(
-                                "local LLM SSE stream error: {err}"
+                                "stream_error: local LLM SSE stream error: {err}"
                             ))));
                         }
                         Err(_) => {
@@ -1148,8 +1183,15 @@ impl LocalLlmClient {
                 stripped_chars = 0_usize,
                 "local LLM returned empty visible output after think stripping"
             );
+            let category = if raw_char_count > 0 {
+                "empty_after_strip"
+            } else {
+                "empty_response"
+            };
             return Err(AttemptFailure {
-                err: AiError::Inference("local LLM returned empty response".to_string()),
+                err: AiError::Inference(format!(
+                    "{category}: local LLM returned empty response (raw_chars={raw_char_count})"
+                )),
                 retryable: true,
                 wait_health_ms: 0,
             });
@@ -1355,8 +1397,15 @@ mod tests {
             .collect();
         assert!(args.windows(2).any(|w| w == ["--host", "127.0.0.1"]));
         assert!(args.windows(2).any(|w| w == ["--port", "8081"]));
+        assert!(args.windows(2).any(|w| w == ["--parallel", "1"]));
+        assert!(args.iter().any(|a| a == "--no-warmup"));
+        assert!(args.windows(2).any(|w| w == ["--poll", "0"]));
+        assert!(args.windows(2).any(|w| w == ["-b", "256"]));
+        assert!(args.windows(2).any(|w| w == ["-ub", "128"]));
         assert!(args.windows(2).any(|w| w == ["--reasoning", "off"]));
         assert!(args.windows(2).any(|w| w == ["--reasoning-budget", "0"]));
+        assert!(args.iter().any(|a| a == "--no-webui"));
+        assert_eq!(STARTUP_HEALTH_MAX_WAIT_MS, 25_000);
         let ld_env = cmd
             .get_envs()
             .find(|(k, _)| *k == "LD_LIBRARY_PATH")
@@ -1555,6 +1604,11 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AiError::Inference(_)));
+        assert!(
+            err.to_string().contains("connect_refused")
+                || err.to_string().contains("connect_unreachable"),
+            "expected categorized connect failure, got: {err}"
+        );
     }
 
     #[tokio::test]
@@ -1613,6 +1667,10 @@ mod tests {
             .unwrap_err();
         server.await.unwrap();
         assert!(matches!(res_err, AiError::Inference(_)));
+        assert!(
+            res_err.to_string().contains("empty_after_strip"),
+            "expected empty_after_strip category, got: {res_err}"
+        );
 
         // Second test: 503 -> /health 200 -> retry succeeds with grounded answer.
         let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
@@ -1657,5 +1715,160 @@ mod tests {
             .expect("retry after 503 + /health should succeed");
         server2.await.unwrap();
         assert_eq!(ans.text, "Kural 50 celebrates harmonious family life.");
+    }
+
+    #[test]
+    fn build_system_prompt_grounds_at_most_one_primary_kural() {
+        let grounded = vec![
+            GroundedKuralContext {
+                number: 1,
+                line1_ta: "அகர முதல எழுத்தெல்லாம் ஆதி".to_string(),
+                line2_ta: "பகவன் முதற்றே உலகு.".to_string(),
+                meaning_ta: "எழுத்துக்களுக்கு அகரம் அடிப்படை.".to_string(),
+                meaning_en: "As A is first of letters, God is first in the world.".to_string(),
+                adhikaram_ta: "கடவுள் வாழ்த்து".to_string(),
+                adhikaram_en: "Praise of God".to_string(),
+            },
+            GroundedKuralContext {
+                number: 2,
+                line1_ta: "கற்றதனால் ஆய பயனென்கொல்".to_string(),
+                line2_ta: "வாலறிவன் நற்றாள் தொழாஅர் எனின்.".to_string(),
+                meaning_ta: "இறைவனைத் தொழாதவர் கற்றதால் பயனில்லை.".to_string(),
+                meaning_en: "What profit is learning if one does not worship the pure wise one?"
+                    .to_string(),
+                adhikaram_ta: "கடவுள் வாழ்த்து".to_string(),
+                adhikaram_en: "Praise of God".to_string(),
+            },
+        ];
+        let en = build_system_prompt(Language::English, AgeGroup::Adult, Some(1), &grounded);
+        assert!(en.contains("Verified Kural #1"));
+        assert!(!en.contains("Verified Kural #2"));
+        let ta = build_system_prompt(Language::Tamil, AgeGroup::Adult, Some(1), &grounded);
+        assert!(ta.contains("சரிபார்க்கப்பட்ட குறள் #1"));
+        assert!(!ta.contains("சரிபார்க்கப்பட்ட குறள் #2"));
+    }
+
+    #[tokio::test]
+    async fn sse_client_categorizes_503_loading_and_ttft_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /health") {
+                    sock.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 7\r\nConnection: close\r\n\r\nloading",
+                    )
+                    .await
+                    .unwrap();
+                } else {
+                    sock.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 13\r\nConnection: close\r\n\r\nLoading model",
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+            // Retry POST also returns 503 loading (plus health polls may hit listener until deadline).
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("POST ") {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 13\r\nConnection: close\r\n\r\nLoading model",
+                        )
+                        .await;
+                    break;
+                }
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 7\r\nConnection: close\r\n\r\nloading",
+                    )
+                    .await;
+            }
+        });
+
+        let client = LocalLlmClient::new(AiConfig {
+            llm_endpoint: format!("http://{addr}/v1/chat/completions"),
+            llm_first_token_timeout_ms: 400,
+            llm_timeout_ms: 1_500,
+            ..AiConfig::default()
+        });
+        let cancel = CancellationToken::new();
+        let err = client
+            .stream_answer(
+                &LlmRequest {
+                    query: "Explain Kural 1".to_string(),
+                    lang: Language::English,
+                    age: AgeGroup::Youth,
+                    seed_kural: Some(1),
+                    grounded_kurals: Vec::new(),
+                },
+                &cancel,
+                None,
+            )
+            .await
+            .unwrap_err();
+        let _ = server.await;
+        let msg = err.to_string();
+        assert!(
+            msg.contains("startup_loading") && msg.contains("http_503"),
+            "expected startup_loading + http_503, got: {msg}"
+        );
+
+        let listener_t = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr_t = listener_t.local_addr().unwrap();
+        let server_t = tokio::spawn(async move {
+            let (mut sock, _) = listener_t.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        });
+        let client_t = LocalLlmClient::new(AiConfig {
+            llm_endpoint: format!("http://{addr_t}/v1/chat/completions"),
+            llm_first_token_timeout_ms: 150,
+            llm_timeout_ms: 1_000,
+            ..AiConfig::default()
+        });
+        let err_t = client_t
+            .stream_answer(
+                &LlmRequest {
+                    query: "Explain Kural 1".to_string(),
+                    lang: Language::English,
+                    age: AgeGroup::Youth,
+                    seed_kural: Some(1),
+                    grounded_kurals: Vec::new(),
+                },
+                &cancel,
+                None,
+            )
+            .await
+            .unwrap_err();
+        let _ = server_t.await;
+        assert!(
+            matches!(
+                err_t,
+                AiError::Timeout {
+                    operation: "llm_ttft",
+                    ..
+                }
+            ),
+            "expected llm_ttft timeout, got: {err_t:?}"
+        );
     }
 }

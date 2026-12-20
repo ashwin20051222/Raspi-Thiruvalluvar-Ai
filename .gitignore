@@ -1,6 +1,7 @@
 /target
 /dist
 /models
+backups/
 data/user_state.db*
 **/*.db-wal
 **/*.db-shm

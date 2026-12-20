@@ -1,6 +1,6 @@
 # Maintainer: Raspi Thiruvalluvar Contributors <https://github.com/ashwin20051222/Raspi-Thiruvalluvar-Ai>
 pkgname=raspi-thiruvalluvar
-pkgver=2.0.0
+pkgver=4.0.0
 pkgrel=1
 pkgdesc="Raspi Thiruvalluvar — 100% offline bilingual Tamil & English Thirukkural companion with voice interaction"
 arch=('x86_64' 'aarch64')
@@ -97,10 +97,17 @@ package() {
         && [[ -d "${src_root}/models" ]] \
         && [[ -n "$(find "${src_root}/models" -type f -print -quit 2>/dev/null)" ]]; then
         install -dm755 "${pkgdir}/usr/share/raspi-thiruvalluvar/models"
-        local mitem
+        local mitem src_file rel_path
         for mitem in manifest.json llm stt_en stt_ta tts vad embeddings reranker; do
-            if [[ -e "${src_root}/models/${mitem}" ]]; then
-                cp -aL "${src_root}/models/${mitem}" "${pkgdir}/usr/share/raspi-thiruvalluvar/models/"
+            if [[ -f "${src_root}/models/${mitem}" ]]; then
+                install -Dm644 "${src_root}/models/${mitem}" "${pkgdir}/usr/share/raspi-thiruvalluvar/models/${mitem}"
+            elif [[ -d "${src_root}/models/${mitem}" ]]; then
+                while IFS= read -r -d '' src_file; do
+                    rel_path="${src_file#"${src_root}/models/"}"
+                    install -Dm644 "${src_file}" "${pkgdir}/usr/share/raspi-thiruvalluvar/models/${rel_path}"
+                done < <(find -L "${src_root}/models/${mitem}" \
+                    \( -type d \( -name 'backups' -o -name 'backup_prev_*' -o -name '*.backup.*' \) -prune \) \
+                    -o \( -type f ! -name 'backup_prev_*' ! -name '*.backup.*' -print0 \))
             fi
         done
         find "${pkgdir}/usr/share/raspi-thiruvalluvar/models" -type d -exec chmod 0755 {} +
@@ -125,13 +132,17 @@ package() {
         chown -R 0:0 "${pkgdir}/usr/share/raspi-thiruvalluvar"
     fi
 
-    # Defensive v2.0.0 isolation guard: shipping packages must remain 100% Pure Rust
+    # Defensive v4.0.0 isolation guard: shipping packages must remain 100% Pure Rust and backup/extra-GGUF free
+    local gguf_count
+    gguf_count="$(find "${pkgdir}" \( -type f -o -type l \) -name '*.gguf' 2>/dev/null | wc -l | tr -d ' ')"
     if [[ -e "${pkgdir}/usr/share/raspi-thiruvalluvar/training" ]] \
         || [[ -e "${pkgdir}/usr/share/raspi-thiruvalluvar/training_datasets" ]] \
         || [[ -e "${pkgdir}/usr/share/raspi-thiruvalluvar/eval_lab" ]] \
         || [[ -e "${pkgdir}/usr/share/raspi-thiruvalluvar/.venv" ]] \
-        || [[ -n "$(find "${pkgdir}" \( -name '.venv' -o -name 'eval_lab' -o -name 'training' -o -name 'training_datasets' -o -name 'rag_traces.jsonl' -o -iname '*valluvarneural*' -o -name '*.py' -o -name '*.pyc' -o -name '*.ipynb' \) -print -quit 2>/dev/null)" ]]; then
-        echo "ERROR: dev/training/Python/trace/legacy-voice artifacts detected in package staging directory!" >&2
+        || [[ -e "${pkgdir}/usr/share/raspi-thiruvalluvar/backups" ]] \
+        || [[ -n "$(find "${pkgdir}" \( -name '.venv' -o -name 'eval_lab' -o -name 'training' -o -name 'training_datasets' -o -name 'backups' -o -name 'backup_prev_*' -o -name '*.backup.*' -o -name 'rag_traces.jsonl' -o -iname '*valluvarneural*' -o -name '*.py' -o -name '*.pyc' -o -name '*.ipynb' \) -print -quit 2>/dev/null)" ]] \
+        || (( gguf_count > 1 )); then
+        echo "ERROR: dev/training/Python/trace/legacy-voice/backup/extra-GGUF artifacts detected in package staging directory (gguf_count=${gguf_count})!" >&2
         return 1
     fi
 }

@@ -1,4 +1,4 @@
-config_schema_version = "2.0.0"
+config_schema_version = "4.0.0"
 
 [paths]
 kural_db = "data/thirukkural.db"
@@ -54,11 +54,11 @@ llm_endpoint = "http://127.0.0.1:8081/v1/chat/completions"
 llm_model_name = "Qwen3.5-2B-Q4_K_M"
 llm_auto_spawn = true
 llm_threads = 3
-llm_ctx_size = 2048
-llm_max_tokens = 384
+llm_ctx_size = 1024
+llm_max_tokens = 200
 llm_temperature = 0.4
-llm_timeout_ms = 30000
-llm_first_token_timeout_ms = 12000
+llm_timeout_ms = 75000
+llm_first_token_timeout_ms = 30000
 
 [ui]
 viewport_mode = "desktop"

@@ -7,7 +7,7 @@ GenericName=Offline Thirukkural Companion
 GenericName[ta]=இணையமற்ற திருக்குறள் தோழன்
 Comment=100% offline bilingual Tamil & English Thirukkural companion with voice interaction
 Comment[ta]=குரல் வழிகாட்டலுடன் இணையம் இன்றி இயங்கும் திருக்குறள் செயலி
-Exec=raspi-thiruvalluvar
+Exec=env WEBKIT_DISABLE_DMABUF_RENDERER=1 raspi-thiruvalluvar
 TryExec=raspi-thiruvalluvar
 Icon=raspi-thiruvalluvar
 Terminal=false

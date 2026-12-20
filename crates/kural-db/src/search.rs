@@ -871,6 +871,159 @@ fn fetch_adhikaram_summaries(
     Ok(out)
 }
 
+fn tamil_base_char_count(s: &str) -> usize {
+    s.chars()
+        .filter(|&c| is_tamil_char(c) && !matches!(c, '\u{0BBE}'..='\u{0BCD}' | '\u{0BD7}'))
+        .count()
+}
+
+fn strip_tamil_vallinam_sandhi(tok: &str) -> &str {
+    for sandhi in ["ப்", "த்", "க்", "ச்"] {
+        if let Some(stem) = tok.strip_suffix(sandhi)
+            && stem.chars().count() >= 3
+            && tamil_base_char_count(stem) >= 2
+        {
+            return stem;
+        }
+    }
+    tok
+}
+
+fn push_unique_tamil_stem(out: &mut Vec<String>, orig: &str, cand: String) {
+    if cand != orig
+        && cand.chars().count() >= 3
+        && tamil_base_char_count(&cand) >= 2
+        && !out.contains(&cand)
+    {
+        out.push(cand);
+    }
+}
+
+/// Generate lightweight Tamil root-stem candidates for case-inflected or sandhi-suffixed tokens
+/// (e.g. `"கல்வியைப்"` -> `["கல்வி", "கல்வியை"]`, `"அன்பைப்"` -> `["அன்பு", "அன்பை"]`,
+/// `"குடும்பத்தில்"` -> `["குடும்பம்"]`). Returns empty for non-Tamil tokens and leaves short words intact.
+fn tamil_stem_candidates(tok: &str) -> Vec<String> {
+    if !tok.chars().any(is_tamil_char) || tok.chars().count() < 4 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let de_sandhi = strip_tamil_vallinam_sandhi(tok);
+
+    // 1. Oblique `-த்த-` nouns derived from `-ம்` roots (e.g. குடும்பத்தில் -> குடும்பம்).
+    for suf in ["த்துடன்", "த்திற்கு", "த்தை", "த்தில்", "த்தின்", "த்தால்", "த்தும்"]
+    {
+        if let Some(stem) = de_sandhi.strip_suffix(suf)
+            && stem.chars().count() >= 3
+            && tamil_base_char_count(stem) >= 2
+        {
+            push_unique_tamil_stem(&mut out, tok, format!("{stem}ம்"));
+            break;
+        }
+    }
+
+    // 2. Glide-`ய` / dative / trailing-word case suffixes leaving the root intact (e.g. கல்வியை -> கல்வி).
+    for suf in [
+        "பற்றிய",
+        "யுடன்",
+        "யிற்கு",
+        "யை",
+        "யில்",
+        "யின்",
+        "யால்",
+        "யும்",
+        "க்கு",
+        "ஐப்",
+        "ஐ",
+        "இன்",
+        "இல்",
+        "ஆல்",
+        "உம்",
+        "உடன்",
+    ] {
+        if let Some(stem) = de_sandhi.strip_suffix(suf)
+            && stem.chars().count() >= 3
+            && tamil_base_char_count(stem) >= 2
+        {
+            push_unique_tamil_stem(&mut out, tok, stem.to_string());
+            break;
+        }
+    }
+
+    // 3. Combining-matra case suffixes (e.g. அன்பை -> அன்பு, காதலை -> காதல், அன்பிற்கு -> அன்பு).
+    for suf in [
+        "\u{0BBF}ற்கு",
+        "\u{0BC1}க்கு",
+        "\u{0BC1}டன்",
+        "\u{0BBF}ல்",
+        "\u{0BBF}ன்",
+        "\u{0BBE}ல்",
+        "\u{0BC1}ம்",
+        "\u{0BC8}",
+    ] {
+        if let Some(stem) = de_sandhi.strip_suffix(suf)
+            && stem.chars().count() >= 3
+            && tamil_base_char_count(stem) >= 2
+        {
+            push_unique_tamil_stem(&mut out, tok, format!("{stem}\u{0BC1}"));
+            push_unique_tamil_stem(&mut out, tok, format!("{stem}\u{0BCD}"));
+            break;
+        }
+    }
+
+    if de_sandhi != tok {
+        push_unique_tamil_stem(&mut out, tok, de_sandhi.to_string());
+    }
+    out
+}
+
+fn is_generic_adhikaram_en_word(word: &str) -> bool {
+    matches!(
+        word,
+        "without"
+            | "possession"
+            | "greatness"
+            | "assertion"
+            | "strength"
+            | "declaration"
+            | "investigation"
+            | "utterance"
+            | "conduct"
+            | "presence"
+            | "special"
+            | "maintaining"
+            | "doing"
+            | "forming"
+            | "praise"
+            | "blessing"
+    )
+}
+
+fn adhikaram_en_contains_word(name_en_lower: &str, word: &str) -> bool {
+    name_en_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w == word)
+}
+
+fn adhikaram_ta_contains_word(name_ta: &str, word: &str) -> bool {
+    name_ta.split_whitespace().any(|w| w == word)
+}
+
+fn extract_substantive_tokens(raw: &str) -> Vec<String> {
+    extract_search_tokens(raw)
+        .into_iter()
+        .filter(|t| !is_query_filler_token(t))
+        .collect()
+}
+
+fn cleaned_topic_query(raw: &str) -> String {
+    let substantive = extract_substantive_tokens(raw);
+    if substantive.is_empty() {
+        raw.to_string()
+    } else {
+        substantive.join(" ")
+    }
+}
+
 fn find_matching_adhikaram(
     conn: &Connection,
     query: &str,
@@ -910,6 +1063,7 @@ fn find_matching_adhikaram(
         ))
     })?;
 
+    let mut adhikarams: Vec<(u8, String, String, String)> = Vec::new();
     let mut prefix_match: Option<(u8, String)> = None;
     for r in rows {
         let (id, div_id, name_ta, name_en, translit) = r?;
@@ -927,11 +1081,79 @@ fn find_matching_adhikaram(
                 || en_lower.starts_with(&q_lower)
                 || tr_lower.starts_with(&q_lower))
         {
-            prefix_match = Some((id, name_ta));
+            prefix_match = Some((id, name_ta.clone()));
+        }
+        adhikarams.push((id, name_ta, en_lower, tr_lower));
+    }
+
+    if prefix_match.is_some() {
+        return Ok(prefix_match);
+    }
+
+    // Match filler-stripped & Tamil-stemmed topic phrases/single-word topics against adhikarams.
+    let substantive = extract_substantive_tokens(&q_norm);
+    if substantive.len() == 1 {
+        let tok = &substantive[0];
+        let mut cands = Vec::new();
+        if tok.chars().count() >= 3 {
+            cands.push(tok.clone());
+        }
+        for stem in tamil_stem_candidates(tok) {
+            if !cands.contains(&stem) {
+                cands.push(stem);
+            }
+        }
+        for cand in &cands {
+            let cand_lower = cand.to_ascii_lowercase();
+            if let Some((id, name_ta, _, _)) = adhikarams
+                .iter()
+                .find(|(_, ta, en, tr)| ta == cand || en == &cand_lower || tr == &cand_lower)
+            {
+                return Ok(Some((*id, name_ta.clone())));
+            }
+        }
+        for cand in &cands {
+            let cand_lower = cand.to_ascii_lowercase();
+            if let Some((id, name_ta, _, _)) = adhikarams.iter().find(|(_, ta, en, tr)| {
+                ta.starts_with(cand) || en.starts_with(&cand_lower) || tr.starts_with(&cand_lower)
+            }) {
+                return Ok(Some((*id, name_ta.clone())));
+            }
+        }
+        for cand in &cands {
+            if cand.chars().count() < 4 {
+                continue;
+            }
+            let cand_lower = cand.to_ascii_lowercase();
+            if is_generic_adhikaram_en_word(&cand_lower) {
+                continue;
+            }
+            if let Some((id, name_ta, _, _)) = adhikarams.iter().find(|(_, ta, en, _)| {
+                adhikaram_ta_contains_word(ta, cand) || adhikaram_en_contains_word(en, &cand_lower)
+            }) {
+                return Ok(Some((*id, name_ta.clone())));
+            }
+        }
+    } else if substantive.len() >= 2 {
+        let cleaned = substantive.join(" ");
+        if cleaned.chars().count() >= 3 {
+            let cleaned_lower = cleaned.to_ascii_lowercase();
+            if let Some((id, name_ta, _, _)) = adhikarams.iter().find(|(_, ta, en, tr)| {
+                ta == &cleaned || en == &cleaned_lower || tr == &cleaned_lower
+            }) {
+                return Ok(Some((*id, name_ta.clone())));
+            }
+            if let Some((id, name_ta, _, _)) = adhikarams.iter().find(|(_, ta, en, tr)| {
+                ta.starts_with(&cleaned)
+                    || en.starts_with(&cleaned_lower)
+                    || tr.starts_with(&cleaned_lower)
+            }) {
+                return Ok(Some((*id, name_ta.clone())));
+            }
         }
     }
 
-    Ok(prefix_match)
+    Ok(None)
 }
 
 fn build_kurals_fts_query(tokens: &[String], joiner: &str) -> Option<String> {
@@ -939,22 +1161,48 @@ fn build_kurals_fts_query(tokens: &[String], joiner: &str) -> Option<String> {
     Some(format!("{FTS_CLEAN_COLUMNS} : ({inner})"))
 }
 
-fn is_query_filler_token(tok: &str) -> bool {
+fn is_raw_query_filler_token(tok: &str) -> bool {
     let lower = tok.to_ascii_lowercase();
     matches!(
         lower.as_str(),
         "kural"
             | "kurals"
+            | "kura"
+            | "cura"
+            | "cural"
+            | "ural"
+            | "curl"
             | "couplet"
             | "couplets"
+            | "verse"
+            | "verses"
             | "thirukkural"
             | "thirukural"
             | "explain"
             | "tell"
+            | "say"
+            | "says"
+            | "said"
             | "me"
             | "about"
+            | "based"
+            | "related"
+            | "regarding"
             | "what"
             | "whats"
+            | "how"
+            | "why"
+            | "who"
+            | "when"
+            | "where"
+            | "which"
+            | "does"
+            | "did"
+            | "do"
+            | "can"
+            | "could"
+            | "would"
+            | "should"
             | "is"
             | "are"
             | "the"
@@ -966,20 +1214,101 @@ fn is_query_filler_token(tok: &str) -> bool {
             | "for"
             | "to"
             | "with"
+            | "from"
+            | "by"
+            | "at"
+            | "as"
+            | "into"
             | "and"
             | "or"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "it"
+            | "its"
+            | "my"
+            | "your"
+            | "our"
+            | "their"
+            | "us"
+            | "we"
+            | "they"
+            | "one"
+            | "any"
+            | "some"
             | "please"
+            | "kindly"
             | "show"
             | "find"
             | "give"
+            | "teach"
+            | "teaches"
+            | "taught"
+            | "define"
+            | "describe"
+            | "mean"
+            | "means"
+            | "meaning"
             | "பற்றி"
+            | "பற்றிய"
             | "குறித்து"
+            | "சொல்"
+            | "சொல்லு"
+            | "சொல்லுங்கள்"
+            | "கூறு"
+            | "கூறுக"
+            | "கொடு"
+            | "தா"
+            | "தருக"
+            | "தரவும்"
+            | "வேண்டு"
+            | "வேண்டும்"
+            | "ஒரு"
+            | "எந்த"
+            | "ஏதாவது"
+            | "தயவுசெய்து"
             | "என்ன"
+            | "எப்படி"
+            | "யார்"
+            | "எது"
+            | "எவை"
+            | "யாவை"
+            | "எங்கே"
+            | "எப்போது"
+            | "ஏன்"
+            | "எத்தனை"
+            | "என்று"
             | "விளக்கம்"
             | "விளக்கு"
+            | "விளக்குக"
+            | "விளக்கவும்"
+            | "இந்த"
+            | "இந்தக்"
+            | "அந்த"
+            | "இதன்"
+            | "அதன்"
+            | "மற்றும்"
+            | "உள்ள"
+            | "ஆகும்"
+            | "உள்ளதா"
+            | "ஆகுமா"
             | "குறள்"
+            | "குறள்கள்"
+            | "குறளின்"
+            | "குறளில்"
+            | "குறளை"
+            | "குறளுக்கு"
             | "திருக்குறள்"
+            | "திருக்குறளின்"
+            | "திருக்குறளில்"
+            | "திருக்குறளை"
+            | "திருக்குறளுக்கு"
     )
+}
+
+fn is_query_filler_token(tok: &str) -> bool {
+    is_raw_query_filler_token(tok) || is_raw_query_filler_token(strip_tamil_vallinam_sandhi(tok))
 }
 
 fn query_kurals_fts(
@@ -1210,6 +1539,59 @@ fn run_fts_search(
         && let Some(or_expr) = build_kurals_fts_query(&effective_tokens, " OR ")
     {
         hits = query_kurals_fts(conn, &or_expr, division_id, limit)?;
+    }
+
+    // Tamil case-suffix / vallinam sandhi stem fallback when exact tokens yield 0 hits.
+    if hits.is_empty() && !has_numeric_tok {
+        let mut stemmed_tokens = Vec::with_capacity(effective_tokens.len());
+        let mut changed = false;
+        for tok in &effective_tokens {
+            let stems = tamil_stem_candidates(tok);
+            if stems.is_empty() {
+                stemmed_tokens.push(tok.clone());
+                continue;
+            }
+            let exact_ok = build_kurals_fts_query(std::slice::from_ref(tok), " AND ")
+                .and_then(|expr| query_kurals_fts(conn, &expr, division_id, 1).ok())
+                .is_some_and(|rows| !rows.is_empty());
+            if exact_ok {
+                stemmed_tokens.push(tok.clone());
+                continue;
+            }
+            let mut replacement: Option<String> = None;
+            for stem in stems {
+                let stem_ok = build_kurals_fts_query(std::slice::from_ref(&stem), " AND ")
+                    .and_then(|expr| query_kurals_fts(conn, &expr, division_id, 1).ok())
+                    .is_some_and(|rows| !rows.is_empty());
+                if stem_ok {
+                    replacement = Some(stem);
+                    break;
+                }
+            }
+            if let Some(rep) = replacement {
+                stemmed_tokens.push(rep);
+                changed = true;
+            } else {
+                stemmed_tokens.push(tok.clone());
+            }
+        }
+        if changed {
+            if stemmed_tokens.len() <= 4
+                && let Some(and_expr) = build_kurals_fts_query(&stemmed_tokens, " AND ")
+            {
+                let and_hits = query_kurals_fts(conn, &and_expr, division_id, limit)?;
+                if !and_hits.is_empty() {
+                    hits = and_hits;
+                    matched_via_and = stemmed_tokens.len() > 1;
+                }
+            }
+            if hits.is_empty()
+                && (stemmed_tokens.len() > 1 || stemmed_tokens.len() > 4)
+                && let Some(or_expr) = build_kurals_fts_query(&stemmed_tokens, " OR ")
+            {
+                hits = query_kurals_fts(conn, &or_expr, division_id, limit)?;
+            }
+        }
     }
 
     let supplement_target = limit.min(10);
@@ -1600,7 +1982,7 @@ fn compute_hybrid_rrf_candidates(
 
     let owned_vec = match (q_vec_precomputed, vectors, embedder) {
         (Some((qv, qn)), Some(_), _) => Some((qv.to_vec(), qn)),
-        (None, Some(_), Some(emb)) => Some(emb.embed_i8(clean_query)?),
+        (None, Some(_), Some(emb)) => Some(emb.embed_i8(&cleaned_topic_query(clean_query))?),
         _ => None,
     };
 
@@ -2003,5 +2385,110 @@ mod tests {
                 "expected None for '{invalid}'"
             );
         }
+    }
+
+    #[test]
+    fn tamil_stemmer_strips_case_suffixes_and_sandhi_safely() {
+        assert_eq!(
+            tamil_stem_candidates("கல்வியைப்").first().map(String::as_str),
+            Some("கல்வி")
+        );
+        assert_eq!(
+            tamil_stem_candidates("அன்பைப்").first().map(String::as_str),
+            Some("அன்பு")
+        );
+        assert_eq!(
+            tamil_stem_candidates("குடும்பத்தில்")
+                .first()
+                .map(String::as_str),
+            Some("குடும்பம்")
+        );
+        assert_eq!(
+            tamil_stem_candidates("நட்பைப்").first().map(String::as_str),
+            Some("நட்பு")
+        );
+        assert!(tamil_stem_candidates("love").is_empty());
+        assert!(tamil_stem_candidates("அறம்").is_empty());
+        assert!(tamil_stem_candidates("கல்வி").is_empty());
+        assert!(tamil_stem_candidates("அன்பு").is_empty());
+        assert!(tamil_stem_candidates("நட்பு").is_empty());
+        assert!(tamil_stem_candidates("பகை").is_empty());
+    }
+
+    #[test]
+    fn bug3_topic_search_ranks_expected_adhikarams_over_fillers() {
+        let db_path =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/thirukkural.db");
+        let conn =
+            Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("open data/thirukkural.db");
+
+        // Tamil filler-heavy & inflected topic queries -> Adhikaram 8 (#71..=#80) & Adhikaram 40 (#391..=#400)
+        for (query, expected_range, forbidden) in [
+            ("அன்பு பற்றி குறள் சொல்", 71u16..=80, &[1009u16, 1232, 1276][..]),
+            (
+                "அன்பு பற்றி குறள் சொல்லு",
+                71..=80,
+                &[1232, 184, 1271, 1097][..],
+            ),
+            ("அன்பைப் பற்றி குறள்", 71..=80, &[1211][..]),
+            ("கல்வி பற்றி குறள்", 391..=400, &[][..]),
+            ("கல்வியைப் பற்றி குறள்", 391..=400, &[][..]),
+            (
+                "give Kura about family life",
+                41..=50,
+                &[657, 908, 1151][..],
+            ),
+        ] {
+            let outcome = execute_hybrid_search(&conn, query, None, 10).expect(query);
+            assert!(!outcome.hits.is_empty(), "expected hits for '{query}'");
+            let top = outcome.hits[0].kural.number;
+            assert!(
+                expected_range.contains(&top),
+                "expected top hit in {expected_range:?} for '{query}', got #{top} ({:?})",
+                outcome
+                    .hits
+                    .iter()
+                    .take(5)
+                    .map(|h| h.kural.number)
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                !forbidden.contains(&top),
+                "forbidden filler-hijack hit #{top} for '{query}'"
+            );
+        }
+
+        // English filler-heavy love query -> love/affection Kural (Adhikaram 8), never #700
+        let love_outcome =
+            execute_hybrid_search(&conn, "tell kural based on love", None, 10).expect("love");
+        assert!(!love_outcome.hits.is_empty());
+        let love_top = &love_outcome.hits[0].kural;
+        assert_ne!(love_top.number, 700, "filler 'based' hijacked love search");
+        assert!(
+            (71..=80).contains(&love_top.number),
+            "expected Adhikaram 8 love Kural for 'tell kural based on love', got #{} (ad {})",
+            love_top.number,
+            love_top.adhikaram_id
+        );
+
+        // Kids-safe love division filtering vs DB-layer Inbam query
+        let kids_love = execute_hybrid_search(&conn, "tell kural based on love", Some(1), 10)
+            .expect("love div 1");
+        assert!(!kids_love.hits.is_empty());
+        assert!(
+            kids_love
+                .hits
+                .iter()
+                .all(|h| h.kural.division_id == 1 && (71..=80).contains(&h.kural.number))
+        );
+
+        let kaadhal = execute_hybrid_search(&conn, "காதல் குறள்", None, 10).expect("காதல் குறள்");
+        assert!(!kaadhal.hits.is_empty());
+        assert_eq!(
+            kaadhal.hits[0].kural.division_id, 3,
+            "expected division 3 (Inbam) top hit for 'காதல் குறள்', got #{} (div {})",
+            kaadhal.hits[0].kural.number, kaadhal.hits[0].kural.division_id
+        );
     }
 }

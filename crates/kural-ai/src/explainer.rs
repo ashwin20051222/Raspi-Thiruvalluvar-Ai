@@ -82,6 +82,7 @@ const STOPWORDS: &[&str] = &[
     "much",
     "some",
     "any",
+    "one",
     "all",
     "this",
     "that",
@@ -112,6 +113,19 @@ const STOPWORDS: &[&str] = &[
     "no",
     "yes",
     "please",
+    "kindly",
+    "based",
+    "related",
+    "regarding",
+    "verse",
+    "verses",
+    "couplet",
+    "couplets",
+    "kura",
+    "cura",
+    "cural",
+    "ural",
+    "curl",
     "say",
     "says",
     "said",
@@ -120,6 +134,7 @@ const STOPWORDS: &[&str] = &[
     "taught",
     "give",
     "show",
+    "find",
     "explain",
     "define",
     "describe",
@@ -139,15 +154,26 @@ const STOPWORDS: &[&str] = &[
     "சொல்",
     "சொல்லு",
     "சொல்லுங்கள்",
+    "கொடு",
+    "தா",
+    "தருக",
+    "தரவும்",
+    "வேண்டு",
+    "வேண்டும்",
     "விளக்கு",
     "விளக்கம்",
     "விளக்குக",
+    "விளக்கவும்",
+    "குறித்து",
     "இந்த",
     "இந்தக்",
     "அந்த",
     "இதன்",
     "அதன்",
     "ஒரு",
+    "எந்த",
+    "ஏதாவது",
+    "தயவுசெய்து",
     "மற்றும்",
     "உள்ள",
     "ஆகும்",
@@ -157,6 +183,7 @@ const STOPWORDS: &[&str] = &[
 
 const CORPUS_META_WORDS: &[&str] = &[
     "thirukkural",
+    "thirukural",
     "kural",
     "kurals",
     "valluvar",
@@ -171,6 +198,7 @@ const CORPUS_META_WORDS: &[&str] = &[
     "குறளின்",
     "குறளில்",
     "குறளை",
+    "குறளுக்கு",
     "வள்ளுவர்",
     "வள்ளுவரின்",
     "வள்ளுவரை",
@@ -451,6 +479,23 @@ impl SemanticExplainer {
             self.rerank_cache = Self::maybe_build_cache(&self.db, &self.reranker);
         }
         self
+    }
+
+    /// Prepare a conversational bilingual query for topic search by stripping unified
+    /// Tamil/English/STT fillers and corpus meta-words. Returns `normalize_nfc_trimmed(raw)`
+    /// unchanged for numeric lookups (`"135"`, `"Kural 135"`), pure meta/KB queries
+    /// (`"Who is Thiruvalluvar?"`), or inputs with no remaining substantive tokens.
+    pub fn prepare_topic_query(raw: &str) -> String {
+        let norm_query = normalize_nfc_trimmed(raw);
+        if norm_query.is_empty() {
+            return norm_query;
+        }
+        if let Some(prepared) = prepare_search_query(&norm_query)
+            && !prepared.substantive_tokens.is_empty()
+        {
+            return prepared.kural_q;
+        }
+        norm_query
     }
 
     /// Directly explain Kural `number` (`1..=1330`) tailored for `age` and `scholar`,
@@ -1133,6 +1178,17 @@ fn has_arithmetic_expression(norm_query: &str) -> bool {
     false
 }
 
+fn strip_tamil_sandhi_for_lookup(tok: &str) -> &str {
+    for sandhi in ["ப்", "த்", "க்", "ச்"] {
+        if let Some(stem) = tok.strip_suffix(sandhi)
+            && stem.chars().count() >= 3
+        {
+            return stem;
+        }
+    }
+    tok
+}
+
 fn prepare_search_query(norm_query: &str) -> Option<PreparedQuery> {
     if has_arithmetic_expression(norm_query) {
         return None;
@@ -1143,7 +1199,10 @@ fn prepare_search_query(norm_query: &str) -> Option<PreparedQuery> {
     let tokens = tokenize_normalized(norm_query);
     let non_stop: Vec<String> = tokens
         .into_iter()
-        .filter(|t| !stopword_set.contains(t.as_str()))
+        .filter(|t| {
+            !stopword_set.contains(t.as_str())
+                && !stopword_set.contains(strip_tamil_sandhi_for_lookup(t))
+        })
         .collect();
 
     if non_stop.is_empty()
@@ -1182,7 +1241,9 @@ fn prepare_search_query(norm_query: &str) -> Option<PreparedQuery> {
 
     let substantive_tokens: Vec<String> = non_numeric
         .iter()
-        .filter(|t| !meta_set.contains(t.as_str()))
+        .filter(|t| {
+            !meta_set.contains(t.as_str()) && !meta_set.contains(strip_tamil_sandhi_for_lookup(t))
+        })
         .cloned()
         .collect();
 

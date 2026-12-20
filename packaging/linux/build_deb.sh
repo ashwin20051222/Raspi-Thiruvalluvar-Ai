@@ -91,7 +91,7 @@ log() {
 }
 
 PKG_VERSION="${PKG_VERSION:-$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' "${ROOT_DIR}/Cargo.toml")}"
-PKG_VERSION="${PKG_VERSION:-2.0.0}"
+PKG_VERSION="${PKG_VERSION:-4.0.0}"
 
 if [[ -z "${BIN_DIR}" ]]; then
     if [[ "${DEB_ARCH}" == "${DEFAULT_DEB_ARCH}" ]]; then
@@ -264,8 +264,15 @@ if [[ "${WITH_MODELS}" -eq 1 ]] && [[ -d "${ROOT_DIR}/models" ]] \
     && [[ -n "$(find "${ROOT_DIR}/models" -type f -print -quit 2>/dev/null)" ]]; then
     mkdir -p "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/models"
     for mitem in manifest.json llm stt_en stt_ta tts vad embeddings reranker; do
-        if [[ -e "${ROOT_DIR}/models/${mitem}" ]]; then
-            cp -aL "${ROOT_DIR}/models/${mitem}" "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/models/"
+        if [[ -f "${ROOT_DIR}/models/${mitem}" ]]; then
+            install -Dm644 "${ROOT_DIR}/models/${mitem}" "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/models/${mitem}"
+        elif [[ -d "${ROOT_DIR}/models/${mitem}" ]]; then
+            while IFS= read -r -d '' src_file; do
+                rel_path="${src_file#"${ROOT_DIR}/models/"}"
+                install -Dm644 "${src_file}" "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/models/${rel_path}"
+            done < <(find -L "${ROOT_DIR}/models/${mitem}" \
+                \( -type d \( -name 'backups' -o -name 'backup_prev_*' -o -name '*.backup.*' \) -prune \) \
+                -o \( -type f ! -name 'backup_prev_*' ! -name '*.backup.*' -print0 \))
         fi
     done
     find "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/models" -type d -exec chmod 0755 {} +
@@ -287,13 +294,16 @@ if [[ "${WITH_MODELS}" -eq 1 ]] && [[ -d "${ROOT_DIR}/models" ]] \
     log "Bundled offline models into package."
 fi
 
-# Defensive v2.0.0 isolation guard: shipping packages must remain 100% Pure Rust
+# Defensive v4.0.0 isolation guard: shipping packages must remain 100% Pure Rust and backup/extra-GGUF free
+GGUF_COUNT="$(find "${STAGE_DIR}" \( -type f -o -type l \) -name '*.gguf' 2>/dev/null | wc -l | tr -d ' ')"
 if [[ -e "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/training" ]] \
     || [[ -e "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/training_datasets" ]] \
     || [[ -e "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/eval_lab" ]] \
     || [[ -e "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/.venv" ]] \
-    || [[ -n "$(find "${STAGE_DIR}" \( -name '.venv' -o -name 'eval_lab' -o -name 'training' -o -name 'training_datasets' -o -name 'rag_traces.jsonl' -o -iname '*valluvarneural*' -o -name '*.py' -o -name '*.pyc' -o -name '*.ipynb' \) -print -quit 2>/dev/null)" ]]; then
-    printf 'ERROR: dev/training/Python/trace/legacy-voice artifacts detected in .deb staging directory!\n' >&2
+    || [[ -e "${STAGE_DIR}/usr/share/raspi-thiruvalluvar/backups" ]] \
+    || [[ -n "$(find "${STAGE_DIR}" \( -name '.venv' -o -name 'eval_lab' -o -name 'training' -o -name 'training_datasets' -o -name 'backups' -o -name 'backup_prev_*' -o -name '*.backup.*' -o -name 'rag_traces.jsonl' -o -iname '*valluvarneural*' -o -name '*.py' -o -name '*.pyc' -o -name '*.ipynb' \) -print -quit 2>/dev/null)" ]] \
+    || (( GGUF_COUNT > 1 )); then
+    printf 'ERROR: dev/training/Python/trace/legacy-voice/backup/extra-GGUF artifacts detected in .deb staging directory (gguf_count=%s)!\n' "${GGUF_COUNT}" >&2
     exit 1
 fi
 

@@ -83,6 +83,22 @@ fn push_non_empty(dst: &mut Vec<String>, text: &str) {
     }
 }
 
+/// Join Tamil Adi 1 and Adi 2 into a single natural chunk so VITS synthesizes the couplet in one
+/// uninterrupted pass without an inter-Adi reload/inference stall.
+fn push_tamil_couplet(dst: &mut Vec<String>, line1: &str, line2: &str) {
+    let l1 = line1
+        .trim()
+        .trim_end_matches([',', ';', ':', '.'])
+        .trim_end();
+    let l2 = line2.trim();
+    match (l1.is_empty(), l2.is_empty()) {
+        (true, true) => {}
+        (false, true) => dst.push(l1.to_string()),
+        (true, false) => dst.push(l2.to_string()),
+        (false, false) => dst.push(format!("{l1}, {l2}")),
+    }
+}
+
 fn push_kural_and_meaning(
     chunks: &mut Vec<String>,
     full: &FullKural,
@@ -92,8 +108,7 @@ fn push_kural_and_meaning(
 ) {
     match lang {
         Language::Tamil => {
-            push_non_empty(chunks, &full.kural.line1_ta);
-            push_non_empty(chunks, &full.kural.line2_ta);
+            push_tamil_couplet(chunks, &full.kural.line1_ta, &full.kural.line2_ta);
             let meaning = match screen {
                 AppScreen::Kids => full
                     .child
@@ -156,8 +171,7 @@ pub fn build_speech_payload(
     match resolved_target {
         SpeakTarget::KuralOnly => match lang {
             Language::Tamil => {
-                push_non_empty(&mut chunks, &full.kural.line1_ta);
-                push_non_empty(&mut chunks, &full.kural.line2_ta);
+                push_tamil_couplet(&mut chunks, &full.kural.line1_ta, &full.kural.line2_ta);
             }
             Language::English => {
                 push_non_empty(&mut chunks, &non_empty_english_couplet(full));
@@ -200,8 +214,7 @@ pub fn build_speech_payload(
         }
         SpeakTarget::YouthBriefing => match lang {
             Language::Tamil => {
-                push_non_empty(&mut chunks, &full.kural.line1_ta);
-                push_non_empty(&mut chunks, &full.kural.line2_ta);
+                push_tamil_couplet(&mut chunks, &full.kural.line1_ta, &full.kural.line2_ta);
                 if let Some(youth) = &full.youth {
                     push_non_empty(&mut chunks, &youth.analysis_ta);
                     push_non_empty(&mut chunks, &youth.action_tip_ta);
@@ -474,8 +487,7 @@ mod tests {
         assert_eq!(
             ta_parimel.chunks,
             vec![
-                full.kural.line1_ta.clone(),
-                full.kural.line2_ta.clone(),
+                format!("{}, {}", full.kural.line1_ta, full.kural.line2_ta),
                 "மு.வ. உரை மாதிரி".to_string(),
             ]
         );
@@ -506,8 +518,7 @@ mod tests {
             assert_eq!(
                 p_km.chunks,
                 vec![
-                    full.kural.line1_ta.clone(),
-                    full.kural.line2_ta.clone(),
+                    format!("{}, {}", full.kural.line1_ta, full.kural.line2_ta),
                     expected_meaning.to_string(),
                 ]
             );
@@ -540,8 +551,10 @@ mod tests {
         assert_eq!(
             p_km_fb.chunks,
             vec![
-                full_no_parimel.kural.line1_ta.clone(),
-                full_no_parimel.kural.line2_ta.clone(),
+                format!(
+                    "{}, {}",
+                    full_no_parimel.kural.line1_ta, full_no_parimel.kural.line2_ta
+                ),
                 "மு.வ. உரை மாதிரி".to_string(),
             ]
         );
@@ -602,7 +615,7 @@ mod tests {
     fn kids_and_youth_kural_and_meaning_produce_age_appropriate_bilingual_chunks() {
         let full = sample_full_kural(Some("பரிமேல் உரை மாதிரி"));
 
-        // Kids Tamil -> line1, line2, simple_meaning_ta
+        // Kids Tamil -> single combined couplet chunk, simple_meaning_ta
         let kids_ta = build_speech_payload(
             &full,
             AppScreen::Kids,
@@ -616,8 +629,7 @@ mod tests {
         assert_eq!(
             kids_ta.chunks,
             vec![
-                full.kural.line1_ta.clone(),
-                full.kural.line2_ta.clone(),
+                format!("{}, {}", full.kural.line1_ta, full.kural.line2_ta),
                 "எளிய தமிழ் பொருள்".to_string(),
             ]
         );
@@ -641,7 +653,7 @@ mod tests {
             ]
         );
 
-        // Youth Tamil -> line1, line2, meaning_mu_va
+        // Youth Tamil -> single combined couplet chunk, meaning_mu_va
         let youth_ta = build_speech_payload(
             &full,
             AppScreen::Youth,
@@ -655,8 +667,7 @@ mod tests {
         assert_eq!(
             youth_ta.chunks,
             vec![
-                full.kural.line1_ta.clone(),
-                full.kural.line2_ta.clone(),
+                format!("{}, {}", full.kural.line1_ta, full.kural.line2_ta),
                 "மு.வ. உரை மாதிரி".to_string(),
             ]
         );
@@ -700,7 +711,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(kids_fb.chunks[2], "மு.வ. உரை மாதிரி");
+        assert_eq!(kids_fb.chunks[1], "மு.வ. உரை மாதிரி");
 
         bare.kural.meaning_mu_va.clear();
         let youth_fb = build_speech_payload(
@@ -713,7 +724,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(youth_fb.chunks[2], "சாலமன் உரை மாதிரி");
+        assert_eq!(youth_fb.chunks[1], "சாலமன் உரை மாதிரி");
     }
 
     #[test]

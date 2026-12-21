@@ -72,6 +72,11 @@ pub fn resolve_practice_assets_dir() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(bin_dir) = exe.parent()
     {
+        // Portable Windows / Linux zip layout (assets/ beside executable)
+        candidates.push(bin_dir.join("assets/practice"));
+        // macOS .app bundle layout (Contents/MacOS -> Contents/Resources/assets/practice)
+        candidates.push(bin_dir.join("../Resources/assets/practice"));
+        // FHS Linux package layout (/usr/bin -> /usr/share/raspi-thiruvalluvar/assets/practice)
         candidates.push(bin_dir.join("../share/raspi-thiruvalluvar/assets/practice"));
     }
     candidates.push(PathBuf::from("../../assets/practice"));

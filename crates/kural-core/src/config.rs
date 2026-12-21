@@ -35,9 +35,11 @@ impl ConfigEnv {
             kural_config: non_empty_env_path("KURAL_CONFIG"),
             kural_trace_enabled: parse_env_bool("KURAL_TRACE_ENABLED"),
             cwd_config: PathBuf::from("config.toml"),
-            xdg_config_home: non_empty_env_path("XDG_CONFIG_HOME"),
-            home: non_empty_env_path("HOME"),
-            xdg_data_home: non_empty_env_path("XDG_DATA_HOME"),
+            xdg_config_home: non_empty_env_path("XDG_CONFIG_HOME")
+                .or_else(|| non_empty_env_path("APPDATA")),
+            home: non_empty_env_path("HOME").or_else(|| non_empty_env_path("USERPROFILE")),
+            xdg_data_home: non_empty_env_path("XDG_DATA_HOME")
+                .or_else(|| non_empty_env_path("LOCALAPPDATA")),
             system_share_config: PathBuf::from("/usr/share/raspi-thiruvalluvar/config.toml"),
             opt_config: PathBuf::from("/opt/raspi-thiruvalluvar/config.toml"),
             workspace_base,

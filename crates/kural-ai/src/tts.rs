@@ -2399,20 +2399,42 @@ fn synthesize_with_espeak(
 }
 
 fn find_espeak_ng_binary() -> Option<PathBuf> {
-    let fixed = [
-        Path::new("/usr/bin/espeak-ng"),
-        Path::new("/usr/local/bin/espeak-ng"),
-        Path::new("/bin/espeak-ng"),
-    ];
+    #[cfg(target_os = "windows")]
+    let (bin_name, fixed): (&str, &[&str]) = (
+        "espeak-ng.exe",
+        &[
+            r"C:\Program Files\eSpeak NG\espeak-ng.exe",
+            r"C:\Program Files (x86)\eSpeak NG\espeak-ng.exe",
+        ],
+    );
+    #[cfg(target_os = "macos")]
+    let (bin_name, fixed): (&str, &[&str]) = (
+        "espeak-ng",
+        &[
+            "/opt/homebrew/bin/espeak-ng",
+            "/usr/local/bin/espeak-ng",
+            "/usr/bin/espeak-ng",
+        ],
+    );
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let (bin_name, fixed): (&str, &[&str]) = (
+        "espeak-ng",
+        &[
+            "/usr/bin/espeak-ng",
+            "/usr/local/bin/espeak-ng",
+            "/bin/espeak-ng",
+        ],
+    );
     for candidate in fixed {
-        if candidate.is_file() {
-            return Some(candidate.to_path_buf());
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return Some(p.to_path_buf());
         }
     }
 
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join("espeak-ng");
+        let candidate = dir.join(bin_name);
         if candidate.is_file() {
             return Some(candidate);
         }
@@ -2846,6 +2868,11 @@ fn default_cache_root() -> PathBuf {
     std::env::var_os("XDG_CACHE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
         .or_else(|| {
             std::env::var_os("HOME")
                 .filter(|v| !v.is_empty())

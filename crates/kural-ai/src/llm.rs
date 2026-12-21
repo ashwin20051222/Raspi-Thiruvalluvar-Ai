@@ -65,6 +65,24 @@ pub struct LlmAnswer {
     pub metrics: LlmStreamMetrics,
 }
 
+const fn llama_server_bin_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    }
+}
+
+const fn llama_shared_lib_env_var() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "PATH"
+    } else if cfg!(target_os = "macos") {
+        "DYLD_LIBRARY_PATH"
+    } else {
+        "LD_LIBRARY_PATH"
+    }
+}
+
 /// Discover the `llama-server` executable bundled with `raspi-thiruvalluvar` or on `$PATH`.
 #[must_use]
 pub fn discover_llama_server_bin(models_dir: &Path, ai_cfg: &AiConfig) -> Option<PathBuf> {
@@ -79,29 +97,36 @@ pub fn discover_llama_server_bin(models_dir: &Path, ai_cfg: &AiConfig) -> Option
         }
     }
 
+    let bin_name = llama_server_bin_name();
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        candidates.push(dir.join("llama-server"));
+        candidates.push(dir.join(bin_name));
+        candidates.push(dir.join("bin").join(bin_name));
+        if cfg!(target_os = "macos") {
+            candidates.push(dir.join("../Resources/bin").join(bin_name));
+        }
     }
-    candidates.push(models_dir.join("llm").join("llama-server"));
+    candidates.push(models_dir.join("llm").join(bin_name));
     candidates.push(
         models_dir
             .join("bin")
             .join(std::env::consts::ARCH)
-            .join("llama-server"),
+            .join(bin_name),
     );
     if std::env::consts::ARCH == "aarch64" {
-        candidates.push(models_dir.join("bin").join("arm64").join("llama-server"));
+        candidates.push(models_dir.join("bin").join("arm64").join(bin_name));
     }
     if let Some(share_root) = models_dir.parent() {
-        candidates.push(share_root.join("bin").join("llama-server"));
+        candidates.push(share_root.join("bin").join(bin_name));
     }
-    candidates.push(PathBuf::from(
-        "/usr/share/raspi-thiruvalluvar/bin/llama-server",
-    ));
-    candidates.push(PathBuf::from("/opt/raspi-thiruvalluvar/bin/llama-server"));
+    if cfg!(unix) {
+        candidates.push(PathBuf::from(
+            "/usr/share/raspi-thiruvalluvar/bin/llama-server",
+        ));
+        candidates.push(PathBuf::from("/opt/raspi-thiruvalluvar/bin/llama-server"));
+    }
 
     for candidate in candidates {
         if is_executable_file(&candidate) {
@@ -109,7 +134,7 @@ pub fn discover_llama_server_bin(models_dir: &Path, ai_cfg: &AiConfig) -> Option
         }
     }
 
-    find_on_path(Path::new("llama-server"))
+    find_on_path(Path::new(bin_name))
 }
 
 /// Discover the quantized `.gguf` model file, prioritizing `Qwen3.5-2B-Q4_K_M` and falling back
@@ -527,12 +552,13 @@ pub fn build_llama_server_command(
     .stderr(Stdio::piped());
 
     if let Some(bin_dir) = server_bin.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let lib_env = llama_shared_lib_env_var();
         let mut paths = vec![bin_dir.to_path_buf()];
-        if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH") {
+        if let Some(existing) = std::env::var_os(lib_env) {
             paths.extend(std::env::split_paths(&existing));
         }
         if let Ok(joined) = std::env::join_paths(paths) {
-            cmd.env("LD_LIBRARY_PATH", joined);
+            cmd.env(lib_env, joined);
         }
     }
     cmd
@@ -1375,7 +1401,7 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let bin_dir = dir.path().join("bin").join(std::env::consts::ARCH);
         fs::create_dir_all(&bin_dir).unwrap();
-        let bin = bin_dir.join("llama-server");
+        let bin = bin_dir.join(llama_server_bin_name());
         fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
         {
@@ -1406,11 +1432,12 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--reasoning-budget", "0"]));
         assert!(args.iter().any(|a| a == "--no-webui"));
         assert_eq!(STARTUP_HEALTH_MAX_WAIT_MS, 25_000);
+        let expected_lib_env = llama_shared_lib_env_var();
         let ld_env = cmd
             .get_envs()
-            .find(|(k, _)| *k == "LD_LIBRARY_PATH")
+            .find(|(k, _)| *k == expected_lib_env)
             .and_then(|(_, v)| v)
-            .expect("LD_LIBRARY_PATH set");
+            .expect("shared library search path env set");
         assert!(
             ld_env
                 .to_string_lossy()

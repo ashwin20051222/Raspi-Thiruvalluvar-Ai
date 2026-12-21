@@ -1,10 +1,13 @@
 use crate::AiError;
 use kural_core::{AiConfig, Language, normalize_nfc_trimmed};
+use rustfft::FftPlanner;
+use rustfft::num_complex::Complex;
 use sherpa_onnx::{
     OfflineNemoEncDecCtcModelConfig, OfflineRecognizer, OfflineRecognizerConfig,
     OfflineWhisperModelConfig, OnlineRecognizer, OnlineRecognizerConfig,
     OnlineTransducerModelConfig,
 };
+use std::f32::consts::PI;
 use std::ffi::CString;
 use std::fmt;
 use std::fs;
@@ -12,12 +15,29 @@ use std::path::{Path, PathBuf};
 
 const STT_SAMPLE_RATE_HZ: i32 = 16_000;
 const STT_FEATURE_DIM: i32 = 80;
-/// Leading silence prepended to offline STT buffers (250 ms at 16 kHz) so initial syllables
-/// are never clipped on abrupt speech onset.
-pub(crate) const OFFLINE_STT_LEADING_SILENCE_SAMPLES: usize = 4_000;
-/// Trailing silence appended to offline STT buffers (500 ms at 16 kHz) so final syllables
-/// flush cleanly.
-pub(crate) const OFFLINE_STT_TRAILING_SILENCE_SAMPLES: usize = 8_000;
+/// Leading silence prepended to offline STT buffers (`100 ms` at `16 kHz`) so initial syllables
+/// are never clipped while minimizing dead audio encoding latency.
+pub(crate) const OFFLINE_STT_LEADING_SILENCE_SAMPLES: usize = 1_600;
+/// Trailing silence appended to offline STT buffers (`200 ms` at `16 kHz`) so final syllables
+/// flush cleanly without multi-hundred-millisecond dead tails.
+pub(crate) const OFFLINE_STT_TRAILING_SILENCE_SAMPLES: usize = 3_200;
+/// Leading/trailing context kept when trimming dead silence around active speech frames.
+const STT_TRIM_LEAD_KEEP_SAMPLES: usize = 2_880; // 180 ms @ 16 kHz
+const STT_TRIM_TRAIL_KEEP_SAMPLES: usize = 3_520; // 220 ms @ 16 kHz
+const STT_FRAME_SAMPLES: usize = 320; // 20 ms @ 16 kHz
+/// STFT parameters for lightweight pure-Rust stationary noise suppression (`32 ms` window, `50%` overlap).
+const STFT_FFT_SIZE: usize = 512;
+const STFT_HOP_SIZE: usize = 256;
+const STFT_SUBTRACTION_ALPHA: f32 = 0.85;
+const STFT_SPECTRAL_FLOOR: f32 = 0.15;
+const STFT_HIGH_SNR_SKIP_DB: f32 = 22.0;
+/// Pre-STT bounded AGC parameters.
+const STT_AGC_TARGET_RMS: f32 = 0.10;
+const STT_AGC_TARGET_PEAK: f32 = 0.85;
+const STT_AGC_MAX_GAIN: f32 = 8.0;
+const STT_AGC_MIN_ACTIVE_RMS: f32 = 0.002;
+const STT_SOFT_LIMIT_KNEE: f32 = 0.78;
+const STT_HARD_CLAMP_CEILING: f32 = 0.98;
 /// Leading silence prepended to legacy streaming English Zipformer buffers (900 ms at 16 kHz) so
 /// the encoder's initial left-context warmup never swallows short commands.
 pub(crate) const ONLINE_EN_STT_LEADING_SILENCE_SAMPLES: usize = 14_400;
@@ -253,25 +273,264 @@ fn is_whisper_noise_annotation(inner: &str) -> bool {
     NOISE_KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
 
+fn compute_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples
+        .iter()
+        .map(|&s| {
+            let v = f64::from(s);
+            v * v
+        })
+        .sum();
+    let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
+    if rms.is_finite() { rms } else { 0.0 }
+}
+
+fn estimate_frame_noise_and_speech_rms(samples: &[f32]) -> (f32, f32, Vec<f32>) {
+    let mut frame_rms = Vec::with_capacity(samples.len().div_ceil(STT_FRAME_SAMPLES));
+    for chunk in samples.chunks(STT_FRAME_SAMPLES) {
+        frame_rms.push(compute_rms(chunk));
+    }
+    if frame_rms.is_empty() {
+        return (0.0, 0.0, frame_rms);
+    }
+    let mut sorted = frame_rms.clone();
+    sorted.sort_by(f32::total_cmp);
+    let q20_idx = ((sorted.len() - 1) * 20) / 100;
+    let q90_idx = ((sorted.len() - 1) * 90) / 100;
+    (sorted[q20_idx], sorted[q90_idx], frame_rms)
+}
+
+/// Lightweight pure-Rust STFT spectral noise subtraction (`512`-point periodic Hann window,
+/// `50%` overlap) using `rustfft`.
+///
+/// Estimates the stationary noise magnitude spectrum from the quietest `20%` of frames and
+/// subtracts `0.85 * noise_mag` with a `0.15 * mag` spectral floor (preventing musical noise and
+/// preserving soft Tamil consonants and English word endings). Skips buffers shorter than `512`
+/// samples, near-silence, or already-clean utterances (`SNR > 22 dB`).
+pub(crate) fn suppress_stationary_noise(samples: &mut [f32]) {
+    if samples.len() < STFT_FFT_SIZE {
+        return;
+    }
+
+    let (noise_rms, speech_rms, _) = estimate_frame_noise_and_speech_rms(samples);
+    if noise_rms < 1e-4 || speech_rms < STT_AGC_MIN_ACTIVE_RMS {
+        return;
+    }
+    let snr_db = 20.0 * (speech_rms / noise_rms.max(1e-6)).log10();
+    if snr_db.is_finite() && snr_db > STFT_HIGH_SNR_SKIP_DB {
+        return;
+    }
+
+    let window: Vec<f32> = (0..STFT_FFT_SIZE)
+        .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / STFT_FFT_SIZE as f32).cos()))
+        .collect();
+
+    let mut planner = FftPlanner::<f32>::new();
+    let fft_fwd = planner.plan_fft_forward(STFT_FFT_SIZE);
+    let fft_inv = planner.plan_fft_inverse(STFT_FFT_SIZE);
+
+    let mut frame_starts = Vec::with_capacity(samples.len().div_ceil(STFT_HOP_SIZE));
+    let mut pos = 0usize;
+    while pos < samples.len() {
+        frame_starts.push(pos);
+        if pos + STFT_FFT_SIZE >= samples.len() && pos > 0 {
+            break;
+        }
+        pos += STFT_HOP_SIZE;
+    }
+    if frame_starts.is_empty() {
+        return;
+    }
+
+    let mut spectra: Vec<Vec<Complex<f32>>> = Vec::with_capacity(frame_starts.len());
+    let mut energies: Vec<(f32, usize)> = Vec::with_capacity(frame_starts.len());
+
+    for (idx, &start) in frame_starts.iter().enumerate() {
+        let mut buf = vec![Complex::new(0.0_f32, 0.0_f32); STFT_FFT_SIZE];
+        let mut energy = 0.0_f32;
+        for (i, &w) in window.iter().enumerate() {
+            let s = samples.get(start + i).copied().unwrap_or(0.0);
+            let windowed = if s.is_finite() { s * w } else { 0.0 };
+            buf[i].re = windowed;
+            energy += windowed * windowed;
+        }
+        fft_fwd.process(&mut buf);
+        spectra.push(buf);
+        energies.push((energy, idx));
+    }
+
+    // Estimate stationary noise magnitude spectrum from the quietest 20% of frames.
+    energies.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let noise_frame_count = ((energies.len() * 20) / 100).max(1);
+    let mut noise_mag = vec![0.0_f32; STFT_FFT_SIZE];
+    for &(_, frame_idx) in &energies[..noise_frame_count] {
+        for (bin, c) in spectra[frame_idx].iter().enumerate() {
+            noise_mag[bin] += c.norm();
+        }
+    }
+    let inv_noise_count = 1.0 / noise_frame_count as f32;
+    for m in &mut noise_mag {
+        *m *= inv_noise_count;
+    }
+
+    // Spectral subtraction with 0.15 floor + weighted overlap-add reconstruction.
+    let mut out = vec![0.0_f32; samples.len()];
+    let mut norm = vec![0.0_f32; samples.len()];
+    let inv_fft_len = 1.0 / STFT_FFT_SIZE as f32;
+
+    for (start, spec) in frame_starts.into_iter().zip(spectra.iter_mut()) {
+        for (bin, c) in spec.iter_mut().enumerate() {
+            let mag = c.norm();
+            if mag > 1e-12 {
+                let subtracted = mag - STFT_SUBTRACTION_ALPHA * noise_mag[bin];
+                let target_mag = subtracted.max(STFT_SPECTRAL_FLOOR * mag);
+                *c *= target_mag / mag;
+            }
+        }
+        fft_inv.process(spec);
+
+        let copy_len = STFT_FFT_SIZE.min(samples.len().saturating_sub(start));
+        for i in 0..copy_len {
+            let w = window[i];
+            out[start + i] += spec[i].re * inv_fft_len * w;
+            norm[start + i] += w * w;
+        }
+    }
+
+    for (i, dst) in samples.iter_mut().enumerate() {
+        if norm[i] > 1e-4 {
+            let v = out[i] / norm[i];
+            *dst = if v.is_finite() { v } else { 0.0 };
+        }
+    }
+}
+
+fn trim_dead_silence_slice(samples: &[f32]) -> &[f32] {
+    let (noise_rms, _speech_rms, frame_rms) = estimate_frame_noise_and_speech_rms(samples);
+    if frame_rms.len() < 3 {
+        return samples;
+    }
+    let peak_frame_rms = frame_rms.iter().copied().fold(0.0_f32, f32::max);
+    let gate = (noise_rms * 2.2).max(0.004);
+    if peak_frame_rms <= (noise_rms * 2.5).max(0.004) {
+        return samples;
+    }
+    let Some(first_active) = frame_rms.iter().position(|&r| r >= gate) else {
+        return samples;
+    };
+    let Some(last_active) = frame_rms.iter().rposition(|&r| r >= gate) else {
+        return samples;
+    };
+
+    let start = (first_active * STT_FRAME_SAMPLES).saturating_sub(STT_TRIM_LEAD_KEEP_SAMPLES);
+    let end =
+        ((last_active + 1) * STT_FRAME_SAMPLES + STT_TRIM_TRAIL_KEEP_SAMPLES).min(samples.len());
+    if start < end {
+        &samples[start..end]
+    } else {
+        samples
+    }
+}
+
+fn apply_bounded_stt_agc(samples: &mut [f32]) {
+    let (noise_rms, _speech_rms, frame_rms) = estimate_frame_noise_and_speech_rms(samples);
+    if frame_rms.is_empty() {
+        return;
+    }
+    let active_cutoff = (noise_rms * 1.5).max(STT_AGC_MIN_ACTIVE_RMS);
+    let mut active_sum_sq = 0.0_f64;
+    let mut active_count = 0usize;
+    for (chunk, &r) in samples.chunks(STT_FRAME_SAMPLES).zip(frame_rms.iter()) {
+        if r >= active_cutoff {
+            for &s in chunk {
+                let v = f64::from(s);
+                active_sum_sq += v * v;
+            }
+            active_count += chunk.len();
+        }
+    }
+
+    let active_rms = if active_count > 0 {
+        (active_sum_sq / active_count as f64).sqrt() as f32
+    } else {
+        compute_rms(samples)
+    };
+
+    let gain = if active_rms >= STT_AGC_MIN_ACTIVE_RMS {
+        let max_peak = samples.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        let rms_gain = (STT_AGC_TARGET_RMS / active_rms).min(STT_AGC_MAX_GAIN);
+        let peak_gain = if max_peak > 1e-6 {
+            STT_AGC_TARGET_PEAK / max_peak
+        } else {
+            1.0
+        };
+        rms_gain.min(peak_gain).max(0.1)
+    } else {
+        1.0
+    };
+
+    let headroom = STT_HARD_CLAMP_CEILING - STT_SOFT_LIMIT_KNEE;
+    for s in samples.iter_mut() {
+        let scaled = *s * gain;
+        let abs = scaled.abs();
+        let limited = if abs <= STT_SOFT_LIMIT_KNEE {
+            scaled
+        } else {
+            let excess = (abs - STT_SOFT_LIMIT_KNEE) / headroom;
+            scaled.signum() * (STT_SOFT_LIMIT_KNEE + headroom * excess.tanh())
+        };
+        *s = if limited.is_finite() {
+            limited.clamp(-STT_HARD_CLAMP_CEILING, STT_HARD_CLAMP_CEILING)
+        } else {
+            0.0
+        };
+    }
+}
+
 fn pad_and_sanitize_stt_samples(
     samples_16k: &[f32],
     leading_silence: usize,
     trailing_silence: usize,
 ) -> Vec<f32> {
-    let total_len = leading_silence + samples_16k.len() + trailing_silence;
+    let mut sanitized: Vec<f32> = samples_16k
+        .iter()
+        .map(|&s| if s.is_finite() { s } else { 0.0 })
+        .collect();
+
+    let active_slice = if sanitized.len() >= STFT_FFT_SIZE {
+        // 1. DC offset removal over active buffer.
+        let mean = sanitized.iter().map(|&s| f64::from(s)).sum::<f64>() / sanitized.len() as f64;
+        if mean.is_finite() {
+            let dc = mean as f32;
+            for s in &mut sanitized {
+                *s -= dc;
+            }
+        }
+        // 2. Stationary STFT noise suppression (uses full pre-roll & tail noise frames; skips clean/short).
+        suppress_stationary_noise(&mut sanitized);
+        // 3. Trim leading/trailing dead silence while preserving 180 ms lead / 220 ms trail context.
+        let mut trimmed = trim_dead_silence_slice(&sanitized).to_vec();
+        // 4. Bounded active-RMS AGC + smooth tanh knee soft-limit + clamp [-0.98, 0.98].
+        apply_bounded_stt_agc(&mut trimmed);
+        trimmed
+    } else {
+        sanitized
+    };
+
+    let total_len = leading_silence + active_slice.len() + trailing_silence;
     let mut padded = Vec::with_capacity(total_len);
     padded.resize(leading_silence, 0.0);
-    padded.extend(
-        samples_16k
-            .iter()
-            .map(|&s| if s.is_finite() { s } else { 0.0 }),
-    );
+    padded.extend_from_slice(&active_slice);
     padded.resize(total_len, 0.0);
     padded
 }
 
-/// Sanitize non-finite samples and pad with `250 ms` leading (`4_000` samples) and `500 ms`
-/// trailing (`8_000` samples) zero-silence for offline STT decoding (Whisper EN and NeMo CTC TA).
+/// Condition (DC removal, STFT noise suppression, silence trim, bounded AGC), sanitize non-finite
+/// samples, and pad with `100 ms` leading (`1_600` samples) and `200 ms` trailing (`3_200` samples)
+/// zero-silence for offline STT decoding (Whisper EN and NeMo CTC TA).
 pub(crate) fn prepare_offline_stt_samples(samples_16k: &[f32]) -> Vec<f32> {
     pad_and_sanitize_stt_samples(
         samples_16k,
@@ -742,15 +1001,15 @@ mod tests {
     fn offline_stt_pads_leading_and_trailing_silence_and_sanitizes_non_finite() {
         let input = [0.25_f32, f32::NAN, -0.5, f32::INFINITY];
         let padded = prepare_offline_stt_samples(&input);
-        assert_eq!(OFFLINE_STT_LEADING_SILENCE_SAMPLES, 4_000);
-        assert_eq!(OFFLINE_STT_TRAILING_SILENCE_SAMPLES, 8_000);
-        assert_eq!(padded.len(), 4_000 + input.len() + 8_000);
-        assert!(padded[..4_000].iter().all(|&s| s == 0.0));
-        assert_eq!(padded[4_000], 0.25);
-        assert_eq!(padded[4_001], 0.0);
-        assert_eq!(padded[4_002], -0.5);
-        assert_eq!(padded[4_003], 0.0);
-        assert!(padded[4_004..].iter().all(|&s| s == 0.0));
+        assert_eq!(OFFLINE_STT_LEADING_SILENCE_SAMPLES, 1_600);
+        assert_eq!(OFFLINE_STT_TRAILING_SILENCE_SAMPLES, 3_200);
+        assert_eq!(padded.len(), 1_600 + input.len() + 3_200);
+        assert!(padded[..1_600].iter().all(|&s| s == 0.0));
+        assert_eq!(padded[1_600], 0.25);
+        assert_eq!(padded[1_601], 0.0);
+        assert_eq!(padded[1_602], -0.5);
+        assert_eq!(padded[1_603], 0.0);
+        assert!(padded[1_604..].iter().all(|&s| s == 0.0));
 
         let en_padded = prepare_online_en_stt_samples(&input);
         assert_eq!(ONLINE_EN_STT_LEADING_SILENCE_SAMPLES, 14_400);
@@ -760,6 +1019,69 @@ mod tests {
         assert_eq!(en_padded[14_400], 0.25);
         assert_eq!(en_padded[14_402], -0.5);
         assert!(en_padded[14_404..].iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn suppress_stationary_noise_improves_snr_without_clipping_or_amplifying_silence() {
+        // Deterministic pseudo-random white noise generator (no external crate).
+        let mut seed: u32 = 0x1234_5678;
+        let mut next_white = || -> f32 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 9) as f32 / ((1_u32 << 23) as f32)) * 2.0 - 1.0
+        };
+
+        // 0.75 s leading noise + 0.5 s speech burst + 0.75 s trailing noise (32_000 samples @ 16 kHz).
+        let total = 32_000_usize;
+        let mut noisy = Vec::with_capacity(total);
+        for i in 0..total {
+            let t = i as f32 / 16_000.0;
+            let hum = 0.015 * (2.0 * PI * 120.0 * t).sin();
+            let hiss = 0.008 * next_white();
+            let speech = if (12_000..20_000).contains(&i) {
+                0.08 * (2.0 * PI * 440.0 * t).sin() + 0.05 * (2.0 * PI * 880.0 * t).sin()
+            } else {
+                0.0
+            };
+            noisy.push(hum + hiss + speech);
+        }
+
+        let noise_before = compute_rms(&noisy[1_000..9_000]);
+        let speech_before = compute_rms(&noisy[13_000..19_000]);
+        let snr_before = 20.0 * (speech_before / noise_before.max(1e-7)).log10();
+
+        let mut denoised = noisy.clone();
+        suppress_stationary_noise(&mut denoised);
+        let noise_after = compute_rms(&denoised[1_000..9_000]);
+        let speech_after = compute_rms(&denoised[13_000..19_000]);
+        let snr_after = 20.0 * (speech_after / noise_after.max(1e-7)).log10();
+
+        assert!(
+            snr_after > snr_before + 6.0,
+            "expected spectral subtraction SNR gain > 6 dB, before={snr_before:.1} dB, after={snr_after:.1} dB"
+        );
+        assert!(
+            denoised
+                .iter()
+                .all(|s| s.is_finite() && s.abs() <= STT_HARD_CLAMP_CEILING)
+        );
+
+        // Full prepare_offline_stt_samples trims excess noise tails, stays bounded, and skips pure silence.
+        let prepared = prepare_offline_stt_samples(&noisy);
+        assert!(
+            prepared.len()
+                < noisy.len()
+                    + OFFLINE_STT_LEADING_SILENCE_SAMPLES
+                    + OFFLINE_STT_TRAILING_SILENCE_SAMPLES
+        );
+        assert!(
+            prepared
+                .iter()
+                .all(|s| s.is_finite() && s.abs() <= STT_HARD_CLAMP_CEILING)
+        );
+
+        let silence = vec![0.0_f32; 8_000];
+        let prepared_silence = prepare_offline_stt_samples(&silence);
+        assert!(prepared_silence.iter().all(|&s| s == 0.0));
     }
 
     #[test]

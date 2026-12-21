@@ -55,21 +55,61 @@ pub enum FallbackCueKind {
     ChimeNext,
 }
 
-/// Locate the bundled `assets/practice` directory.
+/// Locate the bundled `assets/practice` directory (cached for the process lifetime).
 ///
-/// Order: `KURAL_PRACTICE_ASSETS_DIR`, `./assets/practice`, exe-relative
-/// `../share/raspi-thiruvalluvar/assets/practice`, `../../assets/practice`, then
+/// Order: `KURAL_PRACTICE_ASSETS_DIR`, Android `KURAL_DATA_DIR/assets/practice`, `./assets/practice`,
+/// exe-relative `../share/raspi-thiruvalluvar/assets/practice`, `../../assets/practice`, then
 /// the system install path.
 #[must_use]
 pub fn resolve_practice_assets_dir() -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::with_capacity(5);
-    if let Some(env_dir) = std::env::var_os("KURAL_PRACTICE_ASSETS_DIR")
-        && !env_dir.is_empty()
+    static RESOLVED: OnceLock<Option<PathBuf>> = OnceLock::new();
+    RESOLVED
+        .get_or_init(resolve_practice_assets_dir_uncached)
+        .clone()
+}
+
+fn resolve_practice_assets_dir_uncached() -> Option<PathBuf> {
+    let env_dir = std::env::var_os("KURAL_PRACTICE_ASSETS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    #[cfg(target_os = "android")]
+    let android_data_dir = std::env::var_os("KURAL_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    #[cfg(not(target_os = "android"))]
+    let android_data_dir: Option<PathBuf> = None;
+
+    let candidates = practice_assets_candidates(
+        env_dir.as_deref(),
+        android_data_dir.as_deref(),
+        std::env::current_exe().ok().as_deref(),
+    );
+    first_existing_dir(candidates)
+}
+
+fn practice_assets_candidates(
+    env_dir: Option<&Path>,
+    android_data_dir: Option<&Path>,
+    exe_path: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(8);
+    if let Some(dir) = env_dir {
+        candidates.push(dir.to_path_buf());
+    }
+    if let Some(data_dir) = android_data_dir {
+        candidates.push(data_dir.join("assets/practice"));
+    }
+    #[cfg(target_os = "android")]
     {
-        candidates.push(PathBuf::from(env_dir));
+        candidates.push(PathBuf::from(
+            "/data/user/0/com.raspi.thiruvalluvar/files/assets/practice",
+        ));
+        candidates.push(PathBuf::from(
+            "/data/data/com.raspi.thiruvalluvar/files/assets/practice",
+        ));
     }
     candidates.push(PathBuf::from("assets/practice"));
-    if let Ok(exe) = std::env::current_exe()
+    if let Some(exe) = exe_path
         && let Some(bin_dir) = exe.parent()
     {
         // Portable Windows / Linux zip layout (assets/ beside executable)
@@ -83,7 +123,7 @@ pub fn resolve_practice_assets_dir() -> Option<PathBuf> {
     candidates.push(PathBuf::from(
         "/usr/share/raspi-thiruvalluvar/assets/practice",
     ));
-    first_existing_dir(candidates)
+    candidates
 }
 
 fn first_existing_dir(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
@@ -665,6 +705,26 @@ mod tests {
         let got = first_existing_dir(vec![tmp.0.join("missing"), tmp.0.clone()]);
         assert_eq!(got, Some(tmp.0.clone()));
         assert_eq!(first_existing_dir(vec![tmp.0.join("missing")]), None);
+    }
+
+    #[test]
+    fn resolve_practice_assets_dir_candidates_and_cache_are_consistent() {
+        let env_dir = Path::new("/tmp/env_practice_assets");
+        let android_dir = Path::new("/data/user/0/app/files");
+        let exe_path = Path::new("/opt/app/bin/raspi-thiruvalluvar");
+        let cands = practice_assets_candidates(Some(env_dir), Some(android_dir), Some(exe_path));
+        assert_eq!(cands[0], env_dir);
+        assert_eq!(cands[1], android_dir.join("assets/practice"));
+        assert!(cands.iter().any(|p| p == Path::new("assets/practice")));
+        assert!(
+            cands
+                .iter()
+                .any(|p| p == Path::new("/usr/share/raspi-thiruvalluvar/assets/practice"))
+        );
+
+        let first = resolve_practice_assets_dir();
+        let second = resolve_practice_assets_dir();
+        assert_eq!(first, second);
     }
 
     #[test]

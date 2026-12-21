@@ -9,6 +9,7 @@ const APP_DIR_NAME: &str = "raspi-thiruvalluvar";
 #[derive(Debug, Clone)]
 struct ConfigEnv {
     kural_config: Option<PathBuf>,
+    kural_data_dir: Option<PathBuf>,
     kural_trace_enabled: Option<bool>,
     cwd_config: PathBuf,
     xdg_config_home: Option<PathBuf>,
@@ -33,6 +34,7 @@ impl ConfigEnv {
 
         Self {
             kural_config: non_empty_env_path("KURAL_CONFIG"),
+            kural_data_dir: non_empty_env_path("KURAL_DATA_DIR"),
             kural_trace_enabled: parse_env_bool("KURAL_TRACE_ENABLED"),
             cwd_config: PathBuf::from("config.toml"),
             xdg_config_home: non_empty_env_path("XDG_CONFIG_HOME")
@@ -56,11 +58,25 @@ impl ConfigEnv {
     }
 
     fn xdg_data_dir(&self) -> PathBuf {
+        #[cfg(target_os = "android")]
+        if let Some(dir) = self.android_storage_dir() {
+            return dir;
+        }
         self.xdg_data_home
             .clone()
             .or_else(|| self.home.as_ref().map(|h| h.join(".local").join("share")))
             .unwrap_or_else(|| PathBuf::from("."))
             .join(APP_DIR_NAME)
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn android_storage_dir(&self) -> Option<PathBuf> {
+        self.kural_data_dir.clone().or_else(|| {
+            self.kural_config
+                .as_ref()
+                .and_then(|p| p.parent().filter(|d| !d.as_os_str().is_empty()))
+                .map(Path::to_path_buf)
+        })
     }
 }
 
@@ -85,11 +101,11 @@ fn default_config_schema_version() -> String {
 
 /// Auto-tuned `(llm_threads, tts_num_threads)` caps keeping total CPU demand within budget.
 ///
-/// On a 4-core Raspberry Pi 4B (`<= 4` CPUs), caps `llama-server` at `3` threads and `sherpa-onnx`
-/// TTS at `1` thread so concurrent streaming synthesis does not starve token generation.
+/// On a 4-core Raspberry Pi 4B (`>= 4` CPUs), sets `llama-server` to `3` threads and `sherpa-onnx`
+/// TTS to `2` threads; on `<= 2` CPUs, falls back to `(2, 1)`.
 #[must_use]
 pub const fn auto_tuned_thread_caps(logical_cpus: usize) -> (u16, i32) {
-    if logical_cpus <= 2 { (2, 1) } else { (3, 1) }
+    if logical_cpus <= 2 { (2, 1) } else { (3, 2) }
 }
 
 /// Top-level offline application configuration loaded from `config.toml`.
@@ -140,6 +156,13 @@ impl AppConfig {
     }
 
     fn load_with_env(cli_config: Option<&Path>, env: &ConfigEnv) -> Result<Self, CoreError> {
+        #[cfg(target_os = "android")]
+        let fallback_base = env
+            .android_storage_dir()
+            .or_else(|| env.workspace_base.clone())
+            .or_else(|| env.exe_dir.clone())
+            .unwrap_or_else(|| PathBuf::from("."));
+        #[cfg(not(target_os = "android"))]
         let fallback_base = env
             .workspace_base
             .clone()
@@ -165,6 +188,16 @@ impl AppConfig {
             load_explicit(path)?
         } else if let Some(env_cfg) = env.kural_config.as_deref() {
             load_explicit(env_cfg)?
+        } else if cfg!(target_os = "android")
+            && let Some(data_cfg) = env
+                .kural_data_dir
+                .as_ref()
+                .map(|d| d.join("config.toml"))
+                .filter(|p| p.is_file())
+        {
+            let parsed = Self::from_file(&data_cfg)?;
+            let parent = config_base_dir(&data_cfg, &fallback_base);
+            (parsed, parent, Some(data_cfg))
         } else if env.cwd_config.is_file() {
             let parsed = Self::from_file(&env.cwd_config)?;
             let parent = config_base_dir(&env.cwd_config, &fallback_base);
@@ -195,12 +228,39 @@ impl AppConfig {
         };
 
         cfg.resolve_paths(&base_dir);
+        #[cfg(target_os = "android")]
+        cfg.apply_android_storage_override(env);
         cfg.redirect_user_state_if_readonly(loaded_path.as_deref(), env)?;
         if let Some(trace_override) = env.kural_trace_enabled {
             cfg.telemetry.trace_enabled = trace_override;
         }
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn apply_android_storage_override(&mut self, env: &ConfigEnv) {
+        let Some(app_dir) = env.android_storage_dir() else {
+            return;
+        };
+        if self.paths.kural_db.starts_with("/usr/share/")
+            || self.paths.kural_db.starts_with("/opt/")
+            || self.paths.kural_db == Path::new("data/thirukkural.db")
+        {
+            self.paths.kural_db = app_dir.join("data/thirukkural.db");
+        }
+        if self.paths.user_state_db.starts_with("/usr/share/")
+            || self.paths.user_state_db.starts_with("/opt/")
+            || self.paths.user_state_db == Path::new("data/user_state.db")
+        {
+            self.paths.user_state_db = app_dir.join("data/user_state.db");
+        }
+        if self.paths.models_dir.starts_with("/usr/share/")
+            || self.paths.models_dir.starts_with("/opt/")
+            || self.paths.models_dir == Path::new("models")
+        {
+            self.paths.models_dir = app_dir.join("models");
+        }
     }
 
     fn redirect_user_state_if_readonly(
@@ -650,7 +710,7 @@ impl Default for AudioConfig {
             listening_timeout_ms: 7000,
             max_command_duration_ms: 9000,
             age_sample_duration_ms: 3200,
-            vad_threshold: 0.42,
+            vad_threshold: 0.52,
             aec_enabled: false,
             mic_to_listen_guard_ms: 400,
             voice_loop_max_silence_timeouts: 2,
@@ -732,7 +792,7 @@ impl Default for AiConfig {
             .unwrap_or(4);
         let (llm_threads, tts_num_threads) = auto_tuned_thread_caps(cpus);
         Self {
-            onnx_intra_threads: 1,
+            onnx_intra_threads: 3,
             onnx_allow_spinning: false,
             min_vec_candidate_cosine: 0.25,
             oos_min_vector_cosine: 0.36,
@@ -759,9 +819,9 @@ impl Default for AiConfig {
             llm_temperature: 0.4,
             llm_timeout_ms: 75_000,
             llm_first_token_timeout_ms: 30_000,
-            tts_noise_scale: 0.42,
-            tts_noise_scale_w: 0.55,
-            tts_length_scale: 1.08,
+            tts_noise_scale: 0.62,
+            tts_noise_scale_w: 0.78,
+            tts_length_scale: 1.02,
             tts_num_threads,
         }
     }
@@ -944,6 +1004,7 @@ mod tests {
 
         let base_env = ConfigEnv {
             kural_config: Some(env_cfg.clone()),
+            kural_data_dir: None,
             cwd_config: cwd_toml.clone(),
             xdg_config_home: Some(xdg_cfg.clone()),
             home: Some(home.clone()),
@@ -1013,6 +1074,7 @@ mod tests {
 
         let env = ConfigEnv {
             kural_config: None,
+            kural_data_dir: None,
             cwd_config: root.path().join("none.toml"),
             xdg_config_home: None,
             home: Some(fake_home.clone()),
@@ -1161,20 +1223,60 @@ mod tests {
     #[test]
     fn tts_tuning_defaults_and_bounds() {
         let defaults = AiConfig::default();
-        assert!((defaults.tts_noise_scale - 0.42).abs() < 1e-6);
-        assert!((defaults.tts_noise_scale_w - 0.55).abs() < 1e-6);
-        assert!((defaults.tts_length_scale - 1.08).abs() < 1e-6);
-        assert_eq!(defaults.tts_num_threads, 1);
+        assert!((defaults.tts_noise_scale - 0.62).abs() < 1e-6);
+        assert!((defaults.tts_noise_scale_w - 0.78).abs() < 1e-6);
+        assert!((defaults.tts_length_scale - 1.02).abs() < 1e-6);
+        assert_eq!(defaults.onnx_intra_threads, 3);
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        assert_eq!(defaults.tts_num_threads, auto_tuned_thread_caps(cpus).1);
+        assert!((AudioConfig::default().vad_threshold - 0.52).abs() < 1e-6);
 
         let legacy: AppConfig =
             toml::from_str("[ai]\nonnx_intra_threads = 1\n").expect("legacy ai config");
-        assert!((legacy.ai.tts_noise_scale - 0.42).abs() < 1e-6);
-        assert!((legacy.ai.tts_noise_scale_w - 0.55).abs() < 1e-6);
-        assert!((legacy.ai.tts_length_scale - 1.08).abs() < 1e-6);
-        assert_eq!(legacy.ai.tts_num_threads, 1);
+        assert!((legacy.ai.tts_noise_scale - 0.62).abs() < 1e-6);
+        assert!((legacy.ai.tts_noise_scale_w - 0.78).abs() < 1e-6);
+        assert!((legacy.ai.tts_length_scale - 1.02).abs() < 1e-6);
+        assert_eq!(legacy.ai.tts_num_threads, auto_tuned_thread_caps(cpus).1);
         assert_eq!(legacy.config_schema_version, crate::CONFIG_SCHEMA_VERSION);
-        assert_eq!(auto_tuned_thread_caps(4), (3, 1));
+        assert_eq!(auto_tuned_thread_caps(2), (2, 1));
+        assert_eq!(auto_tuned_thread_caps(4), (3, 2));
+        assert_eq!(auto_tuned_thread_caps(8), (3, 2));
         assert!(legacy.validate().is_ok());
+
+        // Verify Android storage override avoids read-only /usr/share and ./ fallbacks.
+        let mut android_cfg = AppConfig::default();
+        android_cfg.paths.kural_db =
+            PathBuf::from("/usr/share/raspi-thiruvalluvar/data/thirukkural.db");
+        android_cfg.paths.models_dir = PathBuf::from("/usr/share/raspi-thiruvalluvar/models");
+        android_cfg.paths.user_state_db = PathBuf::from("data/user_state.db");
+        let android_env = ConfigEnv {
+            kural_config: None,
+            kural_data_dir: Some(PathBuf::from("/data/user/0/org.kural/files")),
+            kural_trace_enabled: None,
+            cwd_config: PathBuf::from("config.toml"),
+            xdg_config_home: None,
+            home: None,
+            xdg_data_home: None,
+            system_share_config: PathBuf::from("/usr/share/raspi-thiruvalluvar/config.toml"),
+            opt_config: PathBuf::from("/opt/raspi-thiruvalluvar/config.toml"),
+            workspace_base: None,
+            exe_dir: None,
+        };
+        android_cfg.apply_android_storage_override(&android_env);
+        assert_eq!(
+            android_cfg.paths.kural_db,
+            PathBuf::from("/data/user/0/org.kural/files/data/thirukkural.db")
+        );
+        assert_eq!(
+            android_cfg.paths.models_dir,
+            PathBuf::from("/data/user/0/org.kural/files/models")
+        );
+        assert_eq!(
+            android_cfg.paths.user_state_db,
+            PathBuf::from("/data/user/0/org.kural/files/data/user_state.db")
+        );
 
         for bad_ns in [0.01_f32, 2.5_f32, f32::NAN] {
             let mut bad = AppConfig::default();

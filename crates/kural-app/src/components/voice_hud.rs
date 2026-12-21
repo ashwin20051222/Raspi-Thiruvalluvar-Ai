@@ -62,7 +62,7 @@ pub fn VoiceHud() -> Element {
                 }
                 button {
                     r#type: "button",
-                    class: "modal-close-btn",
+                    class: "modal-close-btn voice-hud-cancel-btn",
                     style: "width:28px; height:28px; font-size:12px;",
                     aria_label: tr(lang, "குரல் ரத்து", "Cancel voice"),
                     onclick: move |_| ctx.dispatch(BackendCommand::CancelVoice),

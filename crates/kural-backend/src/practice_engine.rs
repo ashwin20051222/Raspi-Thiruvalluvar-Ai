@@ -141,9 +141,15 @@ const NO_WORDS: [&str; 15] = [
 ];
 const STORY_WORDS: [&str; 2] = ["story", "கதை"];
 
-/// Classify a short spoken answer as yes / no / story / unclear.
-pub fn parse_yes_no_intent(transcript: &str) -> YesNoIntent {
-    let toks: Vec<String> = normalize_recitation_tokens(transcript, Language::English)
+/// Classify a short spoken answer as yes / no / story / unclear using `lang`-aware normalization
+/// (auto-promoting to Tamil sandhi normalization whenever Tamil script is present).
+pub fn parse_yes_no_intent_in_lang(transcript: &str, lang: Language) -> YesNoIntent {
+    let norm_lang = if has_tamil(transcript) {
+        Language::Tamil
+    } else {
+        lang
+    };
+    let toks: Vec<String> = normalize_recitation_tokens(transcript, norm_lang)
         .into_iter()
         .map(|(_, n)| n)
         .collect();
@@ -164,6 +170,11 @@ pub fn parse_yes_no_intent(transcript: &str) -> YesNoIntent {
     }
 }
 
+/// Classify a short spoken answer as yes / no / story / unclear (auto-detects Tamil script).
+pub fn parse_yes_no_intent(transcript: &str) -> YesNoIntent {
+    parse_yes_no_intent_in_lang(transcript, Language::English)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Kural selection
 // ---------------------------------------------------------------------------------------------
@@ -182,7 +193,23 @@ pub enum KuralSelectionParse {
     NeedsClarification { out_of_range: bool },
 }
 
-const ANCHOR_WORDS: [&str; 6] = ["kural", "kurals", "குறள்", "குறளை", "number", "எண்"];
+const ANCHOR_WORDS: [&str; 15] = [
+    "kural",
+    "kurals",
+    "couplet",
+    "verse",
+    "thirukkural",
+    "thirukural",
+    "coral",
+    "koral",
+    "curl",
+    "cural",
+    "cura",
+    "குறள்",
+    "குறளை",
+    "number",
+    "எண்",
+];
 const MIN_TAIL_CONTENT_WORDS: usize = 3;
 const MAX_NUMBER_SPAN_TOKENS: usize = 8;
 
@@ -333,6 +360,13 @@ fn match_opening_words(
     unclear
 }
 
+fn opening_match_text(k: &kural_core::KuralSummary, lang: Language) -> String {
+    match lang {
+        Language::Tamil => format!("{} {}", k.line1_ta, k.line2_ta),
+        Language::English => k.translation_en.trim().to_string(),
+    }
+}
+
 /// Parse the "which Kural" answer against the live corpus.
 pub fn parse_kural_selection_and_recitation(
     transcript: &str,
@@ -344,13 +378,7 @@ pub fn parse_kural_selection_and_recitation(
         for division in 1..=3u8 {
             if let Ok(list) = corpus.get_kurals_by_division(division) {
                 for k in list {
-                    let text = match lang {
-                        Language::Tamil => format!("{} {}", k.line1_ta, k.line2_ta),
-                        Language::English => {
-                            format!("{} {}", k.transliteration1, k.transliteration2)
-                        }
-                    };
-                    out.push((k.number, text));
+                    out.push((k.number, opening_match_text(&k, lang)));
                 }
             }
         }
@@ -712,6 +740,76 @@ mod tests {
         }
         assert_eq!(parse_yes_no_intent("banana"), YesNoIntent::Unclear);
         assert_eq!(parse_yes_no_intent(""), YesNoIntent::Unclear);
+        // Tamil sandhi normalization strips trailing vallinam (`ப்`, `த்`, `க்`, `ச்`).
+        assert_eq!(
+            parse_yes_no_intent_in_lang("ஆமாம்ப்", Language::Tamil),
+            YesNoIntent::Yes
+        );
+        assert_eq!(
+            parse_yes_no_intent_in_lang("வேண்டாம்க்", Language::Tamil),
+            YesNoIntent::No
+        );
+        assert_eq!(
+            parse_yes_no_intent_in_lang("சரித்", Language::English),
+            YesNoIntent::Yes
+        );
+    }
+
+    #[test]
+    fn expanded_anchor_words_and_english_opening_match() {
+        for phrase in [
+            "couplet 5",
+            "verse 12",
+            "thirukkural 1",
+            "thirukural 42",
+            "coral 7",
+            "koral 9",
+            "curl 3",
+            "cural 8",
+            "cura 10",
+        ] {
+            let parsed = parse_kural_selection_with_lines(phrase, Language::English, no_lines);
+            assert!(
+                matches!(parsed, KuralSelectionParse::SelectedOnly { .. }),
+                "expected SelectedOnly for {phrase:?}, got {parsed:?}"
+            );
+        }
+
+        let full = sample_full();
+        let summary = kural_core::KuralSummary {
+            number: full.kural.number,
+            division_id: full.kural.division_id,
+            adhikaram_id: full.kural.adhikaram_id,
+            adhikaram_ta: String::new(),
+            adhikaram_en: String::new(),
+            line1_ta: full.kural.line1_ta.clone(),
+            line2_ta: full.kural.line2_ta.clone(),
+            transliteration1: full.kural.transliteration1.clone(),
+            transliteration2: full.kural.transliteration2.clone(),
+            translation_en: full.kural.translation_en.clone(),
+        };
+        assert_eq!(
+            opening_match_text(&summary, Language::English),
+            "A is the first of letters."
+        );
+        let en_lines = || {
+            vec![
+                (1u16, opening_match_text(&summary, Language::English)),
+                (
+                    2u16,
+                    "No fruit have men of all their studied lore.".to_string(),
+                ),
+            ]
+        };
+        let matched = parse_kural_selection_with_lines(
+            "A is the first of letters",
+            Language::English,
+            en_lines,
+        );
+        assert!(
+            matches!(matched, KuralSelectionParse::SingleBreath { number: 1, .. }),
+            "expected English opening-word match on Kural 1, got {matched:?}"
+        );
     }
 
     #[test]

@@ -6,8 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["cli"]
+default = ["cli", "sherpa"]
 cli = ["dep:anyhow", "dep:clap", "tokio/rt-multi-thread", "tokio/macros", "tokio/time"]
+sherpa = ["dep:sherpa-onnx"]
 
 [dependencies]
 anyhow = { workspace = true, optional = true }
@@ -20,7 +21,7 @@ reqwest.workspace = true
 rustfft.workspace = true
 serde.workspace = true
 serde_json = { workspace = true }
-sherpa-onnx.workspace = true
+sherpa-onnx = { workspace = true, optional = true }
 strsim.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }

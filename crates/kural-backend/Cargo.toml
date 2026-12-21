@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["speech"]
+speech = ["kural-ai/sherpa"]
+
 [dependencies]
 chrono.workspace = true
 kural-audio = { path = "../kural-audio", default-features = false }

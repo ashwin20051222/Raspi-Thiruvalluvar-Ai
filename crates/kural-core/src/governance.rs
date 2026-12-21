@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 pub const GOVERNANCE_SCHEMA_VERSION: u32 = 1;
 
 /// Configuration schema version for `config.toml` and release packages (`v4.0.0`).
-pub const CONFIG_SCHEMA_VERSION: &str = "5.0.0";
+pub const CONFIG_SCHEMA_VERSION: &str = "5.1.0";
 
 /// Canonical scholar & open-weight attribution notice recorded in SQLite `db_meta`.
 pub const SCHOLAR_ATTRIBUTION_NOTICE: &str = "Classical Tamil & English Thirukkural commentaries (Mu. Va., Solomon Pappiah, Kalaignar M. Karunanidhi, Parimelazhagar) and offline Sherpa-ONNX / Model2Vec open weights; inspect models/manifest.json for full provenance.";

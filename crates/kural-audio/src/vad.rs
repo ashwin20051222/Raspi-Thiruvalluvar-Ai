@@ -1,3 +1,4 @@
+use crate::dsp::{TARGET_SAMPLE_RATE_HZ, VadBandpassFilter};
 use crate::error::AudioError;
 use crate::types::{CapturedAudio, VadBackend};
 use kural_core::CaptureMode;
@@ -18,12 +19,25 @@ const ZCR_MIN_SPEECH: f32 = 0.02;
 const ZCR_MAX_SPEECH: f32 = 0.45;
 const CLIPPING_THRESHOLD: f32 = 0.99;
 const MAX_NOISE_HISTORY_SAMPLES: usize = 160_000;
+/// Rolling minimum-statistics window (~2.0 s @ 32 ms/frame) preventing noise-floor freeze.
+const RECENT_RMS_WINDOW: usize = 64;
+const SUSTAINED_ELEVATED_MIN_FRAMES: u32 = 24;
+const SUSTAINED_WINDOW_MIN_LEN: usize = 16;
+/// Onset confirmation requires `3` of the last `4` frames voiced (`96–128 ms`).
+const ONSET_WINDOW_FRAMES: usize = 4;
+const ONSET_REQUIRED_VOICED: usize = 3;
+/// Silence-reset hysteresis requires `>= 2` consecutive voiced frames (`64 ms`).
+const SILENCE_RESET_REQUIRED_VOICED: u8 = 2;
 
-/// Pure-Rust adaptive energy and zero-crossing-rate fallback VAD.
+/// Pure-Rust adaptive energy and zero-crossing-rate fallback VAD with parallel `300–3400 Hz`
+/// bandpass sidechain and slow minimum-statistics noise-floor tracking.
 #[derive(Debug, Clone)]
 pub struct EnergyZcrVad {
     threshold_ratio: f32,
     noise_floor_rms: f32,
+    bandpass: VadBandpassFilter,
+    recent_rms: VecDeque<f32>,
+    sustained_elevated_frames: u32,
 }
 
 impl EnergyZcrVad {
@@ -38,6 +52,9 @@ impl EnergyZcrVad {
         Self {
             threshold_ratio: valid_ratio,
             noise_floor_rms: INITIAL_NOISE_FLOOR_RMS,
+            bandpass: VadBandpassFilter::new(TARGET_SAMPLE_RATE_HZ),
+            recent_rms: VecDeque::with_capacity(RECENT_RMS_WINDOW),
+            sustained_elevated_frames: 0,
         }
     }
 
@@ -45,6 +62,26 @@ impl EnergyZcrVad {
     #[must_use]
     pub fn noise_floor_rms(&self) -> f32 {
         self.noise_floor_rms
+    }
+
+    fn record_recent_rms(&mut self, rms: f32) {
+        if !rms.is_finite() {
+            return;
+        }
+        if self.recent_rms.len() == RECENT_RMS_WINDOW {
+            self.recent_rms.pop_front();
+        }
+        self.recent_rms.push_back(rms);
+    }
+
+    fn recent_rms_q20(&self) -> Option<f32> {
+        if self.recent_rms.len() < SUSTAINED_WINDOW_MIN_LEN {
+            return None;
+        }
+        let mut sorted: Vec<f32> = self.recent_rms.iter().copied().collect();
+        sorted.sort_by(f32::total_cmp);
+        let idx = ((sorted.len() - 1) * 20) / 100;
+        Some(sorted[idx])
     }
 
     fn adapt_noise_floor(&mut self, rms: f32) {
@@ -61,6 +98,17 @@ impl EnergyZcrVad {
             self.noise_floor_rms = updated.clamp(MIN_NOISE_FLOOR_RMS, MAX_NOISE_FLOOR_RMS);
         }
     }
+
+    fn adapt_noise_floor_sustained(&mut self, q20: f32) {
+        if !q20.is_finite() || q20 <= self.noise_floor_rms {
+            return;
+        }
+        let target = q20.min(MAX_NOISE_FLOOR_RMS);
+        let updated = 0.90 * self.noise_floor_rms + 0.10 * target;
+        if updated.is_finite() {
+            self.noise_floor_rms = updated.clamp(MIN_NOISE_FLOOR_RMS, MAX_NOISE_FLOOR_RMS);
+        }
+    }
 }
 
 impl Default for EnergyZcrVad {
@@ -72,6 +120,9 @@ impl Default for EnergyZcrVad {
 impl VadBackend for EnergyZcrVad {
     fn reset(&mut self) {
         self.noise_floor_rms = INITIAL_NOISE_FLOOR_RMS;
+        self.bandpass.reset();
+        self.recent_rms.clear();
+        self.sustained_elevated_frames = 0;
     }
 
     fn speech_probability(&mut self, frame_512_16k: &[f32]) -> Result<f32, AudioError> {
@@ -82,23 +133,40 @@ impl VadBackend for EnergyZcrVad {
             )));
         }
 
-        let rms = compute_rms(frame_512_16k);
-        let zcr = compute_zcr(frame_512_16k);
+        // Parallel 300–3400 Hz speech-band sidechain: keeps wideband audio untouched for STT/age.
+        let mut filtered = [0.0_f32; FRAME_SAMPLES_16K];
+        self.bandpass.process_into(frame_512_16k, &mut filtered);
+
+        let rms = compute_rms(&filtered);
+        let zcr = compute_zcr(&filtered);
         let zcr_in_speech_band = (ZCR_MIN_SPEECH..=ZCR_MAX_SPEECH).contains(&zcr);
+
+        self.record_recent_rms(rms);
 
         let floor = self.noise_floor_rms.max(MIN_NOISE_FLOOR_RMS);
         let ratio = if rms.is_finite() { rms / floor } else { 0.0 };
 
+        // Ratios below threshold_ratio stay cleanly <= 0.38 (well below 0.42 / 0.45 thresholds).
         let energy_score = if ratio >= self.threshold_ratio {
             let excess = (ratio - self.threshold_ratio) / self.threshold_ratio;
             (0.55 + 0.45 * (excess / (1.0 + excess))).clamp(0.55, 1.0)
         } else {
-            (0.45 * (ratio / self.threshold_ratio)).clamp(0.0, 0.45)
+            let norm = (ratio / self.threshold_ratio).clamp(0.0, 1.0);
+            (0.38 * norm * norm).clamp(0.0, 0.38)
         };
 
-        // Adapt ambient noise floor only when quiescent (below energy gate or outside speech ZCR).
+        // Adapt ambient noise floor normally when quiescent; otherwise use slow lower-quantile
+        // minimum-statistics tracking so a sustained fan/AC jump can never lock is_voiced=true forever.
         if !zcr_in_speech_band || ratio < self.threshold_ratio {
+            self.sustained_elevated_frames = 0;
             self.adapt_noise_floor(rms);
+        } else {
+            self.sustained_elevated_frames = self.sustained_elevated_frames.saturating_add(1);
+            if self.sustained_elevated_frames >= SUSTAINED_ELEVATED_MIN_FRAMES
+                && let Some(q20) = self.recent_rms_q20()
+            {
+                self.adapt_noise_floor_sustained(q20);
+            }
         }
 
         let prob = if zcr_in_speech_band {
@@ -136,6 +204,9 @@ pub struct UtteranceFramer {
     pre_roll_noise_16k: Vec<f32>,
     trailing_noise_16k: Vec<f32>,
     in_speech: bool,
+    onset_history: VecDeque<bool>,
+    onset_pending: VecDeque<(Vec<f32>, bool)>,
+    consecutive_voiced_in_speech: u8,
     total_wait_ms: u32,
     voiced_ms: u32,
     capture_elapsed_ms: u32,
@@ -168,6 +239,9 @@ impl UtteranceFramer {
             pre_roll_noise_16k: Vec::new(),
             trailing_noise_16k: Vec::new(),
             in_speech: false,
+            onset_history: VecDeque::with_capacity(ONSET_WINDOW_FRAMES),
+            onset_pending: VecDeque::with_capacity(ONSET_WINDOW_FRAMES),
+            consecutive_voiced_in_speech: 0,
             total_wait_ms: 0,
             voiced_ms: 0,
             capture_elapsed_ms: 0,
@@ -276,19 +350,52 @@ impl UtteranceFramer {
         max_duration_ms: u32,
     ) -> Result<FrameAction, AudioError> {
         if !self.in_speech {
-            if is_voiced {
-                self.in_speech = true;
-                self.samples_16k.reserve(self.pre_roll.len() + frame.len());
-                self.samples_16k.extend(self.pre_roll.drain(..));
-                self.samples_16k.extend_from_slice(frame);
-                self.speech_only_16k.extend_from_slice(frame);
-                self.voiced_ms = self.voiced_ms.saturating_add(FRAME_DURATION_MS);
-                self.capture_elapsed_ms = self.capture_elapsed_ms.saturating_add(FRAME_DURATION_MS);
-                self.silence_after_speech_ms = 0;
+            if self.onset_history.len() == ONSET_WINDOW_FRAMES {
+                self.onset_history.pop_front();
+            }
+            self.onset_history.push_back(is_voiced);
+            let voiced_in_window = self.onset_history.iter().filter(|&&v| v).count();
 
-                if self.capture_elapsed_ms >= max_duration_ms {
+            if is_voiced || !self.onset_pending.is_empty() {
+                self.onset_pending.push_back((frame.to_vec(), is_voiced));
+                if voiced_in_window >= ONSET_REQUIRED_VOICED {
+                    self.in_speech = true;
+                    let pending_samples = self.onset_pending.len() * FRAME_SAMPLES_16K;
+                    self.samples_16k
+                        .reserve(self.pre_roll.len() + pending_samples);
+                    self.samples_16k.extend(self.pre_roll.drain(..));
+                    while let Some((pframe, pvoiced)) = self.onset_pending.pop_front() {
+                        self.samples_16k.extend_from_slice(&pframe);
+                        self.capture_elapsed_ms =
+                            self.capture_elapsed_ms.saturating_add(FRAME_DURATION_MS);
+                        if pvoiced {
+                            self.speech_only_16k.extend_from_slice(&pframe);
+                            self.voiced_ms = self.voiced_ms.saturating_add(FRAME_DURATION_MS);
+                        }
+                    }
+                    self.onset_history.clear();
+                    self.consecutive_voiced_in_speech = SILENCE_RESET_REQUIRED_VOICED;
+                    self.silence_after_speech_ms = 0;
+
+                    if self.capture_elapsed_ms >= max_duration_ms {
+                        self.finished = true;
+                        return Ok(FrameAction::CaptureComplete(self.finalize_capture()));
+                    }
+                    return Ok(FrameAction::KeepWaiting);
+                }
+
+                // If the candidate window drained without confirming onset, demote pending frames to pre-roll/noise.
+                if voiced_in_window == 0 {
+                    while let Some((pframe, _)) = self.onset_pending.pop_front() {
+                        self.push_pre_roll(&pframe);
+                        self.push_noise_frame(&pframe);
+                    }
+                }
+
+                self.total_wait_ms = self.total_wait_ms.saturating_add(FRAME_DURATION_MS);
+                if self.total_wait_ms >= self.listening_timeout_ms {
                     self.finished = true;
-                    return Ok(FrameAction::CaptureComplete(self.finalize_capture()));
+                    return Ok(FrameAction::TimedOut);
                 }
                 return Ok(FrameAction::KeepWaiting);
             }
@@ -309,9 +416,21 @@ impl UtteranceFramer {
 
         if is_voiced {
             self.voiced_ms = self.voiced_ms.saturating_add(FRAME_DURATION_MS);
-            self.silence_after_speech_ms = 0;
             self.speech_only_16k.extend_from_slice(frame);
+            self.consecutive_voiced_in_speech = self.consecutive_voiced_in_speech.saturating_add(1);
+            if self.silence_after_speech_ms == 0
+                || self.consecutive_voiced_in_speech >= SILENCE_RESET_REQUIRED_VOICED
+            {
+                self.silence_after_speech_ms = 0;
+            } else {
+                // Single isolated voiced frame during trailing silence (e.g. 32 ms click/pop):
+                // do not reset silence_after_speech_ms until a second consecutive voiced frame arrives.
+                self.silence_after_speech_ms = self
+                    .silence_after_speech_ms
+                    .saturating_add(FRAME_DURATION_MS);
+            }
         } else {
+            self.consecutive_voiced_in_speech = 0;
             self.silence_after_speech_ms = self
                 .silence_after_speech_ms
                 .saturating_add(FRAME_DURATION_MS);
@@ -546,20 +665,22 @@ mod tests {
             assert_eq!(action, FrameAction::KeepWaiting);
         }
 
-        // Feed 3 voiced frames (350 Hz vowel-like sine at 0.15 amplitude).
+        // Feed 3 voiced frames (350 Hz vowel-like sine at 0.15 amplitude) to confirm 3-of-4 onset.
         for idx in 0..3 {
             let speech = sine_frame(350.0, 0.15, idx);
             let action = framer
                 .feed_512_frame(&speech, &mut vad)
                 .expect("speech frame");
             assert_eq!(action, FrameAction::KeepWaiting);
-            assert!(framer.is_capturing_speech());
+            assert_eq!(framer.is_capturing_speech(), idx == 2);
         }
 
-        // Feed 27 silent frames (27 * 32 = 864 ms >= 850 ms trailing silence).
+        // Feed up to 29 silent frames (27 * 32 = 864 ms >= 850 ms, allowing 1-2 frames of IIR bandpass decay).
         let silence = vec![0.0_f32; FRAME_SAMPLES_16K];
         let mut final_capture = None;
-        for _ in 0..27 {
+        let mut trailing_frames = 0_usize;
+        for _ in 0..29 {
+            trailing_frames += 1;
             match framer.feed_512_frame(&silence, &mut vad).expect("trailing") {
                 FrameAction::KeepWaiting => {}
                 FrameAction::CaptureComplete(c) => {
@@ -571,17 +692,22 @@ mod tests {
         }
 
         let captured = final_capture.expect("capture should complete");
-        // Expected samples: 4000 pre-roll + (3 speech + 27 trailing) * 512 = 19360 samples.
+        // Expected samples: 4000 pre-roll + (3 speech + trailing_frames) * 512.
         assert_eq!(PRE_ROLL_SAMPLES_16K, 4000);
         assert_eq!(
             captured.samples_16k.len(),
-            PRE_ROLL_SAMPLES_16K + 30 * FRAME_SAMPLES_16K
+            PRE_ROLL_SAMPLES_16K + (3 + trailing_frames) * FRAME_SAMPLES_16K
         );
         // The first sample of pre-roll comes from frame_idx 2 (last 4000 of 5120 = offset 1120 -> frame 2).
         assert!((captured.samples_16k[0] - 3.0e-5).abs() < 1e-7);
         assert_eq!(captured.pre_roll_noise_16k.len(), 10 * FRAME_SAMPLES_16K);
-        assert_eq!(captured.speech_only_16k.len(), 3 * FRAME_SAMPLES_16K);
-        assert_eq!(captured.voiced_ms, 96);
+        assert!(
+            (3 * FRAME_SAMPLES_16K..=4 * FRAME_SAMPLES_16K)
+                .contains(&captured.speech_only_16k.len()),
+            "expected 3-4 voiced frames (including up to 1 IIR decay frame), got {}",
+            captured.speech_only_16k.len() / FRAME_SAMPLES_16K
+        );
+        assert!((96..=128).contains(&captured.voiced_ms));
         assert!(captured.snr_db > 20.0);
     }
 
@@ -607,14 +733,14 @@ mod tests {
             assert!(!framer.is_capturing_speech());
         }
 
-        // Word 1: 4 voiced frames (128 ms).
+        // Word 1: 4 voiced frames (128 ms; confirms 3-of-4 onset on frame 3).
         for idx in 0..4 {
             let speech = sine_frame(350.0, 0.15, idx);
             assert_eq!(
                 framer.feed_512_frame(&speech, &mut vad).unwrap(),
                 FrameAction::KeepWaiting
             );
-            assert!(framer.is_capturing_speech());
+            assert_eq!(framer.is_capturing_speech(), idx >= 2);
         }
 
         // 1.2s inter-word pause: 38 * 32 ms = 1216 ms (well below 1450 ms trailing silence).
@@ -634,25 +760,37 @@ mod tests {
             );
         }
 
-        // Trailing silence: 45 frames = 1440 ms (< 1450 ms) keeps waiting; 46th = 1472 ms completes.
+        // Trailing silence: 45 frames = 1440 ms (< 1450 ms) keeps waiting; completes within 46-48 frames (allowing IIR decay).
         for _ in 0..45 {
             assert_eq!(
                 framer.feed_512_frame(&silence, &mut vad).unwrap(),
                 FrameAction::KeepWaiting
             );
         }
-        match framer.feed_512_frame(&silence, &mut vad).unwrap() {
-            FrameAction::CaptureComplete(captured) => {
-                assert_eq!(PRE_ROLL_SAMPLES_16K, 4000);
-                assert_eq!(captured.voiced_ms, 8 * 32);
-                assert_eq!(captured.speech_only_16k.len(), 8 * FRAME_SAMPLES_16K);
-                assert_eq!(
-                    captured.samples_16k.len(),
-                    PRE_ROLL_SAMPLES_16K + (4 + 38 + 4 + 46) * FRAME_SAMPLES_16K
-                );
+        let mut completed = None;
+        let mut extra_frames = 0_usize;
+        for _ in 0..3 {
+            extra_frames += 1;
+            match framer.feed_512_frame(&silence, &mut vad).unwrap() {
+                FrameAction::KeepWaiting => {}
+                FrameAction::CaptureComplete(c) => {
+                    completed = Some(c);
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
             }
-            other => panic!("expected CaptureComplete after trailing silence, got {other:?}"),
         }
+        let captured = completed.expect("expected CaptureComplete after trailing silence");
+        assert_eq!(PRE_ROLL_SAMPLES_16K, 4000);
+        assert!((8 * 32..=10 * 32).contains(&captured.voiced_ms));
+        assert!(
+            (8 * FRAME_SAMPLES_16K..=10 * FRAME_SAMPLES_16K)
+                .contains(&captured.speech_only_16k.len())
+        );
+        assert_eq!(
+            captured.samples_16k.len(),
+            PRE_ROLL_SAMPLES_16K + (4 + 38 + 4 + 45 + extra_frames) * FRAME_SAMPLES_16K
+        );
     }
 
     #[test]
@@ -684,28 +822,44 @@ mod tests {
                 FrameAction::KeepWaiting
             );
         }
-        let resumed = sine_frame(520.0, 0.2, 0);
+        // Two consecutive resumed voiced frames (64 ms) reset trailing silence hysteresis.
+        let resumed0 = sine_frame(520.0, 0.2, 0);
+        let resumed1 = sine_frame(520.0, 0.2, 1);
         assert_eq!(
-            framer.feed_512_frame(&resumed, &mut vad).unwrap(),
+            framer.feed_512_frame(&resumed0, &mut vad).unwrap(),
+            FrameAction::KeepWaiting
+        );
+        assert_eq!(
+            framer.feed_512_frame(&resumed1, &mut vad).unwrap(),
             FrameAction::KeepWaiting
         );
 
-        // Now 26 frames (832 ms) still keep waiting; 27th frame (864 ms >= 850 ms) completes.
+        // Now 26 frames (832 ms) still keep waiting; completes within 27-29 frames (allowing IIR decay).
         for _ in 0..26 {
             assert_eq!(
                 framer.feed_512_frame(&silence, &mut vad).unwrap(),
                 FrameAction::KeepWaiting
             );
         }
-        match framer.feed_512_frame(&silence, &mut vad).unwrap() {
-            FrameAction::CaptureComplete(captured) => {
-                assert_eq!(captured.voiced_ms, 5 * 32);
-                assert_eq!(captured.speech_only_16k.len(), 5 * FRAME_SAMPLES_16K);
-                assert!(captured.rms_level > 0.1);
-                assert_eq!(captured.clipping_ratio, 0.0);
+        let mut completed = None;
+        for _ in 0..3 {
+            match framer.feed_512_frame(&silence, &mut vad).unwrap() {
+                FrameAction::KeepWaiting => {}
+                FrameAction::CaptureComplete(c) => {
+                    completed = Some(c);
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
             }
-            other => panic!("expected CaptureComplete, got {other:?}"),
         }
+        let captured = completed.expect("expected CaptureComplete");
+        assert!((6 * 32..=8 * 32).contains(&captured.voiced_ms));
+        assert!(
+            (6 * FRAME_SAMPLES_16K..=8 * FRAME_SAMPLES_16K)
+                .contains(&captured.speech_only_16k.len())
+        );
+        assert!(captured.rms_level > 0.1);
+        assert_eq!(captured.clipping_ratio, 0.0);
     }
 
     #[test]
@@ -778,9 +932,18 @@ mod tests {
 
         let captured = completed.expect("FixedAgeSample should complete at 640 ms");
         assert_eq!(captured.samples_16k.len(), 20 * FRAME_SAMPLES_16K);
-        assert_eq!(captured.speech_only_16k.len(), 10 * FRAME_SAMPLES_16K);
-        assert_eq!(captured.pre_roll_noise_16k.len(), 10 * FRAME_SAMPLES_16K);
-        assert_eq!(captured.voiced_ms, 320);
+        // Allow up to 1 frame of 4th-order IIR bandpass decay ringdown after the abrupt sine cutoff.
+        assert!(
+            (10 * FRAME_SAMPLES_16K..=11 * FRAME_SAMPLES_16K)
+                .contains(&captured.speech_only_16k.len()),
+            "expected 10-11 voiced frames, got {}",
+            captured.speech_only_16k.len() / FRAME_SAMPLES_16K
+        );
+        assert!(
+            (9 * FRAME_SAMPLES_16K..=10 * FRAME_SAMPLES_16K)
+                .contains(&captured.pre_roll_noise_16k.len())
+        );
+        assert!((320..=352).contains(&captured.voiced_ms));
         assert!(captured.snr_db > 30.0);
     }
 
@@ -1091,6 +1254,123 @@ mod tests {
             captured.snr_db > 15.0,
             "trailing silence should recover positive SNR even with loud onset pre_roll, got {:.2} dB",
             captured.snr_db
+        );
+    }
+
+    #[test]
+    fn energy_zcr_vad_adapts_out_of_step_noise_jump_and_stays_below_0_45_under_ratio() {
+        let mut vad = EnergyZcrVad::default();
+        // Prime with quiet ambient frames so floor drops near MIN_NOISE_FLOOR_RMS.
+        let quiet = vec![0.001_f32; FRAME_SAMPLES_16K];
+        for _ in 0..10 {
+            let _ = vad.speech_probability(&quiet).unwrap();
+        }
+        let low_floor = vad.noise_floor_rms();
+
+        // Sub-threshold speech-band frame (ratio ~2.3x < 2.5x) must stay cleanly < 0.45.
+        let sub_amp = low_floor * 2.33 * std::f32::consts::SQRT_2;
+        let sub_frame = sine_frame(500.0, sub_amp, 0);
+        let sub_prob = vad.speech_probability(&sub_frame).unwrap();
+        assert!(
+            sub_prob < 0.42,
+            "sub-threshold ratio=2.33 prob must stay < 0.42, got {sub_prob}"
+        );
+
+        // Sudden sustained fan/AC step noise jump in speech ZCR band must NOT freeze is_voiced=true forever.
+        let mut last_prob = 1.0_f32;
+        for idx in 0..100 {
+            let fan_noise = sine_frame(450.0, 0.04, idx);
+            last_prob = vad.speech_probability(&fan_noise).unwrap();
+        }
+        assert!(
+            vad.noise_floor_rms() > low_floor * 4.0,
+            "noise floor should track sustained noise jump upward, stayed at {}",
+            vad.noise_floor_rms()
+        );
+        assert!(
+            last_prob < 0.5,
+            "VAD remained frozen voiced after sustained noise jump (last_prob={last_prob})"
+        );
+    }
+
+    #[test]
+    fn isolated_32ms_click_does_not_trigger_onset_or_reset_trailing_silence() {
+        struct ClickVad {
+            frame_idx: usize,
+            clicks: Vec<usize>,
+            speech_range: std::ops::Range<usize>,
+        }
+        impl VadBackend for ClickVad {
+            fn reset(&mut self) {
+                self.frame_idx = 0;
+            }
+            fn speech_probability(&mut self, _frame_512_16k: &[f32]) -> Result<f32, AudioError> {
+                let idx = self.frame_idx;
+                self.frame_idx += 1;
+                if self.clicks.contains(&idx) || self.speech_range.contains(&idx) {
+                    Ok(0.95)
+                } else {
+                    Ok(0.05)
+                }
+            }
+        }
+
+        // Single 32 ms click before speech must NOT trigger onset.
+        let mut vad = ClickVad {
+            frame_idx: 0,
+            clicks: vec![2, 16], // click at 2 (during wait), click at 16 (during trailing silence)
+            speech_range: 8..12, // real speech burst (4 frames = 128 ms)
+        };
+        let mut framer = UtteranceFramer::new(
+            CaptureMode::VadCommand {
+                max_duration_ms: 5000,
+            },
+            0.5,
+            5000,
+            320, // 10 frames trailing silence
+        );
+
+        let silence = vec![0.0_f32; FRAME_SAMPLES_16K];
+        let tone = sine_frame(440.0, 0.15, 0);
+
+        for idx in 0..8 {
+            let f = if idx == 2 { &tone } else { &silence };
+            assert_eq!(
+                framer.feed_512_frame(f, &mut vad).unwrap(),
+                FrameAction::KeepWaiting
+            );
+            assert!(
+                !framer.is_capturing_speech(),
+                "isolated 32 ms click at frame {idx} must not confirm speech onset"
+            );
+        }
+
+        // Real speech burst (frames 8..12) confirms onset on 3rd voiced frame (frame 10).
+        for idx in 8..12 {
+            assert_eq!(
+                framer.feed_512_frame(&tone, &mut vad).unwrap(),
+                FrameAction::KeepWaiting
+            );
+            assert_eq!(framer.is_capturing_speech(), idx >= 10);
+        }
+
+        // Trailing silence with an isolated 32 ms click at frame 16 must STILL complete at frame 21 (10th frame after speech).
+        let mut completed_at = None;
+        for idx in 12..30 {
+            let f = if idx == 16 { &tone } else { &silence };
+            match framer.feed_512_frame(f, &mut vad).unwrap() {
+                FrameAction::KeepWaiting => {}
+                FrameAction::CaptureComplete(_) => {
+                    completed_at = Some(idx);
+                    break;
+                }
+                FrameAction::TimedOut => panic!("unexpected timeout"),
+            }
+        }
+        assert_eq!(
+            completed_at,
+            Some(21),
+            "isolated 32 ms click at frame 16 must not reset trailing silence timer"
         );
     }
 }

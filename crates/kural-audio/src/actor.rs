@@ -25,19 +25,20 @@ use tokio::sync::{mpsc, oneshot, watch};
 const ACTOR_TICK_MS: u64 = 16;
 const STREAM_ACTIVE_TICK_MS: u64 = 4;
 const COMMAND_QUEUE_CAP: usize = 64;
-const TRAILING_SILENCE_MS: u32 = 1450;
+const TRAILING_SILENCE_MS: u32 = 850;
 const DEFAULT_TTS_CACHE_MAX_ENTRIES: usize = 16;
 const WATCHDOG_TIMEOUT_MS: u64 = 500;
 const REOPEN_BACKOFF_MS: [u64; 3] = [500, 1000, 2000];
 const MAX_TICKS_RING_DRAIN_CHUNKS: usize = 16;
-/// Pre-buffer window (`250 ms`) held before starting streaming playback to prevent Pi 4 underruns.
-pub const STREAM_PREBUFFER_MS: u64 = 250;
+/// Pre-buffer window (`140 ms`) held before starting streaming playback to prevent Pi 4 underruns
+/// while keeping time-to-first-audio snappy.
+pub const STREAM_PREBUFFER_MS: u64 = 140;
 const OUTPUT_RING_CAPACITY_SECS: usize = 6;
 const MAX_STREAM_FRAMES_PER_TICK: usize = 256;
 /// Trailing zero-PCM silence appended after completed speech/SFX so the ALSA/PipeWire hardware
 /// buffer drains the final spoken syllable (especially Tamil word endings) before capture or the
 /// next utterance interrupts playback. Cancellation via `stop_and_clear()` remains instant.
-pub(crate) const OUTPUT_TAIL_SILENCE_MS: u32 = 160;
+pub(crate) const OUTPUT_TAIL_SILENCE_MS: u32 = 80;
 
 fn append_trailing_silence_interleaved(
     buf: &mut Vec<f32>,
@@ -2552,6 +2553,8 @@ impl AudioActor {
 
             // Always feed AudioConditioner continuously so 4th-order 80 Hz HPF and 50/60 Hz
             // notch biquad state stays settled without step-response spikes.
+            // Note: EnergyZcrVad runs its own parallel 300-3400 Hz VadBandpassFilter sidechain
+            // internally, so wideband 80 Hz+ conditioned PCM stays untouched for STT and age estimation.
             self.conditioner.process_in_place(&mut mono_16k);
 
             if !self.echo_guard.accepts_mic_samples() {
@@ -3692,7 +3695,7 @@ mod tests {
         assert!(handle.play_cached_tts_by_key(777, 1.25).await.unwrap());
         tokio::time::sleep(Duration::from_millis(70)).await;
         assert_eq!(*state_rx.borrow(), AudioState::Idle);
-        // 100 ms @ 22.05 kHz conditioned to 48 kHz stereo (9_600) + 160 ms trailing drain pad (15_360).
+        // 100 ms @ 22.05 kHz conditioned to 48 kHz stereo (9_600) + 80 ms trailing drain pad (7_680).
         let tail_samples = (48_000_usize * OUTPUT_TAIL_SILENCE_MS as usize / 1000) * 2;
         assert_eq!(
             sim_out.appended_meta()[0],
@@ -3758,7 +3761,7 @@ mod tests {
 
     #[tokio::test]
     async fn actor_stream_conditions_immediately_without_double_prebuffer_or_double_fade() {
-        assert_eq!(STREAM_PREBUFFER_MS, 250);
+        assert_eq!(STREAM_PREBUFFER_MS, 140);
         let cfg = AudioConfig {
             echo_cooldown_ms: 40,
             earcon_guard_ms: 20,
@@ -3918,7 +3921,7 @@ mod tests {
     }
 
     #[test]
-    fn ringbuf_playback_source_prebuffers_250ms_at_48khz_and_finishes_cleanly() {
+    fn ringbuf_playback_source_prebuffers_140ms_at_48khz_and_finishes_cleanly() {
         use rodio::Source;
 
         let (mut writer, mut source) =
@@ -3926,29 +3929,29 @@ mod tests {
         assert_eq!(source.sample_rate().get(), 48_000);
         assert_eq!(source.channels().get(), 2);
 
-        // 250 ms @ 48 kHz stereo = 24_000 samples. Pushing 12_000 keeps pre-buffer silent with 0 underruns.
-        writer.push_interleaved(&vec![0.25_f32; 12_000]);
+        // 140 ms @ 48 kHz stereo = 13_440 samples. Pushing 6_720 keeps pre-buffer silent with 0 underruns.
+        writer.push_interleaved(&vec![0.25_f32; 6_720]);
         for _ in 0..8 {
             assert_eq!(source.next(), Some(0.0));
         }
         assert_eq!(writer.underruns(), 0);
 
-        // Crossing 24_000 threshold releases queued samples immediately.
-        writer.push_interleaved(&vec![0.5_f32; 12_000]);
+        // Crossing 13_440 threshold releases queued samples immediately.
+        writer.push_interleaved(&vec![0.5_f32; 6_720]);
         let mut played = Vec::new();
         writer.mark_finished();
         for s in &mut source {
             played.push(s);
         }
-        assert_eq!(played.len(), 24_000);
+        assert_eq!(played.len(), 13_440);
         assert!((played[0] - 0.25).abs() < 1e-6);
-        assert!((played[12_000] - 0.5).abs() < 1e-6);
+        assert!((played[6_720] - 0.5).abs() < 1e-6);
         assert_eq!(writer.underruns(), 0);
 
         // Stop immediately halts source iteration.
         let (mut w2, mut s2) =
             create_ringbuf_playback_pair(48_000, 2, STREAM_PREBUFFER_MS).expect("ring pair 2");
-        w2.push_interleaved(&vec![0.1_f32; 24_000]);
+        w2.push_interleaved(&vec![0.1_f32; 13_440]);
         assert!((s2.next().unwrap() - 0.1).abs() < 1e-6);
         w2.stop();
         assert_eq!(s2.next(), None);

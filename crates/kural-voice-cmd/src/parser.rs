@@ -809,11 +809,25 @@ fn classify_number_token(tok: &str) -> Option<NumPart> {
 /// Contextual ASR homophone number tokens that are ONLY accepted when adjacent to another
 /// unambiguous number token (prevents Tamil words like "போர்" / English "oh" firing alone).
 fn classify_contextual_number_token(tok: &str) -> Option<NumPart> {
-    match tok {
+    classify_anchored_en_homophone(tok).or(match tok {
         "oh" | "o" | "ஓ" => Some(NumPart::Zero),
         "டு" => Some(NumPart::Unit(2)),
         "போர்" => Some(NumPart::Unit(4)),
         "வெயிட்" => Some(NumPart::Unit(8)),
+        _ => None,
+    })
+}
+
+/// English Whisper number homophones allowed as a single token ONLY when explicitly anchored
+/// by a Kural/Adhikaram keyword (and not followed by a non-polite English word like `"for me"`).
+fn classify_anchored_en_homophone(tok: &str) -> Option<NumPart> {
+    match tok {
+        "won" => Some(NumPart::Unit(1)),
+        "too" => Some(NumPart::Unit(2)),
+        "tree" | "free" => Some(NumPart::Unit(3)),
+        "for" => Some(NumPart::Unit(4)),
+        "sex" => Some(NumPart::Unit(6)),
+        "ate" => Some(NumPart::Unit(8)),
         _ => None,
     }
 }
@@ -892,11 +906,16 @@ fn try_parse_digit_sequence(tokens: &[&str], allow_two_digits: bool) -> Option<(
     Some((value, digits.len()))
 }
 
-/// Accumulate a contiguous slice of tokens into a single `u32` number, returning the number
-/// and how many tokens were consumed (stopping before non-number tokens).
-fn parse_number_span_with_opts(tokens: &[&str], allow_two_digit_seq: bool) -> Option<(u32, usize)> {
-    if let Some(seq) = try_parse_digit_sequence(tokens, allow_two_digit_seq) {
-        return Some(seq);
+/// Accumulate a contiguous slice of tokens into a single `u32` number, returning the number,
+/// how many tokens were consumed (stopping before non-number tokens), and whether at least one
+/// unambiguous non-homophone number token was seen.
+fn parse_number_span_internal(
+    tokens: &[&str],
+    allow_two_digit_seq: bool,
+    allow_anchored_en_homophone: bool,
+) -> Option<(u32, usize, bool)> {
+    if let Some((val, consumed)) = try_parse_digit_sequence(tokens, allow_two_digit_seq) {
+        return Some((val, consumed, true));
     }
 
     let mut total: u64 = 0;
@@ -980,6 +999,10 @@ fn parse_number_span_with_opts(tokens: &[&str], allow_two_digit_seq: bool) -> Op
                     || (idx + 1 < tokens.len()
                         && classify_number_token(trim_token_edges(tokens[idx + 1])).is_some());
                 if allow_contextual && let Some(p) = classify_contextual_number_token(tok) {
+                    (p, true)
+                } else if allow_anchored_en_homophone
+                    && let Some(p) = classify_anchored_en_homophone(tok)
+                {
                     (p, true)
                 } else {
                     break;
@@ -1095,12 +1118,26 @@ fn parse_number_span_with_opts(tokens: &[&str], allow_two_digit_seq: bool) -> Op
         last_non_connector_consumed = idx;
     }
 
-    if !saw_value || !saw_non_contextual || last_non_connector_consumed == 0 {
+    if !saw_value
+        || (!saw_non_contextual && !allow_anchored_en_homophone)
+        || last_non_connector_consumed == 0
+    {
         return None;
     }
 
     let val = u32::try_from(total + current).ok()?;
-    Some((val, last_non_connector_consumed))
+    Some((val, last_non_connector_consumed, saw_non_contextual))
+}
+
+fn parse_number_span_with_opts(tokens: &[&str], allow_two_digit_seq: bool) -> Option<(u32, usize)> {
+    parse_number_span_internal(tokens, allow_two_digit_seq, false).map(|(n, c, _)| (n, c))
+}
+
+fn is_homophone_safe_trailing_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "please" | "kindly" | "ok" | "okay" | "read" | "play" | "speak"
+    )
 }
 
 fn parse_number_span(tokens: &[&str]) -> Option<(u32, usize)> {
@@ -1275,6 +1312,10 @@ fn is_kural_anchor(tok: &str) -> bool {
     KURAL_ANCHORS
         .iter()
         .any(|&cand| fuzzy_token_matches(tok, cand))
+}
+
+fn is_strict_kural_mishearing(tok: &str) -> bool {
+    matches!(tok, "girl" | "rural" | "cool" | "cereal")
 }
 
 fn is_adhikaram_anchor(tok: &str) -> bool {
@@ -1524,7 +1565,12 @@ pub fn extract_anchored_number(raw: &str) -> Option<AnchoredNumber> {
                 j += 1;
             }
             if j < tokens.len()
-                && let Some((n, _)) = parse_number_span_with_opts(&tokens[j..], true)
+                && let Some((n, consumed, saw_unambiguous)) =
+                    parse_number_span_internal(&tokens[j..], true, true)
+                && (saw_unambiguous
+                    || tokens[j + consumed..]
+                        .iter()
+                        .all(|t| is_homophone_safe_trailing_token(t)))
             {
                 return Some(AnchoredNumber::Adhikaram(n));
             }
@@ -1551,7 +1597,12 @@ pub fn extract_anchored_number(raw: &str) -> Option<AnchoredNumber> {
                 j += 1;
             }
             if j < tokens.len()
-                && let Some((n, _)) = parse_number_span_with_opts(&tokens[j..], true)
+                && let Some((n, consumed, saw_unambiguous)) =
+                    parse_number_span_internal(&tokens[j..], true, true)
+                && (saw_unambiguous
+                    || tokens[j + consumed..]
+                        .iter()
+                        .all(|t| is_homophone_safe_trailing_token(t)))
             {
                 return Some(AnchoredNumber::Kural(n));
             }
@@ -1592,6 +1643,16 @@ pub fn extract_anchored_number(raw: &str) -> Option<AnchoredNumber> {
                         return Some(AnchoredNumber::Kural(n));
                     }
                 }
+            }
+        } else if is_strict_kural_mishearing(tokens[i]) && !has_temporal_or_unit {
+            // Strict mishearings ("girl", "rural", "cool", "cereal") ONLY trigger when
+            // immediately followed by a valid unambiguous Kural number in 1..=1330.
+            let j = i + 1;
+            if j < tokens.len()
+                && let Some((n, _)) = parse_number_span_with_opts(&tokens[j..], true)
+                && (1..=1330).contains(&n)
+            {
+                return Some(AnchoredNumber::Kural(n));
             }
         }
     }
@@ -2303,5 +2364,51 @@ mod tests {
             extract_anchored_number("Tell me a cure about friends"),
             None
         );
+    }
+
+    #[test]
+    fn parses_contextual_english_number_homophones_and_strict_kural_mishearings() {
+        for (utterance, expected) in [
+            ("kural won", 1),
+            ("kural too", 2),
+            ("kural tree", 3),
+            ("kural free", 3),
+            ("kural for", 4),
+            ("kural for please", 4),
+            ("kural sex", 6),
+            ("kural ate", 8),
+            ("coral ate", 8),
+            ("girl 42", 42),
+            ("rural 1", 1),
+            ("cool 135", 135),
+            ("cereal 10", 10),
+        ] {
+            assert_eq!(
+                extract_anchored_number(utterance),
+                Some(AnchoredNumber::Kural(expected)),
+                "expected Kural({expected}) for '{utterance}'"
+            );
+        }
+
+        // Non-Kural phrases and prepositional English tails must NOT misparse as Kural numbers.
+        for rejected in [
+            "for me",
+            "too good",
+            "won the game",
+            "kural for me",
+            "kural for love",
+            "kural too fast",
+            "girl for me",
+            "cool story",
+            "cool 2000",
+            "2 girls",
+            "girl 5 years",
+        ] {
+            assert_eq!(
+                extract_anchored_number(rejected),
+                None,
+                "expected None for '{rejected}'"
+            );
+        }
     }
 }

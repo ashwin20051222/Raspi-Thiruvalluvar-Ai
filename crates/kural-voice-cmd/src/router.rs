@@ -169,8 +169,16 @@ const COMMAND_TABLE: &[(&str, StaticAction)] = &[
     ("முகப்பு", StaticAction::Navigate(AppScreen::Start)),
     ("தொடக்கம்", StaticAction::Navigate(AppScreen::Start)),
     ("practice", StaticAction::EnterPractice),
+    ("practice mode", StaticAction::EnterPractice),
     ("start practice", StaticAction::EnterPractice),
     ("open practice", StaticAction::EnterPractice),
+    ("kural practice", StaticAction::EnterPractice),
+    ("go to practice", StaticAction::EnterPractice),
+    ("lets practice", StaticAction::EnterPractice),
+    ("recite", StaticAction::EnterPractice),
+    ("recitation", StaticAction::EnterPractice),
+    ("memorize", StaticAction::EnterPractice),
+    ("test me", StaticAction::EnterPractice),
     ("பயிற்சி", StaticAction::EnterPractice),
     ("kids", StaticAction::SelectAge(AgeGroup::Kids)),
     ("kid", StaticAction::SelectAge(AgeGroup::Kids)),
@@ -1971,5 +1979,27 @@ mod tests {
             route_transcript_in_ai_modal("adhikaram 134", &ctx),
             Err(VOICE_ADHIKARAM_RANGE_ERROR)
         );
+    }
+
+    #[test]
+    fn english_practice_synonyms_route_to_enter_practice() {
+        let ctx = RouterContext::default();
+        for phrase in [
+            "practice mode",
+            "recite",
+            "recitation",
+            "memorize",
+            "test me",
+            "kural practice",
+            "go to practice",
+            "let's practice",
+        ] {
+            let out = route_transcript(phrase, Language::English, ctx);
+            assert_eq!(
+                out.cmd,
+                BackendCommand::EnterPractice,
+                "expected EnterPractice for '{phrase}'"
+            );
+        }
     }
 }

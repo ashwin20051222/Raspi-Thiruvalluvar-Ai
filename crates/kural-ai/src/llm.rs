@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-const CLAUSE_SPLIT_MIN_CHARS: usize = 60;
+const CLAUSE_SPLIT_MIN_CHARS: usize = 40;
 const CLAUSE_SPLIT_MIN_WORDS: usize = 6;
 const TCP_PROBE_TIMEOUT_MS: u64 = 120;
 const STARTUP_HEALTH_MAX_WAIT_MS: u64 = 25_000;
@@ -361,6 +361,22 @@ impl LlamaServerGuard {
     /// Auto-spawn bundled `llama-server` on loopback if `ai_cfg.llm_auto_spawn` is `true`,
     /// no local listener is already active, and both `llama-server` and `.gguf` model exist.
     pub fn start_if_configured(models_dir: &Path, ai_cfg: &AiConfig) -> Option<Self> {
+        #[cfg(target_os = "android")]
+        {
+            let _ = (models_dir, ai_cfg);
+            tracing::info!(
+                "Skipping llama-server subprocess spawn on Android (SELinux W^X restriction)"
+            );
+            return None;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            Self::start_if_configured_desktop(models_dir, ai_cfg)
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn start_if_configured_desktop(models_dir: &Path, ai_cfg: &AiConfig) -> Option<Self> {
         if !ai_cfg.llm_auto_spawn {
             return None;
         }
@@ -534,6 +550,8 @@ pub fn build_llama_server_command(
         &ai_cfg.llm_ctx_size.to_string(),
         "--parallel",
         "1",
+        // Keep cold startup fast on Pi 4B; skip synthetic warmup pass at boot (warmup can be
+        // performed on-demand or enabled by dropping this flag on faster desktop hosts).
         "--no-warmup",
         "--poll",
         "0",
@@ -823,10 +841,22 @@ impl LlmSentenceChunker {
                     }
                     continue;
                 }
-                // End of current buffer: emit `?`/`!`/`।` immediately; wait 1 token after `.` in case
-                // more decimal digits or initial letters follow.
+                // End of current buffer: emit `?`/`!`/`।` immediately. For `.`, also emit
+                // immediately when it ends a real word (>= 4 Unicode chars, no earlier `.` in the
+                // token, and not after a digit) so Sentence 1 is never stalled waiting for another
+                // token; keep waiting 1 token after short abbreviations (`Dr.`, `மு.வ.`) or digits.
                 if ch != '.' {
                     return Some(next_byte);
+                }
+                if !prev_digit {
+                    let token_start = chars[..i]
+                        .iter()
+                        .rposition(|&(_, c)| c.is_whitespace())
+                        .map_or(0, |pos| pos + 1);
+                    let token_slice = &chars[token_start..i];
+                    if token_slice.len() >= 4 && !token_slice.iter().any(|&(_, c)| c == '.') {
+                        return Some(next_byte);
+                    }
                 }
             }
             if matches!(ch, ',' | ';' | ':')
@@ -1376,6 +1406,13 @@ mod tests {
             "decimal 1.25x must stay unsplit: {out:?}"
         );
         assert!(out.len() >= 3, "expected >=3 chunks, got {out:?}");
+
+        // Genuine sentence-ending `.` emits immediately without waiting for the next token;
+        // short abbreviations (`Dr.`, `மு.வ.`) and trailing digits (`1.`) still wait.
+        let mut c2 = LlmSentenceChunker::new();
+        assert_eq!(c2.push("இது ஒரு நல்ல பொருள்."), vec!["இது ஒரு நல்ல பொருள்."]);
+        assert!(c2.push("Dr.").is_empty());
+        assert_eq!(c2.flush().as_deref(), Some("Dr."));
     }
 
     #[test]

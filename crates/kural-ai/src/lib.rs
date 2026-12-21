@@ -22,9 +22,14 @@ mod explainer;
 pub mod guardrail;
 mod llm;
 pub mod reranker;
+#[cfg(not(feature = "sherpa"))]
+mod sherpa_stub;
+#[cfg(feature = "sherpa")]
 mod stt;
 mod telemetry;
+#[cfg(feature = "sherpa")]
 mod tts;
+#[cfg(feature = "sherpa")]
 mod vad;
 
 pub use age::{
@@ -58,11 +63,23 @@ pub use reranker::{
     RERANKER_FEATURE_DIM, RERANKER_MODEL_REL_PATH, RerankCorpusCache, Stage2Reranker,
     extract_reranker_features, extract_reranker_features_cached, to_phonetic_skeleton,
 };
+#[cfg(not(feature = "sherpa"))]
+pub use sherpa_stub::{
+    BilingualRun, CLAUSE_PAUSE_MS, COUPLET_PAUSE_MS, CollectedTtsAudio, EnSttFiles, LINE_PAUSE_MS,
+    SENTENCE_PAUSE_MS, SherpaSileroVad, SpeechEngine, SttTranscription, TaSttFiles,
+    TimedTtsCollection, TtsEngine, TtsSynthMetrics, VITS_LENGTH_SCALE_ENGLISH,
+    VITS_LENGTH_SCALE_TAMIL, VITS_NOISE_SCALE, VITS_NOISE_W, compute_tts_model_fingerprint,
+    detect_text_language, discover_en_stt_files, discover_ta_stt_files, has_piper_vits_model,
+    normalize_spoken_text, parse_wav_pcm_mono_i16, patch_piper_onnx_dir, segment_bilingual_runs,
+    split_tts_sentences,
+};
+#[cfg(feature = "sherpa")]
 pub use stt::{EnSttFiles, TaSttFiles, discover_en_stt_files, discover_ta_stt_files};
 pub use telemetry::{
     RagQueryDiagnostics, RagTraceSpan, StageLatencies, TraceSinkHandle, current_utc_rfc3339,
     next_trace_id, parse_trace_span_json, scrub_pii,
 };
+#[cfg(feature = "sherpa")]
 pub use tts::{
     BilingualRun, CLAUSE_PAUSE_MS, COUPLET_PAUSE_MS, CollectedTtsAudio, LINE_PAUSE_MS,
     SENTENCE_PAUSE_MS, SpeechEngine, SttTranscription, TimedTtsCollection, TtsEngine,
@@ -71,4 +88,5 @@ pub use tts::{
     normalize_spoken_text, parse_wav_pcm_mono_i16, patch_piper_onnx_dir, segment_bilingual_runs,
     split_tts_sentences,
 };
+#[cfg(feature = "sherpa")]
 pub use vad::SherpaSileroVad;

@@ -1,0 +1,18 @@
+[application]
+name = "raspi-thiruvalluvar"
+default_platform = "desktop"
+out_dir = "dist"
+asset_dir = "crates/kural-app/assets"
+
+[bundle]
+identifier = "com.raspi.thiruvalluvar"
+publisher = "Raspi Thiruvalluvar"
+icon = ["packaging/linux/icons/128x128.png"]
+resources = ["data/thirukkural.db", "assets/practice/*"]
+short_description = "100% offline bilingual Tamil & English Thirukkural companion"
+long_description = "Offline Tamil and English Thirukkural companion with local voice, recitation practice, and study modes."
+
+[android]
+package = "com.raspi.thiruvalluvar"
+min_sdk_version = 26
+target_sdk_version = 35

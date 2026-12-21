@@ -14,34 +14,37 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// Silent pause duration inserted between Thirukkural Adi 1 and Adi 2 (`220 ms`).
-pub const COUPLET_PAUSE_MS: u32 = 220;
-/// Silent pause duration inserted between newline-separated couplet/prose lines (`220 ms`).
+/// Silent pause duration inserted between Thirukkural Adi 1 and Adi 2 (`290 ms`).
+pub const COUPLET_PAUSE_MS: u32 = 290;
+/// Silent pause duration inserted between newline-separated prose lines (`220 ms`).
 pub const LINE_PAUSE_MS: u32 = 220;
 /// Silent pause duration inserted at commas, semicolons, and colons (`160 ms`).
 pub const CLAUSE_PAUSE_MS: u32 = 160;
-/// Silent pause duration inserted between sentences and between couplets and explanations (`420 ms`).
-pub const SENTENCE_PAUSE_MS: u32 = 420;
+/// Silent pause duration inserted between sentences and between couplets and explanations (`450 ms`).
+pub const SENTENCE_PAUSE_MS: u32 = 450;
 
 /// Human prosody synthesis parameters for `sherpa-onnx` VITS models.
-pub const VITS_NOISE_SCALE: f32 = 0.42;
-pub const VITS_NOISE_W: f32 = 0.55;
-pub const VITS_LENGTH_SCALE_TAMIL: f32 = 1.08;
+pub const VITS_NOISE_SCALE: f32 = 0.62;
+pub const VITS_NOISE_W: f32 = 0.78;
+pub const VITS_LENGTH_SCALE_TAMIL: f32 = 1.02;
 pub const VITS_LENGTH_SCALE_ENGLISH: f32 = 1.00;
+const VITS_NOISE_SCALE_ENGLISH: f32 = 0.667;
+const VITS_NOISE_W_ENGLISH: f32 = 0.80;
 
 const DEFAULT_FALLBACK_SAMPLE_RATE_HZ: u32 = 22_050;
 const BASE_ESPEAK_WPM: f32 = 165.0;
 const SEND_BACKOFF_MS: u64 = 2;
 const VITS_PEAK_CEILING: f32 = 0.8595;
-/// Avoid over-splitting short clauses at `,`, `;`, `:` so prosody stays smooth and VITS incurs fewer calls.
-const MIN_CLAUSE_SPLIT_WORDS: usize = 12;
-const MIN_CLAUSE_SPLIT_CHARS: usize = 90;
-const MIN_CLAUSE_TAIL_WORDS: usize = 4;
-const MIN_CLAUSE_TAIL_CHARS: usize = 24;
+/// Split moderately long clauses at `,`, `;`, `:` so speech carries natural breath pauses.
+const MIN_CLAUSE_SPLIT_WORDS: usize = 8;
+const MIN_CLAUSE_SPLIT_CHARS: usize = 56;
+const MIN_CLAUSE_TAIL_WORDS: usize = 3;
+const MIN_CLAUSE_TAIL_CHARS: usize = 16;
 /// Bounded 1-sentence lookahead slot so `Sentence N+1` pre-synthesizes while `Sentence N` streams.
 const TTS_LOOKAHEAD_CAPACITY: usize = 1;
 
@@ -1288,10 +1291,11 @@ impl SpeechEngine {
 
     /// Stream sentence-chunked `i16` mono PCM audio over `pcm_tx` with mid-stream cancellation.
     ///
-    /// Inserts a `350 ms` ([`COUPLET_PAUSE_MS`]) zero-PCM silent [`PcmChunk`] between consecutive
-    /// non-empty entries in `text_chunks` and `150 ms` between newline-separated lines inside a chunk.
-    /// Stops immediately with [`AiError::Cancelled`] if `cancel` is triggered or `pcm_tx` closes,
-    /// never emitting `is_final: true` on abort.
+    /// Inserts [`COUPLET_PAUSE_MS`] (`290 ms`) between Tamil Adi 1 and Adi 2, [`LINE_PAUSE_MS`]
+    /// (`220 ms`) between other newline-separated lines, [`CLAUSE_PAUSE_MS`] (`160 ms`) at long
+    /// internal clause breaks, and [`SENTENCE_PAUSE_MS`] (`450 ms`) between sentences and after
+    /// couplets before explanations. Stops immediately with [`AiError::Cancelled`] if `cancel` is
+    /// triggered or `pcm_tx` closes, never emitting `is_final: true` on abort.
     pub fn synthesize_streaming(
         &mut self,
         text_chunks: &[&str],
@@ -1333,7 +1337,7 @@ impl SpeechEngine {
     }
 
     /// Synthesize incoming sentences incrementally from `sentence_rx` (e.g., streamed live from
-    /// the local LLM) into `pcm_tx` with natural inter-sentence (`420 ms`) and clause (`160 ms`)
+    /// the local LLM) into `pcm_tx` with natural inter-sentence (`450 ms`) and clause (`160 ms`)
     /// pauses, minimizing time-to-first-audio.
     pub fn synthesize_sentence_stream_collecting_timed(
         &mut self,
@@ -1396,10 +1400,12 @@ impl SpeechEngine {
                         }
                     }
 
-                    for step in plan {
+                    let plan_len = plan.len();
+                    for (step_idx, step) in plan.into_iter().enumerate() {
                         if cancel.is_cancelled() || pcm_tx.is_closed() {
                             return Err(AiError::Cancelled);
                         }
+                        let is_sentence_end = step_idx + 1 == plan_len;
                         let chunk = match step {
                             SynthStep::PauseMs(pause_ms) => {
                                 let sr = last_sample_rate_hz
@@ -1413,8 +1419,11 @@ impl SpeechEngine {
                                 }
                             }
                             SynthStep::Speak(runs) => {
-                                let (samples, sr) =
-                                    self.synthesize_bilingual_runs(&runs, clamped_speed)?;
+                                let (samples, sr) = self.synthesize_bilingual_runs(
+                                    &runs,
+                                    clamped_speed,
+                                    is_sentence_end,
+                                )?;
                                 last_sample_rate_hz = Some(sr);
                                 if !samples.is_empty() {
                                     emitted_any_speech = true;
@@ -1546,7 +1555,7 @@ impl SpeechEngine {
                         }
                         SynthStep::Speak(runs) => {
                             let (samples, sr) =
-                                self.synthesize_bilingual_runs(&runs, clamped_speed)?;
+                                self.synthesize_bilingual_runs(&runs, clamped_speed, is_final)?;
                             last_sample_rate_hz = Some(sr);
                             PcmChunk {
                                 samples,
@@ -1604,12 +1613,16 @@ impl SpeechEngine {
         &mut self,
         runs: &[BilingualRun],
         speed: f32,
+        is_final_sentence: bool,
     ) -> Result<(Vec<i16>, u32), AiError> {
         let mut combined = Vec::new();
         let mut target_sr: Option<u32> = None;
+        let run_count = runs.len();
 
-        for run in runs {
-            let (samples, sr) = self.synthesize_single_run(&run.text, run.lang, speed)?;
+        for (run_idx, run) in runs.iter().enumerate() {
+            let run_is_final = is_final_sentence && run_idx + 1 == run_count;
+            let (samples, sr) =
+                self.synthesize_single_run(&run.text, run.lang, speed, run_is_final)?;
             if samples.is_empty() {
                 continue;
             }
@@ -1628,13 +1641,19 @@ impl SpeechEngine {
         sentence: &str,
         lang: Language,
         speed: f32,
+        is_final_sentence: bool,
     ) -> Result<(Vec<i16>, u32), AiError> {
         let _ = self.ensure_tts_for_run(lang);
 
         if self.loaded_tts_lang == Some(lang)
             && let Some(piper) = &self.tts
-            && let Some(audio) =
-                try_synthesize_piper(piper, sentence, self.espeak_bin.as_deref(), speed)
+            && let Some(audio) = try_synthesize_piper(
+                piper,
+                sentence,
+                self.espeak_bin.as_deref(),
+                speed,
+                is_final_sentence,
+            )
         {
             return Ok(audio);
         }
@@ -1644,7 +1663,8 @@ impl SpeechEngine {
         }
 
         if let Some(piper) = &self.tts
-            && let Some(audio) = try_synthesize_piper(piper, sentence, None, speed)
+            && let Some(audio) =
+                try_synthesize_piper(piper, sentence, None, speed, is_final_sentence)
         {
             return Ok(audio);
         }
@@ -1876,36 +1896,23 @@ type ClauseRuns = Vec<BilingualRun>;
 type SentenceClauses = Vec<ClauseRuns>;
 type LineSentences = Vec<SentenceClauses>;
 
-fn merge_tamil_couplet_chunks(text_chunks: &[&str], lang: Language) -> Vec<String> {
-    if lang != Language::Tamil {
-        return text_chunks.iter().map(|s| s.to_string()).collect();
-    }
-    let mut merged = Vec::with_capacity(text_chunks.len());
-    let mut i = 0usize;
-    while i < text_chunks.len() {
-        if i + 1 < text_chunks.len() && is_couplet_adi_pair(text_chunks[i], text_chunks[i + 1]) {
-            let l1 = text_chunks[i]
-                .trim()
-                .trim_end_matches([',', ';', ':', '.'])
-                .trim_end();
-            let l2 = text_chunks[i + 1].trim();
-            merged.push(format!("{l1}, {l2}"));
-            i += 2;
-        } else {
-            merged.push(text_chunks[i].to_string());
-            i += 1;
-        }
-    }
-    merged
+struct PlannedLine {
+    raw: String,
+    sentences: LineSentences,
+}
+
+struct PlannedGroup {
+    raw: String,
+    lines: Vec<PlannedLine>,
 }
 
 fn build_synthesis_plan(text_chunks: &[&str], lang: Language) -> Vec<SynthStep> {
-    // Structure: chunks (with Tamil Adi 1 + Adi 2 merged into one natural pass) -> lines ->
-    // sentences -> long clauses -> bilingual runs.
-    let effective_chunks = merge_tamil_couplet_chunks(text_chunks, lang);
-    let mut grouped_lines: Vec<Vec<LineSentences>> = Vec::new();
-    for raw_chunk in &effective_chunks {
-        let mut lines_in_chunk: Vec<LineSentences> = Vec::new();
+    // Structure: chunks -> lines -> sentences -> clauses -> bilingual runs.
+    // Tamil Adi 1 + Adi 2 pairs (whether separate chunks or newline-separated in one chunk)
+    // emit `Speak(Adi 1)` -> `PauseMs(COUPLET_PAUSE_MS)` -> `Speak(Adi 2)` -> `PauseMs(SENTENCE_PAUSE_MS)`.
+    let mut grouped_lines: Vec<PlannedGroup> = Vec::new();
+    for raw_chunk in text_chunks {
+        let mut lines_in_chunk: Vec<PlannedLine> = Vec::new();
         for raw_line in raw_chunk.lines() {
             let expanded_line = expand_scholar_abbreviations(raw_line, lang);
             let mut sentences_in_line = Vec::new();
@@ -1922,21 +1929,29 @@ fn build_synthesis_plan(text_chunks: &[&str], lang: Language) -> Vec<SynthStep> 
                 }
             }
             if !sentences_in_line.is_empty() {
-                lines_in_chunk.push(sentences_in_line);
+                lines_in_chunk.push(PlannedLine {
+                    raw: raw_line.trim().to_string(),
+                    sentences: sentences_in_line,
+                });
             }
         }
         if !lines_in_chunk.is_empty() {
-            grouped_lines.push(lines_in_chunk);
+            grouped_lines.push(PlannedGroup {
+                raw: raw_chunk.trim().to_string(),
+                lines: lines_in_chunk,
+            });
         }
     }
 
     let mut plan = Vec::new();
     let group_count = grouped_lines.len();
-    for (group_idx, lines) in grouped_lines.iter().enumerate() {
-        let line_count = lines.len();
-        for (line_idx, sentences) in lines.iter().enumerate() {
-            let sentence_count = sentences.len();
-            for (sent_idx, clauses) in sentences.iter().enumerate() {
+    let mut skip_next_group_pair = false;
+    for (group_idx, group) in grouped_lines.iter().enumerate() {
+        let line_count = group.lines.len();
+        let mut skip_next_line_pair = false;
+        for (line_idx, line) in group.lines.iter().enumerate() {
+            let sentence_count = line.sentences.len();
+            for (sent_idx, clauses) in line.sentences.iter().enumerate() {
                 let clause_count = clauses.len();
                 for (clause_idx, runs) in clauses.iter().enumerate() {
                     plan.push(SynthStep::Speak(runs.clone()));
@@ -1949,11 +1964,36 @@ fn build_synthesis_plan(text_chunks: &[&str], lang: Language) -> Vec<SynthStep> 
                 }
             }
             if line_idx + 1 < line_count {
-                plan.push(SynthStep::PauseMs(LINE_PAUSE_MS));
+                let is_adi_break = !skip_next_line_pair
+                    && lang == Language::Tamil
+                    && line.sentences.len() == 1
+                    && group.lines[line_idx + 1].sentences.len() == 1
+                    && is_couplet_adi_pair(&line.raw, &group.lines[line_idx + 1].raw);
+                if is_adi_break {
+                    plan.push(SynthStep::PauseMs(COUPLET_PAUSE_MS));
+                    skip_next_line_pair = true;
+                } else {
+                    plan.push(SynthStep::PauseMs(LINE_PAUSE_MS));
+                    skip_next_line_pair = false;
+                }
             }
         }
         if group_idx + 1 < group_count {
-            plan.push(SynthStep::PauseMs(SENTENCE_PAUSE_MS));
+            let next_group = &grouped_lines[group_idx + 1];
+            let is_adi_chunk_break = !skip_next_group_pair
+                && lang == Language::Tamil
+                && group.lines.len() == 1
+                && next_group.lines.len() == 1
+                && group.lines[0].sentences.len() == 1
+                && next_group.lines[0].sentences.len() == 1
+                && is_couplet_adi_pair(&group.raw, &next_group.raw);
+            if is_adi_chunk_break {
+                plan.push(SynthStep::PauseMs(COUPLET_PAUSE_MS));
+                skip_next_group_pair = true;
+            } else {
+                plan.push(SynthStep::PauseMs(SENTENCE_PAUSE_MS));
+                skip_next_group_pair = false;
+            }
         }
     }
     plan
@@ -1972,8 +2012,8 @@ fn is_couplet_adi_pair(left: &str, right: &str) -> bool {
     }
     let left_words = left_trimmed.split_whitespace().count();
     let right_words = right_trimmed.split_whitespace().count();
-    left_words == 4
-        && right_words == 3
+    (3..=5).contains(&left_words)
+        && (2..=4).contains(&right_words)
         && contains_tamil_letter(left_trimmed)
         && contains_tamil_letter(right_trimmed)
 }
@@ -2135,6 +2175,7 @@ fn try_synthesize_piper(
     sentence: &str,
     espeak_bin: Option<&Path>,
     speed: f32,
+    is_final_sentence: bool,
 ) -> Option<(Vec<i16>, u32)> {
     // Apply per-utterance speed dynamically via `GenerationConfig.speed` so one loaded VITS
     // session serves Kids (0.95), Adult (1.00), and Youth (1.02) with zero cold model reload.
@@ -2179,10 +2220,11 @@ fn try_synthesize_piper(
             })
     } else {
         let espeak_path = espeak_bin?;
+        let punctuated = ensure_terminal_punctuation(sentence);
         let codepoints = phonemize_sentence_to_codepoints(
             espeak_path,
             &piper.espeak_voice,
-            sentence,
+            &punctuated,
             &piper.valid_phoneme_chars,
         )?;
         if codepoints.is_empty() {
@@ -2204,8 +2246,153 @@ fn try_synthesize_piper(
         return None;
     }
 
-    let pcm = scale_vits_samples_to_i16(raw_samples);
+    let mut pcm = scale_vits_samples_to_i16(raw_samples);
+    trim_and_taper_vits_chunk(&mut pcm, sample_rate as u32, is_final_sentence);
     Some((pcm, sample_rate as u32))
+}
+
+fn ensure_terminal_punctuation(sentence: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = sentence.trim();
+    if trimmed.is_empty() {
+        return std::borrow::Cow::Borrowed(trimmed);
+    }
+    if trimmed
+        .chars()
+        .last()
+        .is_some_and(|c| matches!(c, '.' | '!' | '?'))
+    {
+        return std::borrow::Cow::Borrowed(trimmed);
+    }
+    let base = trimmed.trim_end_matches([',', ';', ':']).trim_end();
+    if base.is_empty() {
+        std::borrow::Cow::Borrowed(trimmed)
+    } else {
+        std::borrow::Cow::Owned(format!("{base}."))
+    }
+}
+
+/// Trim trailing near-silence and flat low-energy vowel drone from a synthesized VITS chunk, apply
+/// smooth raised-cosine fade-in (`5 ms`) and fade-out (`32 ms`), and append clean digital silence
+/// (`100 ms` on final sentence, `40 ms` on internal chunks).
+fn trim_and_taper_vits_chunk(samples: &mut Vec<i16>, sample_rate_hz: u32, is_final_sentence: bool) {
+    if samples.is_empty() || sample_rate_hz == 0 {
+        return;
+    }
+    let frame_len = (sample_rate_hz / 100).max(1) as usize;
+    let frame_rms: Vec<f32> = samples
+        .chunks(frame_len)
+        .map(|frame| {
+            let sum_sq: f64 = frame
+                .iter()
+                .map(|&s| {
+                    let x = f64::from(s) / 32768.0;
+                    x * x
+                })
+                .sum();
+            (sum_sq / frame.len() as f64).sqrt() as f32
+        })
+        .collect();
+
+    let peak_rms = frame_rms.iter().copied().fold(0.0_f32, f32::max);
+    let silence_thresh = (0.008_f32).max(peak_rms * 0.025);
+    let last_active_frame = frame_rms.iter().rposition(|&r| r >= silence_thresh);
+
+    let Some(last_active) = last_active_frame else {
+        samples.clear();
+        let pad_ms = if is_final_sentence { 100_u64 } else { 40_u64 };
+        let pad_samples = ((u64::from(sample_rate_hz) * pad_ms) / 1000) as usize;
+        samples.resize(pad_samples, 0);
+        return;
+    };
+
+    // Keep up to 2 frames (~20 ms) of natural room release after the last active frame.
+    let mut trimmed_frames = (last_active + 1 + 2).min(frame_rms.len());
+
+    // Trailing drone / sustained low-energy vowel hum guard:
+    // If trailing frames (ignoring up to 2 soft release frames < 0.008) sit flatly in
+    // [0.008, peak_rms * 0.14) for > 180 ms (> 18 frames) with low variance, trim back to
+    // ~120 ms (12 frames) past the end of the last real syllable burst.
+    let drone_lower = 0.008_f32;
+    let drone_upper = peak_rms * 0.14;
+    if drone_upper > drone_lower {
+        let mut tail_end = trimmed_frames;
+        let mut skipped_release = 0_usize;
+        while tail_end > 0 && skipped_release < 2 && frame_rms[tail_end - 1] < drone_lower {
+            tail_end -= 1;
+            skipped_release += 1;
+        }
+        let inspect_floor = tail_end.saturating_sub(60);
+        let last_syllable_frame = frame_rms[..tail_end]
+            .iter()
+            .rposition(|&r| r >= drone_upper);
+        if let Some(last_syl) = last_syllable_frame {
+            let mut drone_run = 0_usize;
+            let mut idx = tail_end;
+            while idx > last_syl + 1 && idx > inspect_floor {
+                let r = frame_rms[idx - 1];
+                if r >= drone_lower && r < drone_upper {
+                    drone_run += 1;
+                    idx -= 1;
+                } else {
+                    break;
+                }
+            }
+            if drone_run > 18 {
+                let drone_slice = &frame_rms[tail_end - drone_run..tail_end];
+                let mean = drone_slice.iter().sum::<f32>() / (drone_slice.len() as f32);
+                let variance = drone_slice
+                    .iter()
+                    .map(|&r| {
+                        let d = r - mean;
+                        d * d
+                    })
+                    .sum::<f32>()
+                    / (drone_slice.len() as f32);
+                let std_dev = variance.sqrt();
+                let cv = if mean > 1e-6 { std_dev / mean } else { 0.0 };
+                if cv < 0.45 {
+                    trimmed_frames = (last_syl + 1 + 12).min(trimmed_frames);
+                }
+            }
+        }
+    }
+
+    let target_len = (trimmed_frames * frame_len).min(samples.len());
+    samples.truncate(target_len);
+
+    // Smooth raised-cosine fade-in (5 ms) and fade-out (32 ms) for click-free stop.
+    let len = samples.len();
+    if len > 0 {
+        let raw_fade_in = ((u64::from(sample_rate_hz) * 5) / 1000) as usize;
+        let raw_fade_out = ((u64::from(sample_rate_hz) * 32) / 1000) as usize;
+        let fade_in_len = raw_fade_in.min(len / 2);
+        let fade_out_len = raw_fade_out.min(len - fade_in_len);
+
+        for (i, sample) in samples.iter_mut().take(fade_in_len).enumerate() {
+            let t = if fade_in_len > 1 {
+                (i as f32) / ((fade_in_len - 1) as f32)
+            } else {
+                0.0
+            };
+            let gain = 0.5 * (1.0 - (std::f32::consts::PI * t).cos());
+            *sample = (f32::from(*sample) * gain).round() as i16;
+        }
+
+        let fade_out_start = len - fade_out_len;
+        for (i, sample) in samples.iter_mut().skip(fade_out_start).enumerate() {
+            let t = if fade_out_len > 1 {
+                (i as f32) / ((fade_out_len - 1) as f32)
+            } else {
+                1.0
+            };
+            let gain = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+            *sample = (f32::from(*sample) * gain).round() as i16;
+        }
+    }
+
+    let pad_ms = if is_final_sentence { 100_u64 } else { 40_u64 };
+    let pad_samples = ((u64::from(sample_rate_hz) * pad_ms) / 1000) as usize;
+    samples.resize(samples.len() + pad_samples, 0);
 }
 
 /// Filter and normalize text for direct character-level VITS models (such as `vits-mms-tam`).
@@ -2316,24 +2503,57 @@ fn f32_to_i16(sample: f32) -> i16 {
     scaled.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
 }
 
-fn phonemize_sentence_to_codepoints(
-    espeak_path: &Path,
-    voice: &str,
-    sentence: &str,
-    valid_chars: &HashSet<char>,
-) -> Option<Vec<i32>> {
-    let output = Command::new(espeak_path)
-        .args(["--ipa", "-q", "-v", voice, "--", sentence])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+fn split_clauses_preserving_punctuation(sentence: &str) -> Vec<(String, Option<char>)> {
+    let chars: Vec<char> = sentence.chars().collect();
+    let mut parts: Vec<(String, Option<char>)> = Vec::new();
+    let mut current = String::new();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if matches!(ch, ',' | ';' | ':' | '—') {
+            let is_numeric_sep = ch != '—'
+                && i > 0
+                && i + 1 < chars.len()
+                && chars[i - 1].is_ascii_digit()
+                && chars[i + 1].is_ascii_digit();
+            if is_numeric_sep {
+                current.push(ch);
+                i += 1;
+                continue;
+            }
+            let delim = if ch == '—' { ',' } else { ch };
+            let trimmed = current.trim();
+            if !trimmed.is_empty() {
+                parts.push((trimmed.to_string(), Some(delim)));
+                current.clear();
+            }
+            i += 1;
+            continue;
+        }
+        current.push(ch);
+        i += 1;
     }
 
-    let raw_ipa = String::from_utf8_lossy(&output.stdout);
-    let mut cps = Vec::with_capacity(raw_ipa.len());
-    let mut prev_space = true;
+    let tail = current.trim();
+    if !tail.is_empty() {
+        let last_punct = tail
+            .chars()
+            .last()
+            .filter(|&c| matches!(c, '.' | '!' | '?' | ',' | ';' | ':'));
+        parts.push((tail.to_string(), last_punct));
+    }
 
+    parts
+}
+
+fn append_ipa_and_punct_codepoints(
+    cps: &mut Vec<i32>,
+    raw_ipa: &str,
+    punct: Option<char>,
+    valid_chars: &HashSet<char>,
+) {
+    let mut prev_space = cps.is_empty() || cps.last() == Some(&(' ' as i32));
     for ch in raw_ipa.chars() {
         let mapped = if ch == '\n' || ch == '\r' || ch == '\t' {
             ' '
@@ -2357,12 +2577,49 @@ fn phonemize_sentence_to_codepoints(
         cps.pop();
     }
 
-    if let Some(last_punct) = sentence.trim_end().chars().last()
-        && matches!(last_punct, '.' | '!' | '?' | ',')
-        && (valid_chars.is_empty() || valid_chars.contains(&last_punct))
-        && cps.last() != Some(&(last_punct as i32))
+    if let Some(p) = punct
+        && (valid_chars.is_empty() || valid_chars.contains(&p))
+        && cps.last() != Some(&(p as i32))
     {
-        cps.push(last_punct as i32);
+        cps.push(p as i32);
+    }
+}
+
+fn phonemize_sentence_to_codepoints(
+    espeak_path: &Path,
+    voice: &str,
+    sentence: &str,
+    valid_chars: &HashSet<char>,
+) -> Option<Vec<i32>> {
+    let segments = split_clauses_preserving_punctuation(sentence);
+    if segments.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let mut cps = Vec::with_capacity(sentence.len() * 2);
+    for (seg_text, delim) in segments {
+        if !seg_text.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        let output = Command::new(espeak_path)
+            .args(["--ipa", "-q", "-v", voice, "--", &seg_text])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let raw_ipa = String::from_utf8_lossy(&output.stdout);
+        if !cps.is_empty()
+            && cps.last() != Some(&(' ' as i32))
+            && (valid_chars.is_empty() || valid_chars.contains(&' '))
+        {
+            cps.push(' ' as i32);
+        }
+        append_ipa_and_punct_codepoints(&mut cps, &raw_ipa, delim, valid_chars);
+    }
+
+    while cps.last() == Some(&(' ' as i32)) {
+        cps.pop();
     }
 
     Some(cps)
@@ -2398,6 +2655,12 @@ fn synthesize_with_espeak(
     parse_wav_pcm_mono_i16(&output.stdout)
 }
 
+#[cfg(target_os = "android")]
+fn find_espeak_ng_binary() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(target_os = "android"))]
 fn find_espeak_ng_binary() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     let (bin_name, fixed): (&str, &[&str]) = (
@@ -2710,7 +2973,37 @@ fn ensure_piper_sherpa_compatible(
     ensure_piper_sherpa_compatible_in(discovery, meta, lang, &default_cache_root())
 }
 
+static PIPER_COMPAT_CACHE: OnceLock<Mutex<HashMap<PathBuf, (PathBuf, PathBuf)>>> = OnceLock::new();
+
 fn ensure_piper_sherpa_compatible_in(
+    discovery: &PiperDiscovery,
+    meta: Option<&PiperJsonMeta>,
+    lang: Language,
+    cache_root: &Path,
+) -> Result<(PathBuf, PathBuf), AiError> {
+    let canonical_key =
+        fs::canonicalize(&discovery.onnx_path).unwrap_or_else(|_| discovery.onnx_path.clone());
+    let cache = PIPER_COMPAT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_onnx, cached_tokens)) = guard.get(&canonical_key)
+        && cached_onnx.is_file()
+        && cached_tokens.is_file()
+        && (cached_onnx == &discovery.onnx_path || cached_onnx.starts_with(cache_root))
+        && (cached_tokens.starts_with(cache_root)
+            || discovery.tokens_path.as_ref() == Some(cached_tokens)
+            || cached_tokens.parent() == discovery.onnx_path.parent())
+    {
+        return Ok((cached_onnx.clone(), cached_tokens.clone()));
+    }
+
+    let result = ensure_piper_sherpa_compatible_uncached(discovery, meta, lang, cache_root)?;
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(canonical_key, result.clone());
+    }
+    Ok(result)
+}
+
+fn ensure_piper_sherpa_compatible_uncached(
     discovery: &PiperDiscovery,
     meta: Option<&PiperJsonMeta>,
     lang: Language,
@@ -3143,15 +3436,18 @@ fn append_onnx_metadata_props(onnx_bytes: &[u8], props: &[(String, String)]) -> 
 }
 
 fn prosody_params_from_config(lang: Language, ai_cfg: &AiConfig) -> (f32, f32, f32) {
-    let length_scale = match lang {
-        Language::Tamil => ai_cfg.tts_length_scale,
-        Language::English => VITS_LENGTH_SCALE_ENGLISH,
-    };
-    (
-        ai_cfg.tts_noise_scale,
-        ai_cfg.tts_noise_scale_w,
-        length_scale,
-    )
+    match lang {
+        Language::Tamil => (
+            ai_cfg.tts_noise_scale,
+            ai_cfg.tts_noise_scale_w,
+            ai_cfg.tts_length_scale,
+        ),
+        Language::English => (
+            VITS_NOISE_SCALE_ENGLISH,
+            VITS_NOISE_W_ENGLISH,
+            VITS_LENGTH_SCALE_ENGLISH,
+        ),
+    }
 }
 
 fn default_espeak_voice(lang: Language) -> &'static str {
@@ -3783,7 +4079,7 @@ mod tests {
         .expect("init with espeak");
         assert!(engine.tts_loaded());
 
-        // 1. Tamil couplet [line1_ta, line2_ta] synthesizes in a single smooth pass (no inter-Adi stall).
+        // 1. Tamil couplet [line1_ta, line2_ta] emits Adi 1, 290ms silence, Adi 2.
         let (tx, mut rx) = mpsc::channel(16);
         let cancel = CancellationToken::new();
         engine
@@ -3804,11 +4100,18 @@ mod tests {
 
         assert_eq!(
             chunks.len(),
-            1,
-            "expected single-pass synthesis for Tamil couplet"
+            3,
+            "expected Adi 1, 290ms pause, and Adi 2 for Tamil couplet"
         );
+        let expected_pause =
+            ((u64::from(chunks[0].sample_rate_hz) * u64::from(COUPLET_PAUSE_MS)) / 1000) as usize;
+        assert_eq!(chunks[1].samples.len(), expected_pause);
+        assert!(chunks[1].samples.iter().all(|&s| s == 0));
         assert!(!chunks[0].samples.is_empty());
-        assert!(chunks[0].is_final);
+        assert!(!chunks[2].samples.is_empty());
+        assert!(!chunks[0].is_final);
+        assert!(!chunks[1].is_final);
+        assert!(chunks[2].is_final);
 
         // 2. Mid-stream cancellation when receiver drops or cancel token fires never emits is_final: true.
         let (tx2, mut rx2) = mpsc::channel(1);
@@ -4209,20 +4512,20 @@ mod tests {
 
     #[test]
     fn couplet_and_line_pauses_use_expected_durations() {
-        assert_eq!(COUPLET_PAUSE_MS, 220);
+        assert_eq!(COUPLET_PAUSE_MS, 290);
         assert_eq!(LINE_PAUSE_MS, 220);
         assert_eq!(CLAUSE_PAUSE_MS, 160);
-        assert_eq!(SENTENCE_PAUSE_MS, 420);
+        assert_eq!(SENTENCE_PAUSE_MS, 450);
 
-        // Two-line chunk + explanation chunk uses LINE_PAUSE_MS (220) and SENTENCE_PAUSE_MS (420).
+        // Two-line prose chunk + explanation chunk uses LINE_PAUSE_MS (220) and SENTENCE_PAUSE_MS (450).
         let plan =
             build_synthesis_plan(&["அகர முதல\nபகவன் முதற்றே", "பொருள் விளக்கம்"], Language::Tamil);
         assert_eq!(plan.len(), 5);
         assert_eq!(plan[1], SynthStep::PauseMs(LINE_PAUSE_MS));
         assert_eq!(plan[3], SynthStep::PauseMs(SENTENCE_PAUSE_MS));
 
-        // 4+3 word Adi1 + Adi2 couplet chunks merge into ONE single-pass speech step, then 420 ms before explanation.
-        // Short clause punctuation ("அறம், பொருள்.") is NOT over-split into separate VITS calls.
+        // 4+3 word Adi1 + Adi2 couplet chunks emit Speak(Adi1), PauseMs(290), Speak(Adi2),
+        // PauseMs(450), then explanation (short clause punctuation is not over-split).
         let couplet_plan = build_synthesis_plan(
             &[
                 "அகர முதல எழுத்தெல்லாம் ஆதி",
@@ -4231,9 +4534,42 @@ mod tests {
             ],
             Language::Tamil,
         );
-        assert_eq!(couplet_plan.len(), 5);
-        assert_eq!(couplet_plan[1], SynthStep::PauseMs(SENTENCE_PAUSE_MS));
+        assert_eq!(couplet_plan.len(), 7);
+        assert!(matches!(couplet_plan[0], SynthStep::Speak(_)));
+        assert_eq!(couplet_plan[1], SynthStep::PauseMs(COUPLET_PAUSE_MS));
+        assert!(matches!(couplet_plan[2], SynthStep::Speak(_)));
         assert_eq!(couplet_plan[3], SynthStep::PauseMs(SENTENCE_PAUSE_MS));
+        assert!(matches!(couplet_plan[4], SynthStep::Speak(_)));
+        assert_eq!(couplet_plan[5], SynthStep::PauseMs(SENTENCE_PAUSE_MS));
+
+        // Newline-joined Tamil Kural #1 chunk also emits Speak(Adi1), PauseMs(290), Speak(Adi2),
+        // followed by PauseMs(450) before meaning.
+        let newline_couplet_plan = build_synthesis_plan(
+            &[
+                "அகர முதல எழுத்தெல்லாம் ஆதி\nபகவன் முதற்றே உலகு.",
+                "அகரமே எழுத்துக்களுக்கு முதன்மை.",
+            ],
+            Language::Tamil,
+        );
+        assert_eq!(newline_couplet_plan.len(), 5);
+        assert_eq!(
+            newline_couplet_plan[1],
+            SynthStep::PauseMs(COUPLET_PAUSE_MS)
+        );
+        assert_eq!(
+            newline_couplet_plan[3],
+            SynthStep::PauseMs(SENTENCE_PAUSE_MS)
+        );
+
+        // Broadened (3..=5, 2..=4) check handles non-4+3 Tamil couplets too.
+        assert!(is_couplet_adi_pair(
+            "அன்பிற்கும் உண்டோ அடைக்கும்தாழ்",
+            "ஆர்வலர் புன்கணீர்"
+        ));
+        assert!(is_couplet_adi_pair(
+            "ஒன்று இரண்டு மூன்று நான்கு ஐந்து",
+            "ஆறு ஏழு எட்டு நான்கு"
+        ));
 
         // Long multi-clause prose still splits cleanly at `,` with CLAUSE_PAUSE_MS.
         let long_prose = build_synthesis_plan(
@@ -4255,15 +4591,31 @@ mod tests {
 
     #[test]
     fn prosody_tuning_and_vits_model_priority_favor_human_grade_models() {
+        assert!((VITS_NOISE_SCALE - 0.62).abs() < 1e-6);
+        assert!((VITS_NOISE_W - 0.78).abs() < 1e-6);
+        assert!((VITS_LENGTH_SCALE_TAMIL - 1.02).abs() < 1e-6);
+        assert!((VITS_LENGTH_SCALE_ENGLISH - 1.00).abs() < 1e-6);
+
         let defaults = AiConfig::default();
         let (ta_ns, ta_nw, ta_len) = prosody_params_from_config(Language::Tamil, &defaults);
-        assert!((ta_ns - 0.42).abs() < 1e-6);
-        assert!((ta_nw - 0.55).abs() < 1e-6);
-        assert!((ta_len - 1.08).abs() < 1e-6);
+        assert!((ta_ns - defaults.tts_noise_scale).abs() < 1e-6);
+        assert!((ta_nw - defaults.tts_noise_scale_w).abs() < 1e-6);
+        assert!((ta_len - defaults.tts_length_scale).abs() < 1e-6);
 
-        let (en_ns, en_nw, en_len) = prosody_params_from_config(Language::English, &defaults);
-        assert!((en_ns - 0.42).abs() < 1e-6);
-        assert!((en_nw - 0.55).abs() < 1e-6);
+        let custom = AiConfig {
+            tts_noise_scale: 0.62,
+            tts_noise_scale_w: 0.78,
+            tts_length_scale: 1.02,
+            ..defaults
+        };
+        let (cta_ns, cta_nw, cta_len) = prosody_params_from_config(Language::Tamil, &custom);
+        assert!((cta_ns - 0.62).abs() < 1e-6);
+        assert!((cta_nw - 0.78).abs() < 1e-6);
+        assert!((cta_len - 1.02).abs() < 1e-6);
+
+        let (en_ns, en_nw, en_len) = prosody_params_from_config(Language::English, &custom);
+        assert!((en_ns - 0.667).abs() < 1e-6);
+        assert!((en_nw - 0.80).abs() < 1e-6);
         assert!((en_len - 1.00).abs() < 1e-6);
 
         let dir = TempDir::new().expect("tempdir");
@@ -4338,7 +4690,7 @@ mod tests {
             chunks
                 .iter()
                 .any(|c| c.samples.len() == expected_420 && c.samples.iter().all(|&s| s == 0)),
-            "expected 420ms pause between streamed LLM sentences"
+            "expected 450ms pause between streamed LLM sentences"
         );
     }
 
@@ -4504,7 +4856,7 @@ mod tests {
             let loads_before = eng_with_espeak.tts_load_count();
             for spd in [0.95_f32, 1.02, 1.00, 0.85, 1.25] {
                 let _ = eng_with_espeak
-                    .synthesize_single_run("அறம்", Language::Tamil, spd)
+                    .synthesize_single_run("அறம்", Language::Tamil, spd, true)
                     .expect("synth across speeds");
             }
             assert_eq!(eng_with_espeak.tts_load_count(), loads_before);
@@ -4569,5 +4921,108 @@ mod tests {
                 "cancelled lookahead must never emit is_final"
             );
         }
+    }
+
+    #[test]
+    fn trim_and_taper_vits_chunk_removes_drone_and_pads_digital_silence() {
+        let sr = 16_000_u32;
+        let frame_len = (sr / 100) as usize; // 160 samples per 10 ms frame
+
+        // 200 ms loud speech burst (amp 18_000) + 350 ms flat low-level drone (amp 1_400) + 120 ms near-silence.
+        let mut samples = Vec::new();
+        for i in 0..(20 * frame_len) {
+            let phase = 2.0 * std::f32::consts::PI * 220.0 * (i as f32) / (sr as f32);
+            samples.push((phase.sin() * 18_000.0) as i16);
+        }
+        for i in 0..(35 * frame_len) {
+            let phase = 2.0 * std::f32::consts::PI * 150.0 * (i as f32) / (sr as f32);
+            samples.push((phase.sin() * 1_400.0) as i16);
+        }
+        samples.resize(samples.len() + 12 * frame_len, 5);
+
+        let orig_len = samples.len();
+        trim_and_taper_vits_chunk(&mut samples, sr, true);
+
+        // Expect burst (20 frames) + ~120 ms release (12 frames) + 100 ms digital silence pad (10 frames) = 42 frames.
+        let expected_max = 43 * frame_len;
+        let pad_len = ((u64::from(sr) * 100) / 1000) as usize;
+        assert!(
+            samples.len() < orig_len,
+            "expected drone and tail silence trimmed"
+        );
+        assert!(
+            samples.len() <= expected_max,
+            "expected trimmed+padded len <= {expected_max}, got {}",
+            samples.len()
+        );
+        assert_eq!(samples[0], 0, "fade-in must start at zero");
+        assert!(
+            samples[samples.len() - pad_len..].iter().all(|&s| s == 0),
+            "final 100 ms must be pure digital silence"
+        );
+        assert_eq!(
+            samples[samples.len() - pad_len - 1],
+            0,
+            "fade-out must end at zero"
+        );
+
+        // Non-final chunk appends 40 ms digital silence pad.
+        let mut short_chunk = vec![12_000_i16; 10 * frame_len];
+        trim_and_taper_vits_chunk(&mut short_chunk, sr, false);
+        let pad_40 = ((u64::from(sr) * 40) / 1000) as usize;
+        assert_eq!(short_chunk[0], 0);
+        assert!(
+            short_chunk[short_chunk.len() - pad_40..]
+                .iter()
+                .all(|&s| s == 0)
+        );
+    }
+
+    #[test]
+    fn clause_preserving_splitter_keeps_internal_punctuation_tokens() {
+        let sentence = "Virtue, wisdom; patience: do we listen? Yes—always!";
+        let segments = split_clauses_preserving_punctuation(sentence);
+        assert_eq!(
+            segments,
+            vec![
+                ("Virtue".to_string(), Some(',')),
+                ("wisdom".to_string(), Some(';')),
+                ("patience".to_string(), Some(':')),
+                ("do we listen? Yes".to_string(), Some(',')),
+                ("always!".to_string(), Some('!')),
+            ]
+        );
+
+        // Verify numeric separators are NOT split.
+        let numeric = split_clauses_preserving_punctuation("At 10:30 read 1,000 lines?");
+        assert_eq!(
+            numeric,
+            vec![("At 10:30 read 1,000 lines?".to_string(), Some('?'))]
+        );
+
+        // Verify append_ipa_and_punct_codepoints preserves supported punctuation and drops unsupported ones.
+        let valid: HashSet<char> = ['a', 'b', ' ', ',', ';', ':', '?'].into_iter().collect();
+        let mut cps = Vec::new();
+        append_ipa_and_punct_codepoints(&mut cps, "a\nb ", Some(','), &valid);
+        cps.push(' ' as i32);
+        append_ipa_and_punct_codepoints(&mut cps, "b", Some(';'), &valid);
+        cps.push(' ' as i32);
+        append_ipa_and_punct_codepoints(&mut cps, "a", Some(':'), &valid);
+        cps.push(' ' as i32);
+        append_ipa_and_punct_codepoints(&mut cps, "b", Some('?'), &valid);
+        let rendered: String = cps
+            .into_iter()
+            .filter_map(|cp| char::from_u32(cp as u32))
+            .collect();
+        assert_eq!(rendered, "a b, b; a: b?");
+    }
+
+    #[test]
+    fn ensure_terminal_punctuation_adds_period_when_missing() {
+        assert_eq!(ensure_terminal_punctuation("Hello world"), "Hello world.");
+        assert_eq!(ensure_terminal_punctuation("Hello world,"), "Hello world.");
+        assert_eq!(ensure_terminal_punctuation("Hello world?"), "Hello world?");
+        assert_eq!(ensure_terminal_punctuation("Hello world!"), "Hello world!");
+        assert_eq!(ensure_terminal_punctuation("Hello world."), "Hello world.");
     }
 }

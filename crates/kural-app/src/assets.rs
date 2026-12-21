@@ -1,7 +1,13 @@
 //! Embedded offline static assets (`app.css`, `fonts.css`, `.woff2` fonts, and portrait PNG).
 
+#[cfg(feature = "desktop")]
 use dioxus::desktop::wry::http::{Response, header::CONTENT_TYPE, status::StatusCode};
+#[cfg(feature = "desktop")]
 use dioxus::desktop::{AssetRequest, RequestAsyncResponder};
+#[cfg(all(feature = "mobile", not(feature = "desktop")))]
+use dioxus::mobile::wry::http::{Response, header::CONTENT_TYPE, status::StatusCode};
+#[cfg(all(feature = "mobile", not(feature = "desktop")))]
+use dioxus::mobile::{AssetRequest, RequestAsyncResponder};
 
 const APP_CSS: &[u8] = include_bytes!("../assets/app.css");
 const FONTS_CSS: &[u8] = include_bytes!("../assets/fonts.css");
@@ -218,6 +224,7 @@ pub fn resolve_practice_asset(uri_path: &str) -> Option<(&'static str, std::path
 }
 
 /// Parse a single `bytes=a-b` range header against `len`; `None` when absent/invalid.
+#[cfg(any(feature = "desktop", feature = "mobile", test))]
 fn parse_range(header: &str, len: usize) -> Option<(usize, usize)> {
     let spec = header.trim().strip_prefix("bytes=")?;
     if spec.contains(',') || len == 0 {
@@ -239,6 +246,7 @@ fn parse_range(header: &str, len: usize) -> Option<(usize, usize)> {
     (start <= end && start < len).then_some((start, end))
 }
 
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 pub fn serve_kural_asset(request: AssetRequest, responder: RequestAsyncResponder) {
     let uri_path = request.uri().path().to_owned();
     let resp = if let Some((mime, bytes)) = resolve_asset(&uri_path) {
@@ -376,5 +384,18 @@ mod tests {
         assert_eq!(parse_range("bytes=0-1,5-6", 100), None);
         assert_eq!(parse_range("items=0-1", 100), None);
         assert_eq!(parse_range("bytes=0-1", 0), None);
+    }
+
+    #[test]
+    fn portrait_phone_css_rules_present() {
+        let app_css = std::str::from_utf8(APP_CSS).expect("app.css utf8");
+        assert!(
+            app_css.contains("@media (max-width: 600px) and (min-height: 500px)"),
+            "missing portrait phone media query"
+        );
+        assert!(
+            app_css.contains("env(safe-area-inset-bottom)"),
+            "missing safe-area-inset-bottom handling"
+        );
     }
 }

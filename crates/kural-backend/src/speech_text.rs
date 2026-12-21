@@ -1,6 +1,6 @@
 use kural_core::{
     AgeGroup, AppScreen, FullKural, GovernanceConfig, GovernanceTarget, GroundedAnswer, Language,
-    Scholar, SentenceGovernor, SentenceProvenance, SpeakTarget, snap_speech_speed,
+    Scholar, SentenceGovernor, SentenceProvenance, SpeakTarget,
 };
 
 /// Resolve the effective commentary scholar for `full`, falling back from `Parimel` to `MuVa`
@@ -83,19 +83,35 @@ fn push_non_empty(dst: &mut Vec<String>, text: &str) {
     }
 }
 
-/// Join Tamil Adi 1 and Adi 2 into a single natural chunk so VITS synthesizes the couplet in one
-/// uninterrupted pass without an inter-Adi reload/inference stall.
+/// Join Tamil Adi 1 and Adi 2 with a newline so downstream TTS planning preserves a crisp
+/// breath pause between Adi 1 and Adi 2, and ensure non-question Adi 2 ends cleanly with `.`.
 fn push_tamil_couplet(dst: &mut Vec<String>, line1: &str, line2: &str) {
     let l1 = line1
         .trim()
         .trim_end_matches([',', ';', ':', '.'])
         .trim_end();
-    let l2 = line2.trim();
+    let l2_raw = line2.trim();
+    let l2 = if l2_raw.is_empty() {
+        String::new()
+    } else if l2_raw
+        .chars()
+        .last()
+        .is_some_and(|c| matches!(c, '.' | '!' | '?'))
+    {
+        l2_raw.to_string()
+    } else {
+        let base = l2_raw.trim_end_matches([',', ';', ':']).trim_end();
+        if base.is_empty() {
+            String::new()
+        } else {
+            format!("{base}.")
+        }
+    };
     match (l1.is_empty(), l2.is_empty()) {
         (true, true) => {}
         (false, true) => dst.push(l1.to_string()),
-        (true, false) => dst.push(l2.to_string()),
-        (false, false) => dst.push(format!("{l1}, {l2}")),
+        (true, false) => dst.push(l2),
+        (false, false) => dst.push(format!("{l1}\n{l2}")),
     }
 }
 
@@ -265,7 +281,7 @@ pub fn build_speech_payload(
         return None;
     }
 
-    let _ = snap_speech_speed(user_speed);
+    let _ = user_speed;
     Some(SpeechPayload { chunks })
 }
 
@@ -487,7 +503,7 @@ mod tests {
         assert_eq!(
             ta_parimel.chunks,
             vec![
-                format!("{}, {}", full.kural.line1_ta, full.kural.line2_ta),
+                format!("{}\n{}", full.kural.line1_ta, full.kural.line2_ta),
                 "மு.வ. உரை மாதிரி".to_string(),
             ]
         );
@@ -518,7 +534,7 @@ mod tests {
             assert_eq!(
                 p_km.chunks,
                 vec![
-                    format!("{}, {}", full.kural.line1_ta, full.kural.line2_ta),
+                    format!("{}\n{}", full.kural.line1_ta, full.kural.line2_ta),
                     expected_meaning.to_string(),
                 ]
             );
@@ -552,7 +568,7 @@ mod tests {
             p_km_fb.chunks,
             vec![
                 format!(
-                    "{}, {}",
+                    "{}\n{}",
                     full_no_parimel.kural.line1_ta, full_no_parimel.kural.line2_ta
                 ),
                 "மு.வ. உரை மாதிரி".to_string(),
@@ -615,7 +631,7 @@ mod tests {
     fn kids_and_youth_kural_and_meaning_produce_age_appropriate_bilingual_chunks() {
         let full = sample_full_kural(Some("பரிமேல் உரை மாதிரி"));
 
-        // Kids Tamil -> single combined couplet chunk, simple_meaning_ta
+        // Kids Tamil -> newline-separated couplet chunk, simple_meaning_ta
         let kids_ta = build_speech_payload(
             &full,
             AppScreen::Kids,
@@ -629,7 +645,7 @@ mod tests {
         assert_eq!(
             kids_ta.chunks,
             vec![
-                format!("{}, {}", full.kural.line1_ta, full.kural.line2_ta),
+                format!("{}\n{}", full.kural.line1_ta, full.kural.line2_ta),
                 "எளிய தமிழ் பொருள்".to_string(),
             ]
         );
@@ -653,7 +669,7 @@ mod tests {
             ]
         );
 
-        // Youth Tamil -> single combined couplet chunk, meaning_mu_va
+        // Youth Tamil -> newline-separated couplet chunk, meaning_mu_va
         let youth_ta = build_speech_payload(
             &full,
             AppScreen::Youth,
@@ -667,7 +683,7 @@ mod tests {
         assert_eq!(
             youth_ta.chunks,
             vec![
-                format!("{}, {}", full.kural.line1_ta, full.kural.line2_ta),
+                format!("{}\n{}", full.kural.line1_ta, full.kural.line2_ta),
                 "மு.வ. உரை மாதிரி".to_string(),
             ]
         );
@@ -757,5 +773,22 @@ mod tests {
         .expect("governed payload");
         assert!(payload.chunks.iter().all(|c| !c.contains('🎙')));
         assert!(adj.iter().any(|a| a == "stripped_unsupported_chars"));
+    }
+
+    #[test]
+    fn push_tamil_couplet_emits_newline_and_terminal_punctuation() {
+        let mut out = Vec::new();
+        push_tamil_couplet(&mut out, "அகர முதல எழுத்தெல்லாம் ஆதி,", "பகவன் முதற்றே உலகு");
+        assert_eq!(
+            out,
+            vec!["அகர முதல எழுத்தெல்லாம் ஆதி\nபகவன் முதற்றே உலகு.".to_string()]
+        );
+
+        let mut q_out = Vec::new();
+        push_tamil_couplet(&mut q_out, "கற்க கசடறக் கற்பவை கற்றபின்", "நிற்க அதற்குத் தக?");
+        assert_eq!(
+            q_out,
+            vec!["கற்க கசடறக் கற்பவை கற்றபின்\nநிற்க அதற்குத் தக?".to_string()]
+        );
     }
 }

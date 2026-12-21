@@ -18,11 +18,16 @@ path = "src/bin/kural_app.rs"
 name = "gen-icons"
 path = "src/bin/gen_icons.rs"
 
+[features]
+default = ["desktop"]
+desktop = ["dioxus/desktop", "kural-backend/speech"]
+mobile = ["dioxus/mobile"]
+
 [dependencies]
-dioxus.workspace = true
+dioxus = { workspace = true, features = ["launch", "devtools", "logger", "lib"] }
 image.workspace = true
 kural-audio = { path = "../kural-audio", default-features = false }
-kural-backend = { path = "../kural-backend" }
+kural-backend = { path = "../kural-backend", default-features = false }
 kural-core = { path = "../kural-core" }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["time", "net", "io-util"] }

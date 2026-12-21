@@ -4,7 +4,7 @@ use crate::practice_diff::align_recitation;
 use crate::practice_engine::{
     KuralSelectionParse, PracticeMediaCue, YesNoIntent, ask_another_prompt, ask_which_kural_prompt,
     build_feedback_speech_and_summary, clarify_prompt, listen_recitation_prompt,
-    parse_kural_selection_and_recitation, parse_yes_no_intent, select_feedback_cue,
+    parse_kural_selection_and_recitation, parse_yes_no_intent_in_lang, select_feedback_cue,
 };
 use crate::speech_text::{build_speech_payload, govern_speech_payload, resolve_effective_scholar};
 use chrono::{Days, Local};
@@ -16,7 +16,7 @@ use kural_ai::{
     extract_reranker_features_cached, next_trace_id, validate_grounded_context, validate_output,
 };
 use kural_audio::{
-    AudioError, AudioHandle, CapturedAudio, EarconKind, FallbackCueKind, MAX_VOICE_TURNS,
+    AudioError, AudioHandle, CapturedAudio, EarconKind, FallbackCueKind, MAX_VOICE_TURNS, PcmChunk,
     VadBackend, compute_tts_cache_key, hash_tts_content, load_pcm16_wav_mono,
     load_practice_audio_clip, resolve_practice_assets_dir,
 };
@@ -241,11 +241,20 @@ fn verified_direct_couplet_speech(k: &FullKural, lang: kural_core::Language) -> 
     (primary, dedup_prefix)
 }
 
+const fn age_persona_code(age: AgeGroup) -> u8 {
+    match age {
+        AgeGroup::Kids => 1,
+        AgeGroup::Youth => 2,
+        AgeGroup::Adult => 3,
+    }
+}
+
 fn direct_couplet_cache_key(
     kural_num: u16,
     direct_speech: &str,
     speed_pct: u32,
     lang: kural_core::Language,
+    persona_code: u8,
     model_fingerprint: u64,
 ) -> u64 {
     compute_tts_cache_key(
@@ -253,7 +262,7 @@ fn direct_couplet_cache_key(
             "couplet-s{speed_pct}:#{kural_num}:{direct_speech}"
         )),
         lang_code(lang),
-        3,
+        persona_code,
         model_fingerprint,
     )
 }
@@ -1401,6 +1410,7 @@ struct BackendController {
     practice_prev_state: Option<PreviousScreenState>,
     practice_epoch: u64,
     active_practice_task: Option<(JoinHandle<()>, CancellationToken)>,
+    warmed_practice_keys: Arc<Mutex<std::collections::HashSet<u64>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1494,6 +1504,7 @@ impl BackendController {
             practice_prev_state: None,
             practice_epoch: 0,
             active_practice_task: None,
+            warmed_practice_keys: Arc::new(Mutex::new(std::collections::HashSet::new())),
         }
     }
 
@@ -3378,7 +3389,10 @@ impl BackendController {
 
             match ai_worker.transcribe(samples_for_stt, lang).await {
                 Ok((txt, caps)) => {
+                    // Never trigger a secondary STT model cold-load during Practice recitation /
+                    // yes-no turns — keeps latency predictable on Pi 4B.
                     let final_txt = if !task_cancel.is_cancelled()
+                        && origin != VoiceOrigin::Practice
                         && should_try_secondary_stt(&txt, lang, router_ctx)
                         && let Some(ref pcm_arc) = captured_user_16k
                     {
@@ -3961,7 +3975,7 @@ impl BackendController {
         let tts_epoch = self.tts_epoch;
         let nav_epoch = self.nav_epoch;
         let kural_number = self.state.current_kural.kural.number;
-        let speed_pct = (snap_speech_speed(launch.speed) * 100.0).round() as u32;
+        let speed_pct = (launch.speed * 100.0).round() as u32;
         let tts_model_fingerprint = self.active_tts_model_fingerprint;
         let cache_key = compute_tts_cache_key(
             hash_tts_content(&format!(
@@ -3969,7 +3983,7 @@ impl BackendController {
                 effective_seed_kural, launch.query
             )),
             lang_code(launch.lang),
-            4,
+            4 + age_persona_code(launch.age),
             tts_model_fingerprint,
         );
         let corpus = self.corpus.clone();
@@ -4126,6 +4140,7 @@ impl BackendController {
                                 &chunks.join("\n"),
                                 speed_pct,
                                 launch.lang,
+                                age_persona_code(launch.age),
                                 tts_model_fingerprint,
                             );
                             Some((couplet_key, chunks))
@@ -4239,58 +4254,136 @@ impl BackendController {
                         }
                     }
 
-                    // 3. Non-starving Q3 barrier: do NOT start TTS synthesis until LLM finishes
-                    //    prefill and emits Sentence 1 (or closes cleanly on error/empty).
-                    let first_raw = tokio::select! {
-                        _ = tts_cancel.cancelled() => None,
-                        msg = raw_rx.recv() => msg,
-                    };
-                    let Some(first_raw) = first_raw else {
-                        if let Some(tx) = rtf_tx.take() {
-                            let _ = tx.send(None);
-                        }
-                        return StreamedTtsResult {
-                            caps: None,
-                            has_saved_audio: couplet_cache_hit,
-                            ok: !tts_cancel.is_cancelled() && couplet_cache_hit,
-                            error_msg: None,
-                            tts_rtf: None,
-                        };
-                    };
-
-                    // 4. Synthesize and independently cache uncached DB-direct couplet now that
-                    //    LLM prefill has completed.
+                    // 3. Relaxed Q3 barrier: when an uncached verified DB-direct couplet is ready,
+                    //    start synthesizing and playing it immediately in parallel with llama-server
+                    //    prefill, then overlap Sentence 1 synthesis with couplet playback over the
+                    //    same continuous PCM output stream. When no uncached couplet exists, keep
+                    //    the non-starving Q3 barrier so TTS never competes with prefill.
+                    let mut couplet_saved = couplet_cache_hit;
                     let mut last_caps: Option<SpeechCapabilities> = None;
                     let mut couplet_pcm: Option<(Vec<i16>, u32)> = None;
+                    let mut unified_out_tx: Option<mpsc::Sender<PcmChunk>> = None;
+                    let mut unified_play_handle: Option<JoinHandle<Result<(), AudioError>>> = None;
+
                     if !couplet_cache_hit
                         && let Some((couplet_key, couplet_chunks)) = direct_couplet_plan
                     {
-                        let (cp_pcm_tx, cp_pcm_rx) = mpsc::channel(8);
-                        let cp_synth = ai_worker.speak_collecting(
-                            couplet_chunks,
-                            tts_lang,
-                            tts_speed,
-                            tts_cancel.clone(),
-                            cp_pcm_tx,
-                        );
-                        let cp_play = tts_audio.play_pcm_stream(cp_pcm_rx, None);
-                        let (cp_synth_res, cp_play_res) = tokio::join!(cp_synth, cp_play);
-                        match (cp_play_res, cp_synth_res) {
-                            (Ok(()), Ok((caps, maybe_cp_pcm))) => {
+                        let (out_pcm_tx, out_pcm_rx) = mpsc::channel::<PcmChunk>(16);
+                        let play_audio = tts_audio.clone();
+                        unified_play_handle = Some(tokio::spawn(async move {
+                            play_audio.play_pcm_stream(out_pcm_rx, None).await
+                        }));
+
+                        let (cp_pcm_tx, mut cp_pcm_rx) = mpsc::channel::<PcmChunk>(8);
+                        let fwd_out_tx = out_pcm_tx.clone();
+                        let fwd_acc = Arc::clone(&tts_gov_acc);
+                        let fwd_handle = tokio::spawn(async move {
+                            let mut marked_first = false;
+                            while let Some(mut chunk) = cp_pcm_rx.recv().await {
+                                // Keep the unified audio stream open for Sentence 1..N.
+                                chunk.is_final = false;
+                                if !marked_first && !chunk.samples.is_empty() {
+                                    marked_first = true;
+                                    if let Ok(mut acc) = fwd_acc.lock()
+                                        && acc.first_audio_ms.is_none()
+                                    {
+                                        acc.first_audio_ms = Some(
+                                            turn_started
+                                                .elapsed()
+                                                .as_millis()
+                                                .min(u128::from(u32::MAX))
+                                                as u32,
+                                        );
+                                    }
+                                }
+                                if fwd_out_tx.send(chunk).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+
+                        let cp_synth_res = ai_worker
+                            .speak_collecting(
+                                couplet_chunks,
+                                tts_lang,
+                                tts_speed,
+                                tts_cancel.clone(),
+                                cp_pcm_tx,
+                            )
+                            .await;
+                        let _ = fwd_handle.await;
+
+                        // If the audio output task already ended with an error/cancel, surface it now.
+                        let early_play_err = if let Some(h) = unified_play_handle.as_ref()
+                            && h.is_finished()
+                        {
+                            drop(out_pcm_tx);
+                            match unified_play_handle.take() {
+                                Some(h) => match h.await {
+                                    Ok(Err(e)) => Some(e),
+                                    Err(e) => Some(AudioError::StreamError(format!(
+                                        "playback task panicked: {e}"
+                                    ))),
+                                    Ok(Ok(())) => None,
+                                },
+                                None => None,
+                            }
+                        } else {
+                            unified_out_tx = Some(out_pcm_tx);
+                            None
+                        };
+
+                        if let Some(AudioError::Cancelled) = early_play_err {
+                            return StreamedTtsResult {
+                                caps: None,
+                                has_saved_audio: false,
+                                ok: false,
+                                error_msg: None,
+                                tts_rtf: None,
+                            };
+                        }
+                        if let Some(e) = early_play_err {
+                            let drain_cancel = tts_cancel.clone();
+                            tokio::spawn(async move {
+                                while tokio::select! {
+                                    _ = drain_cancel.cancelled() => None,
+                                    msg = raw_rx.recv() => msg,
+                                }
+                                .is_some()
+                                {}
+                            });
+                            return StreamedTtsResult {
+                                caps: None,
+                                has_saved_audio: false,
+                                ok: false,
+                                error_msg: Some(BilingualMsg {
+                                    ta: "ஒலி இயக்கத்தில் பிழை ஏற்பட்டது.".to_string(),
+                                    en: format!("Audio playback error: {e}"),
+                                }),
+                                tts_rtf: None,
+                            };
+                        }
+
+                        match cp_synth_res {
+                            Ok((caps, maybe_cp_pcm)) => {
                                 last_caps = Some(caps);
                                 if !tts_cancel.is_cancelled()
                                     && let Some((pcm, sr)) = maybe_cp_pcm
                                     && !pcm.is_empty()
                                 {
                                     let arc_pcm: Arc<[i16]> = Arc::from(pcm.clone());
-                                    let _ = tts_audio
+                                    if tts_audio
                                         .commit_completed_tts_with_speed(
                                             couplet_key,
                                             arc_pcm,
                                             sr,
                                             tts_speed,
                                         )
-                                        .await;
+                                        .await
+                                        .is_ok()
+                                    {
+                                        couplet_saved = true;
+                                    }
                                     couplet_pcm = Some((pcm, sr));
                                 }
                                 if let Ok(mut acc) = tts_gov_acc.lock()
@@ -4302,7 +4395,11 @@ impl BackendController {
                                     );
                                 }
                             }
-                            (Err(AudioError::Cancelled), _) | (_, Err(AiError::Cancelled)) => {
+                            Err(AiError::Cancelled) => {
+                                drop(unified_out_tx.take());
+                                if let Some(h) = unified_play_handle.take() {
+                                    let _ = h.await;
+                                }
                                 return StreamedTtsResult {
                                     caps: None,
                                     has_saved_audio: false,
@@ -4311,28 +4408,11 @@ impl BackendController {
                                     tts_rtf: None,
                                 };
                             }
-                            (Err(e), _) => {
-                                let drain_cancel = tts_cancel.clone();
-                                tokio::spawn(async move {
-                                    while tokio::select! {
-                                        _ = drain_cancel.cancelled() => None,
-                                        msg = raw_rx.recv() => msg,
-                                    }
-                                    .is_some()
-                                    {}
-                                });
-                                return StreamedTtsResult {
-                                    caps: None,
-                                    has_saved_audio: false,
-                                    ok: false,
-                                    error_msg: Some(BilingualMsg {
-                                        ta: "ஒலி இயக்கத்தில் பிழை ஏற்பட்டது.".to_string(),
-                                        en: format!("Audio playback error: {e}"),
-                                    }),
-                                    tts_rtf: None,
-                                };
-                            }
-                            (Ok(()), Err(AiError::Timeout { timeout_ms, .. })) => {
+                            Err(AiError::Timeout { timeout_ms, .. }) => {
+                                drop(unified_out_tx.take());
+                                if let Some(h) = unified_play_handle.take() {
+                                    let _ = h.await;
+                                }
                                 let drain_cancel = tts_cancel.clone();
                                 tokio::spawn(async move {
                                     while tokio::select! {
@@ -4350,7 +4430,11 @@ impl BackendController {
                                     tts_rtf: None,
                                 };
                             }
-                            (Ok(()), Err(e)) => {
+                            Err(e) => {
+                                drop(unified_out_tx.take());
+                                if let Some(h) = unified_play_handle.take() {
+                                    let _ = h.await;
+                                }
                                 let drain_cancel = tts_cancel.clone();
                                 tokio::spawn(async move {
                                     while tokio::select! {
@@ -4373,6 +4457,29 @@ impl BackendController {
                             }
                         }
                     }
+
+                    // 4. Wait for Sentence 1 (now overlapped with couplet playback when present;
+                    //    preserves the Q3 barrier when no uncached DB-direct couplet existed).
+                    let first_raw = tokio::select! {
+                        _ = tts_cancel.cancelled() => None,
+                        msg = raw_rx.recv() => msg,
+                    };
+                    let Some(first_raw) = first_raw else {
+                        drop(unified_out_tx.take());
+                        if let Some(h) = unified_play_handle.take() {
+                            let _ = h.await;
+                        }
+                        if let Some(tx) = rtf_tx.take() {
+                            let _ = tx.send(None);
+                        }
+                        return StreamedTtsResult {
+                            caps: last_caps,
+                            has_saved_audio: couplet_saved,
+                            ok: !tts_cancel.is_cancelled() && couplet_saved,
+                            error_msg: None,
+                            tts_rtf: None,
+                        };
+                    };
 
                     // 5. Stream governed explanation sentences via 1-ahead lookahead TTS worker.
                     let (stx, mut srx) = mpsc::channel::<String>(24);
@@ -4453,7 +4560,17 @@ impl BackendController {
                         drop(stx);
                     });
 
-                    let (pcm_tx, pcm_rx) = mpsc::channel(8);
+                    let (pcm_tx, maybe_play_handle) = if let (Some(out_tx), Some(handle)) =
+                        (unified_out_tx.take(), unified_play_handle.take())
+                    {
+                        (out_tx, Some(handle))
+                    } else {
+                        let (tx, rx) = mpsc::channel(8);
+                        let play_audio = tts_audio.clone();
+                        let handle =
+                            tokio::spawn(async move { play_audio.play_pcm_stream(rx, None).await });
+                        (tx, Some(handle))
+                    };
                     let s_t0 = Instant::now();
                     let synth_fut = async {
                         let res = ai_worker
@@ -4475,13 +4592,22 @@ impl BackendController {
                         }
                         (res, computed_rtf)
                     };
-                    let play_fut = tts_audio.play_pcm_stream(pcm_rx, None);
+                    let play_fut = async {
+                        match maybe_play_handle {
+                            Some(h) => h.await.unwrap_or_else(|e| {
+                                Err(AudioError::StreamError(format!(
+                                    "playback task panicked: {e}"
+                                )))
+                            }),
+                            None => Ok(()),
+                        }
+                    };
                     let ((synth_res, tts_rtf), play_res) = tokio::join!(synth_fut, play_fut);
 
                     match (play_res, synth_res) {
                         (Ok(()), Ok((caps, maybe_pcm))) => {
                             last_caps = Some(caps);
-                            let mut saved_audio = couplet_cache_hit;
+                            let mut saved_audio = couplet_saved;
                             if !tts_cancel.is_cancelled()
                                 && let Some((expl_pcm, expl_sr)) = maybe_pcm
                                 && !expl_pcm.is_empty()
@@ -4534,7 +4660,7 @@ impl BackendController {
                         (Err(AudioError::Cancelled), _) | (_, Err(AiError::Cancelled)) => {
                             StreamedTtsResult {
                                 caps: last_caps,
-                                has_saved_audio: couplet_cache_hit,
+                                has_saved_audio: couplet_saved,
                                 ok: false,
                                 error_msg: None,
                                 tts_rtf: None,
@@ -4542,7 +4668,7 @@ impl BackendController {
                         }
                         (Err(e), _) => StreamedTtsResult {
                             caps: last_caps,
-                            has_saved_audio: couplet_cache_hit,
+                            has_saved_audio: couplet_saved,
                             ok: false,
                             error_msg: Some(BilingualMsg {
                                 ta: "ஒலி இயக்கத்தில் பிழை ஏற்பட்டது.".to_string(),
@@ -4552,14 +4678,14 @@ impl BackendController {
                         },
                         (Ok(()), Err(AiError::Timeout { timeout_ms, .. })) => StreamedTtsResult {
                             caps: last_caps,
-                            has_saved_audio: couplet_cache_hit,
+                            has_saved_audio: couplet_saved,
                             ok: false,
                             error_msg: Some(tts_timeout_msg(timeout_ms)),
                             tts_rtf: None,
                         },
                         (Ok(()), Err(e)) => StreamedTtsResult {
                             caps: last_caps,
-                            has_saved_audio: couplet_cache_hit,
+                            has_saved_audio: couplet_saved,
                             ok: false,
                             error_msg: Some(BilingualMsg {
                                 ta: "ஒலி இயக்கத்தில் பிழை ஏற்பட்டது.".to_string(),
@@ -5386,7 +5512,7 @@ impl BackendController {
         let nav_epoch = self.nav_epoch;
         let kural_number = self.state.current_kural.kural.number;
         let speed = effective_tts_speed(self.state.prefs.speech_speed, self.state.screen);
-        let speed_pct = (snap_speech_speed(speed) * 100.0).round() as u32;
+        let speed_pct = (speed * 100.0).round() as u32;
         let content = chunks.join("\n");
         let keyed_content = format!("s{speed_pct}:{content}");
         let u64_key = compute_tts_cache_key(
@@ -5829,6 +5955,8 @@ impl BackendController {
         let auto_speak = self.state.prefs.auto_speak_text && !self.state.prefs.muted;
         let active_tts_loaded = self.state.system_health.active_tts_loaded;
         let speed = self.practice_tts_speed();
+        let persona_code = self.practice_persona_code();
+        let model_fingerprint = self.active_tts_model_fingerprint;
         let ai_worker = self.ai_worker.clone();
         let audio = self.audio.clone();
         let internal_tx = self.internal_tx.clone();
@@ -5842,6 +5970,8 @@ impl BackendController {
                     &audio,
                     &segments,
                     speed,
+                    persona_code,
+                    model_fingerprint,
                     active_tts_loaded,
                     &task_cancel,
                 )
@@ -5869,6 +5999,19 @@ impl BackendController {
             .map(|p| p.age_tier)
             .unwrap_or(self.state.prefs.default_age);
         effective_tts_speed(self.state.prefs.speech_speed, AppScreen::from(tier))
+    }
+
+    fn practice_persona_code(&self) -> u8 {
+        let tier = self
+            .state
+            .practice
+            .as_ref()
+            .map(|p| p.age_tier)
+            .unwrap_or(self.state.prefs.default_age);
+        target_persona_code(
+            AppScreen::Practice,
+            kural_core::SpeakTarget::KuralAndMeaning,
+        ) + age_persona_code(tier)
     }
 
     fn handle_practice_prompt_done(&mut self, practice_epoch: u64, next: PracticePromptNext) {
@@ -5992,7 +6135,7 @@ impl BackendController {
             PracticeStage::DeliverFeedback
             | PracticeStage::Evaluating
             | PracticeStage::PlayingStory
-            | PracticeStage::AskAnother => match parse_yes_no_intent(&trimmed) {
+            | PracticeStage::AskAnother => match parse_yes_no_intent_in_lang(&trimmed, ui_lang) {
                 YesNoIntent::Yes => self.reset_practice_another(),
                 YesNoIntent::No => self.exit_practice_to_previous(),
                 YesNoIntent::Story if age_tier == AgeGroup::Kids => self.launch_practice_story(),
@@ -6065,6 +6208,9 @@ impl BackendController {
         let auto_speak = self.state.prefs.auto_speak_text && !self.state.prefs.muted;
         let active_tts_loaded = self.state.system_health.active_tts_loaded;
         let speed = self.practice_tts_speed();
+        let persona_code = self.practice_persona_code();
+        let model_fingerprint = self.active_tts_model_fingerprint;
+        let warmed_keys = Arc::clone(&self.warmed_practice_keys);
         let ai_worker = self.ai_worker.clone();
         let audio = self.audio.clone();
         let internal_tx = self.internal_tx.clone();
@@ -6073,27 +6219,78 @@ impl BackendController {
 
         let handle = tokio::spawn(async move {
             if auto_speak {
-                if !play_practice_cue_sfx(&audio, cue, ui_lang, cycle_seed, &task_cancel).await {
-                    return;
+                // Keep static segments (cue_phrase, full_kural_text, verified_meaning) cached
+                // independently from dynamic `mistake_replay` so retries hit RAM cache.
+                let mut ordered_segments: Vec<(String, kural_core::Language)> =
+                    Vec::with_capacity(4);
+                if !bundle.cue_phrase.trim().is_empty() {
+                    ordered_segments.push((bundle.cue_phrase, ui_lang));
                 }
-                let mut segments = vec![(bundle.cue_phrase, ui_lang)];
                 if speak_full_verse {
-                    if let Some(replay) = bundle.mistake_replay {
-                        segments.push((replay, ui_lang));
+                    if let Some(replay) = bundle.mistake_replay
+                        && !replay.trim().is_empty()
+                    {
+                        ordered_segments.push((replay, ui_lang));
                     }
                     if !bundle.full_kural_text.trim().is_empty() {
-                        segments.push((bundle.full_kural_text, recite_lang));
+                        ordered_segments.push((bundle.full_kural_text, recite_lang));
                     }
                     if !bundle.verified_meaning.trim().is_empty() {
-                        segments.push((bundle.verified_meaning, ui_lang));
+                        ordered_segments.push((bundle.verified_meaning, ui_lang));
                     }
                 }
-                if !speak_practice_segments(
+
+                // Choose which segment to pre-synthesize concurrently while the SFX plays on the
+                // audio thread (preferring the first segment not yet known to be warm in cache).
+                let can_tts = active_tts_loaded && audio.health().output_ok;
+                let presynth_idx = if can_tts {
+                    let warm_snap = warmed_keys.lock().ok();
+                    ordered_segments
+                        .iter()
+                        .enumerate()
+                        .find_map(|(idx, (t, l))| {
+                            let key = practice_tts_cache_key(
+                                *l,
+                                speed,
+                                persona_code,
+                                model_fingerprint,
+                                std::slice::from_ref(t),
+                            );
+                            let is_warm = warm_snap.as_ref().is_some_and(|s| s.contains(&key));
+                            (!is_warm).then_some(idx)
+                        })
+                } else {
+                    None
+                };
+
+                let (sfx_ok, presynthed) = if let Some(idx) = presynth_idx {
+                    let (text, lang) = ordered_segments[idx].clone();
+                    let sfx_fut =
+                        play_practice_cue_sfx(&audio, cue, ui_lang, cycle_seed, &task_cancel);
+                    let synth_fut =
+                        presynth_practice_segment(&ai_worker, text, lang, speed, &task_cancel);
+                    let (sfx_res, synth_res) = tokio::join!(sfx_fut, synth_fut);
+                    (sfx_res, synth_res.map(|pcm| (idx, pcm)))
+                } else {
+                    let sfx_res =
+                        play_practice_cue_sfx(&audio, cue, ui_lang, cycle_seed, &task_cancel).await;
+                    (sfx_res, None)
+                };
+
+                if !sfx_ok || task_cancel.is_cancelled() {
+                    return;
+                }
+
+                if !play_practice_segments_independent(
                     &ai_worker,
                     &audio,
-                    &segments,
+                    &ordered_segments,
+                    presynthed,
                     speed,
+                    persona_code,
+                    model_fingerprint,
                     active_tts_loaded,
+                    &warmed_keys,
                     &task_cancel,
                 )
                 .await
@@ -6188,6 +6385,8 @@ impl BackendController {
         let auto_speak = self.state.prefs.auto_speak_text && !self.state.prefs.muted;
         let active_tts_loaded = self.state.system_health.active_tts_loaded;
         let speed = self.practice_tts_speed();
+        let persona_code = self.practice_persona_code();
+        let model_fingerprint = self.active_tts_model_fingerprint;
         let ai_worker = self.ai_worker.clone();
         let audio = self.audio.clone();
         let internal_tx = self.internal_tx.clone();
@@ -6208,6 +6407,8 @@ impl BackendController {
                         &audio,
                         &story_segments,
                         speed,
+                        persona_code,
+                        model_fingerprint,
                         active_tts_loaded,
                         &task_cancel,
                     )
@@ -6632,25 +6833,171 @@ fn group_practice_segments_by_lang(
     groups
 }
 
-fn practice_tts_cache_key(lang: kural_core::Language, speed: f32, chunks: &[String]) -> u64 {
+fn practice_tts_cache_key(
+    lang: kural_core::Language,
+    speed: f32,
+    persona_code: u8,
+    model_fingerprint: u64,
+    chunks: &[String],
+) -> u64 {
     let speed_pct = (speed * 100.0).round().clamp(50.0, 200.0) as u32;
     let joined = chunks.join("\n---\n");
     compute_tts_cache_key(
         hash_tts_content(&format!("practice-s{speed_pct}:{joined}")),
         lang_code(lang),
-        target_persona_code(
-            AppScreen::Practice,
-            kural_core::SpeakTarget::KuralAndMeaning,
-        ),
-        0,
+        persona_code,
+        model_fingerprint,
     )
 }
 
+async fn presynth_practice_segment(
+    ai_worker: &AiWorkerHandle,
+    text: String,
+    lang: kural_core::Language,
+    speed: f32,
+    cancel: &CancellationToken,
+) -> Option<(Vec<i16>, u32)> {
+    if cancel.is_cancelled() || text.trim().is_empty() {
+        return None;
+    }
+    let (pcm_tx, mut pcm_rx) = mpsc::channel::<PcmChunk>(16);
+    let drain = tokio::spawn(async move { while pcm_rx.recv().await.is_some() {} });
+    let res = ai_worker
+        .speak_collecting(vec![text], lang, speed, cancel.clone(), pcm_tx)
+        .await;
+    let _ = drain.await;
+    match res {
+        Ok((_, Some((samples, sr)))) if !cancel.is_cancelled() && !samples.is_empty() && sr > 0 => {
+            Some((samples, sr))
+        }
+        _ => None,
+    }
+}
+
+fn record_warmed_practice_key(warmed: &Arc<Mutex<std::collections::HashSet<u64>>>, key: u64) {
+    if let Ok(mut guard) = warmed.lock() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(key);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn play_practice_segments_independent(
+    ai_worker: &AiWorkerHandle,
+    audio: &AudioHandle,
+    segments: &[(String, kural_core::Language)],
+    mut presynthed: Option<(usize, (Vec<i16>, u32))>,
+    speed: f32,
+    persona_code: u8,
+    model_fingerprint: u64,
+    active_tts_loaded: bool,
+    warmed_keys: &Arc<Mutex<std::collections::HashSet<u64>>>,
+    cancel: &CancellationToken,
+) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
+    if !active_tts_loaded || !audio.health().output_ok {
+        return true;
+    }
+    for (idx, (text, seg_lang)) in segments.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        let clean = text.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let chunk = std::slice::from_ref(text);
+        let cache_key =
+            practice_tts_cache_key(*seg_lang, speed, persona_code, model_fingerprint, chunk);
+
+        if let Some((pre_idx, _)) = presynthed.as_ref()
+            && *pre_idx == idx
+            && let Some((_, (samples, sr))) = presynthed.take()
+        {
+            let arc_samples: Arc<[i16]> = Arc::from(samples.clone());
+            let play_ok = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return false,
+                res = audio.play_pcm_i16(samples, sr, None) => !matches!(res, Err(AudioError::Cancelled)),
+            };
+            if !play_ok || cancel.is_cancelled() {
+                return false;
+            }
+            if audio
+                .commit_completed_tts_with_speed(cache_key, arc_samples, sr, speed)
+                .await
+                .is_ok()
+            {
+                record_warmed_practice_key(warmed_keys, cache_key);
+            }
+            continue;
+        }
+
+        let cache_hit = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return false,
+            res = audio.play_cached_tts_by_key(cache_key, speed) => match res {
+                Ok(hit) => hit,
+                Err(AudioError::Cancelled) => return false,
+                Err(_) => false,
+            }
+        };
+        if cache_hit {
+            record_warmed_practice_key(warmed_keys, cache_key);
+            continue;
+        }
+
+        let (pcm_tx, pcm_rx) = mpsc::channel(8);
+        let synth_fut = ai_worker.speak_collecting(
+            vec![clean.to_string()],
+            *seg_lang,
+            speed,
+            cancel.clone(),
+            pcm_tx,
+        );
+        let play_fut = audio.play_pcm_stream(pcm_rx, None);
+        let (cancelled, collected) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => (true, None),
+            (s_res, p_res) = async { tokio::join!(synth_fut, play_fut) } => {
+                let aborted = matches!(s_res, Err(AiError::Cancelled))
+                    || matches!(p_res, Err(AudioError::Cancelled));
+                let pcm = match (s_res, p_res) {
+                    (Ok((_, Some(collected))), Ok(())) if !aborted => Some(collected),
+                    _ => None,
+                };
+                (aborted, pcm)
+            }
+        };
+        if cancelled || cancel.is_cancelled() {
+            return false;
+        }
+        if let Some((samples, sr)) = collected
+            && !samples.is_empty()
+            && sr > 0
+            && audio
+                .commit_completed_tts_with_speed(cache_key, samples.into(), sr, speed)
+                .await
+                .is_ok()
+        {
+            record_warmed_practice_key(warmed_keys, cache_key);
+        }
+    }
+    !cancel.is_cancelled()
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn speak_practice_segments(
     ai_worker: &AiWorkerHandle,
     audio: &AudioHandle,
     segments: &[(String, kural_core::Language)],
     speed: f32,
+    persona_code: u8,
+    model_fingerprint: u64,
     active_tts_loaded: bool,
     cancel: &CancellationToken,
 ) -> bool {
@@ -6668,7 +7015,8 @@ async fn speak_practice_segments(
         if cancel.is_cancelled() {
             return false;
         }
-        let cache_key = practice_tts_cache_key(seg_lang, speed, &chunks);
+        let cache_key =
+            practice_tts_cache_key(seg_lang, speed, persona_code, model_fingerprint, &chunks);
         let cache_hit = tokio::select! {
             biased;
             () = cancel.cancelled() => return false,
@@ -9899,12 +10247,69 @@ mod tests {
             );
         }
 
-        // Independent DB-direct couplet cache key is deterministic and varies with speed/lang/fp.
-        let key_a = direct_couplet_cache_key(1, "அகர முதல", 100, Language::Tamil, 42);
-        let key_b = direct_couplet_cache_key(1, "அகர முதல", 100, Language::Tamil, 42);
-        let key_c = direct_couplet_cache_key(1, "அகர முதல", 110, Language::Tamil, 42);
-        let key_d = direct_couplet_cache_key(2, "அகர முதல", 100, Language::Tamil, 42);
+        // Independent DB-direct couplet cache key is deterministic and distinguishes persona,
+        // exact speed (Kids 0.95 / Adult 1.00 / Youth 1.02), kural, lang, and model fingerprint.
+        let key_a = direct_couplet_cache_key(
+            1,
+            "அகர முதல",
+            100,
+            Language::Tamil,
+            age_persona_code(AgeGroup::Adult),
+            42,
+        );
+        let key_b = direct_couplet_cache_key(
+            1,
+            "அகர முதல",
+            100,
+            Language::Tamil,
+            age_persona_code(AgeGroup::Adult),
+            42,
+        );
+        let key_kids = direct_couplet_cache_key(
+            1,
+            "அகர முதல",
+            95,
+            Language::Tamil,
+            age_persona_code(AgeGroup::Kids),
+            42,
+        );
+        let key_youth = direct_couplet_cache_key(
+            1,
+            "அகர முதல",
+            102,
+            Language::Tamil,
+            age_persona_code(AgeGroup::Youth),
+            42,
+        );
+        let key_same_speed_diff_persona = direct_couplet_cache_key(
+            1,
+            "அகர முதல",
+            100,
+            Language::Tamil,
+            age_persona_code(AgeGroup::Kids),
+            42,
+        );
+        let key_c = direct_couplet_cache_key(
+            1,
+            "அகர முதல",
+            110,
+            Language::Tamil,
+            age_persona_code(AgeGroup::Adult),
+            42,
+        );
+        let key_d = direct_couplet_cache_key(
+            2,
+            "அகர முதல",
+            100,
+            Language::Tamil,
+            age_persona_code(AgeGroup::Adult),
+            42,
+        );
         assert_eq!(key_a, key_b);
+        assert_ne!(key_a, key_kids);
+        assert_ne!(key_a, key_youth);
+        assert_ne!(key_kids, key_youth);
+        assert_ne!(key_a, key_same_speed_diff_persona);
         assert_ne!(key_a, key_c);
         assert_ne!(key_a, key_d);
     }
@@ -9982,12 +10387,16 @@ mod tests {
         assert_eq!(groups[1].0, kural_core::Language::English);
         assert_eq!(groups[1].1, vec!["English meaning", "Another?"]);
 
-        let k1 = practice_tts_cache_key(kural_core::Language::Tamil, 1.0, &groups[0].1);
-        let k2 = practice_tts_cache_key(kural_core::Language::Tamil, 1.0, &groups[0].1);
-        let k3 = practice_tts_cache_key(kural_core::Language::Tamil, 1.1, &groups[0].1);
-        let k4 = practice_tts_cache_key(kural_core::Language::English, 1.0, &groups[0].1);
+        let k1 = practice_tts_cache_key(kural_core::Language::Tamil, 1.0, 43, 77, &groups[0].1);
+        let k2 = practice_tts_cache_key(kural_core::Language::Tamil, 1.0, 43, 77, &groups[0].1);
+        let k3 = practice_tts_cache_key(kural_core::Language::Tamil, 1.1, 43, 77, &groups[0].1);
+        let k4 = practice_tts_cache_key(kural_core::Language::English, 1.0, 43, 77, &groups[0].1);
+        let k5 = practice_tts_cache_key(kural_core::Language::Tamil, 1.0, 44, 77, &groups[0].1);
+        let k6 = practice_tts_cache_key(kural_core::Language::Tamil, 1.0, 43, 88, &groups[0].1);
         assert_eq!(k1, k2);
         assert_ne!(k1, k3);
         assert_ne!(k1, k4);
+        assert_ne!(k1, k5);
+        assert_ne!(k1, k6);
     }
 }

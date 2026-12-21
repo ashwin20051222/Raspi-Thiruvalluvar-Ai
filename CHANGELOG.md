@@ -4,6 +4,29 @@ All notable changes to **Raspi Thiruvalluvar** (`raspi-thiruvalluvar`) are docum
 
 ---
 
+## [5.1.0] — 2026-12-21
+
+**Low-latency voice, noisy-room frontend, human-grade 4+3 TTS cadence & Android phone-UI readiness release** keeping `gpio_button_pin = 26`, the `v4` `Qwen3.5-2B-Q4_K_M.gguf` model, and all 4 desktop/Pi LCD layouts (`1280×720`, `1024×600`, `800×480`, `480×320`) intact.
+
+- **Low-Latency Tamil Voice & Practice Pipeline (`controller.rs`, `practice_engine.rs`, `practice_sfx.rs`, `llm.rs`, `config.rs`)**:
+  - Skipped redundant cold-load secondary STT (`should_try_secondary_stt()`) on `VoiceOrigin::Practice` turns (eliminating the ~8–12 s opposite-model reload on every EN/TA recitation and yes/no reply).
+  - Relaxed the Q3 barrier so uncached DB-direct couplets start synthesizing immediately in parallel with `llama-server` prefill, lowered `CLAUSE_SPLIT_MIN_CHARS` (`60 -> 40`), and allowed genuine sentence-ending `.` to emit immediately.
+  - Overlapped Practice SFX playback with first uncached Practice TTS segment synthesis, split static Practice TTS cache keys from dynamic `mistake_replay` (with real `persona_code` and `model_fingerprint`), fixed `direct_couplet_cache_key` persona/speed collapse, cached `resolve_practice_assets_dir()` via `OnceLock`, and raised auto-tuned thread defaults on >= 4-core hardware (`onnx_intra_threads = 3`, `tts_num_threads = 2`).
+  - Fixed Practice English opening-word matching (`translation_en` instead of Romanized Tamil), passed active `lang` into `parse_yes_no_intent_in_lang` for Tamil sandhi handling, and expanded `ANCHOR_WORDS`.
+- **Noisy-Environment Frontend, Adaptive VAD & English STT Accuracy (`dsp.rs`, `vad.rs`, `actor.rs`, `stt.rs`, `router.rs`, `parser.rs`)**:
+  - Added Pure-Rust `VadBandpassFilter` (`300–3400 Hz` parallel sidechain), `condition_stt_pcm_16k` (20 ms frame noise gate + bounded `+18 dB` active-RMS AGC + `tanh` soft limiter), and `rustfft`-based `suppress_stationary_noise` spectral subtraction + dead-silence trimming before STT (`100/200 ms` pad).
+  - Fixed `EnergyZcrVad` noise-floor freeze with a rolling `q20` minimum-statistics tracker, fixed sub-threshold probability ramp (`<= 0.38` below `threshold_ratio`), raised default `vad_threshold = 0.52`, and added 3-of-4 onset confirmation + 2-frame silence-reset hysteresis in `UtteranceFramer`.
+  - Tightened `TRAILING_SILENCE_MS` (`1450 -> 850 ms`), `STREAM_PREBUFFER_MS` (`250 -> 140 ms`), `OUTPUT_TAIL_SILENCE_MS` (`160 -> 80 ms`), `OUTPUT_FADE_MS` (`8 -> 18 ms`), and Silero `min_silence_duration` (`0.25 -> 0.14 s`) / `min_speech_duration` (`0.032 -> 0.064 s`).
+  - Expanded English Practice synonyms (`router.rs`), contextual-only English Whisper number homophones (`won/too/tree/free/for/sex/ate`), and strict anchored `"kural"` mishearings (`parser.rs`).
+- **Human-Grade TTS Prosody, 4+3 Kural Cadence & Zero Last-Word Drone (`tts.rs`, `speech_text.rs`)**:
+  - Added `trim_and_taper_vits_chunk` (trailing silence & flat low-energy drone trim, smooth `5 ms` fade-in + `32 ms` raised-cosine fade-out, `100 ms` clean digital zero silence pad at sentence end) and `ensure_terminal_punctuation`, bringing trailing `95 ms` RMS to `0.000000` on both EN and TA.
+  - Restored crisp Thirukkural rhythm (`COUPLET_PAUSE_MS = 290`, `SENTENCE_PAUSE_MS = 450`): `push_tamil_couplet` emits `\n` and adds trailing `.` on non-question lines; `build_synthesis_plan` synthesizes Adi 1 and Adi 2 separately instead of merging them (broadened `(3..=5, 2..=4)` pair matching).
+  - Restored per-language VITS prosody (`EN: 0.667 / 0.80 / 1.00`, `TA: 0.62 / 0.78 / 1.02`), preserved internal English `, ; : —` punctuation across `espeak-ng --ipa` clause calls, and cached `ensure_piper_sherpa_compatible_in` via `PIPER_COMPAT_CACHE`.
+- **Android Phone-Responsive UI & Mobile Scaffolding (`Cargo.toml`, `kural-app`, `Dioxus.toml`, `android/AndroidManifest.xml`)**:
+  - Feature-split Dioxus (`desktop` / `mobile`), added `viewport-fit=cover`, Android `KURAL_DATA_DIR` / `llama-server` / `espeak-ng` guards, offline `AndroidManifest.xml`, and strictly scoped portrait phone CSS under `@media (max-width: 600px) and (min-height: 500px)` (vertical scroll, safe-area insets, single-column grids, sticky dock, `>= 44–48 px` touch targets) leaving all 4 desktop/Pi LCD tiers untouched.
+
+---
+
 ## [5.0.0] — 2026-12-21
 
 **Hardware button migration & GPIO hardening release** moving the physical R13-507 push-to-talk switch off LCD-conflicting GPIO 17 to **BCM GPIO 26 (Physical Pin 37) / GND (Physical Pin 39)**, hardening kernel edge detection with automatic polling fallback, and verifying full-screen PTT routing across all views.

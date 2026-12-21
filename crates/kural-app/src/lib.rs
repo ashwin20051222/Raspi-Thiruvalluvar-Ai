@@ -16,11 +16,16 @@ use components::practice_screen::PracticeScreen;
 use components::start_screen::StartScreen;
 use components::voice_hud::VoiceHud;
 use components::youth_screen::YouthScreen;
+#[cfg(feature = "desktop")]
 use dioxus::desktop::tao::event::{Event, WindowEvent};
+#[cfg(feature = "desktop")]
 use dioxus::desktop::tao::window::{Fullscreen, Icon};
+#[cfg(feature = "desktop")]
 use dioxus::desktop::{
     Config, DesktopContext, LogicalSize, WindowBuilder, use_asset_handler, use_window,
 };
+#[cfg(all(feature = "mobile", not(feature = "desktop")))]
+use dioxus::mobile::use_asset_handler;
 use dioxus::prelude::*;
 use kural_backend::BackendHandle;
 use kural_core::{
@@ -28,9 +33,12 @@ use kural_core::{
     SearchTab, Theme, VoiceTurnSummary,
 };
 use std::path::PathBuf;
-use std::sync::{Arc, Once};
+use std::sync::Arc;
+#[cfg(feature = "desktop")]
+use std::sync::Once;
 use std::time::Duration;
 
+#[cfg(feature = "desktop")]
 const WINDOW_ICON_PNG: &[u8] = include_bytes!("../../../packaging/linux/icons/128x128.png");
 
 /// Human-facing application identity displayed in window chrome and desktop metadata.
@@ -97,6 +105,7 @@ impl AuditViewport {
     }
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConnectedScreenTier {
     Pi35Lcd,
@@ -111,6 +120,7 @@ pub(crate) struct BootContext {
     audit_viewport: AuditViewport,
     pub(crate) verify_layout: bool,
     e2e_port: Option<u16>,
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     auto_adapt_screen: bool,
 }
 
@@ -164,12 +174,14 @@ where
     Ok(opts)
 }
 
+#[cfg(feature = "desktop")]
 fn load_window_icon() -> Option<Icon> {
     let img = image::load_from_memory(WINDOW_ICON_PNG).ok()?.into_rgba8();
     let (w, h) = img.dimensions();
     Icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
+#[cfg(feature = "desktop")]
 fn logical_monitor_size(phys_w: u32, phys_h: u32, scale_factor: f64) -> (f64, f64) {
     let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
         scale_factor
@@ -179,6 +191,7 @@ fn logical_monitor_size(phys_w: u32, phys_h: u32, scale_factor: f64) -> (f64, f6
     (f64::from(phys_w) / scale, f64::from(phys_h) / scale)
 }
 
+#[cfg(feature = "desktop")]
 fn classify_connected_screen(logical_w: f64, logical_h: f64) -> ConnectedScreenTier {
     if logical_w <= 560.0 && logical_h <= 380.0 {
         ConnectedScreenTier::Pi35Lcd
@@ -189,11 +202,13 @@ fn classify_connected_screen(logical_w: f64, logical_h: f64) -> ConnectedScreenT
     }
 }
 
+#[cfg(feature = "desktop")]
 fn should_auto_adapt_screen(viewport_mode: &str, cli: &CliOptions) -> bool {
     let has_cli_override = cli.kiosk || cli.pi_preview || cli.pi7_preview || cli.pi7_hd_preview;
     !has_cli_override && !cli.verify_layout && cli.e2e_port.is_none() && viewport_mode == "desktop"
 }
 
+#[cfg(feature = "desktop")]
 fn apply_connected_screen_adaptation(window: &DesktopContext) -> bool {
     let Some(monitor) = window
         .current_monitor()
@@ -241,6 +256,7 @@ fn effective_viewport_mode(config_mode: &str, cli: &CliOptions) -> &'static str 
     }
 }
 
+#[cfg(feature = "desktop")]
 fn build_desktop_config(mode: &str, backend: BackendHandle) -> Config {
     let mut wb = WindowBuilder::new().with_title(APP_NAME);
     if let Some(icon) = load_window_icon() {
@@ -267,7 +283,7 @@ fn build_desktop_config(mode: &str, backend: BackendHandle) -> Config {
 
     let head = format!(
         r#"
-        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
         <style>html,body{{width:100%;height:100dvh;margin:0;overflow:hidden;background:#0B1412;}}</style>
         <script>document.title = "{APP_NAME}";</script>
     "#
@@ -296,6 +312,157 @@ fn build_desktop_config(mode: &str, backend: BackendHandle) -> Config {
             }
             _ => {}
         })
+}
+
+#[cfg(target_os = "android")]
+fn load_android_config() -> Result<AppConfig, String> {
+    const KURAL_DB_BYTES: &[u8] = include_bytes!("../../../data/thirukkural.db");
+    const PRACTICE_FILES: &[(&str, &[u8])] = &[
+        (
+            "audio/sfx/clap.wav",
+            include_bytes!("../../../assets/practice/audio/sfx/clap.wav"),
+        ),
+        (
+            "audio/feedback/en/adult_wrong.wav",
+            include_bytes!("../../../assets/practice/audio/feedback/en/adult_wrong.wav"),
+        ),
+        (
+            "audio/feedback/en/kids_correct.wav",
+            include_bytes!("../../../assets/practice/audio/feedback/en/kids_correct.wav"),
+        ),
+        (
+            "audio/feedback/en/kids_oops.wav",
+            include_bytes!("../../../assets/practice/audio/feedback/en/kids_oops.wav"),
+        ),
+        (
+            "audio/feedback/en/youth_wrong.wav",
+            include_bytes!("../../../assets/practice/audio/feedback/en/youth_wrong.wav"),
+        ),
+        (
+            "audio/feedback/ta/adult_wrong.wav",
+            include_bytes!("../../../assets/practice/audio/feedback/ta/adult_wrong.wav"),
+        ),
+        (
+            "audio/feedback/ta/kids_correct.wav",
+            include_bytes!("../../../assets/practice/audio/feedback/ta/kids_correct.wav"),
+        ),
+        (
+            "audio/feedback/ta/kids_oops.wav",
+            include_bytes!("../../../assets/practice/audio/feedback/ta/kids_oops.wav"),
+        ),
+        (
+            "audio/feedback/ta/youth_wrong.wav",
+            include_bytes!("../../../assets/practice/audio/feedback/ta/youth_wrong.wav"),
+        ),
+        (
+            "images/practice_bg_dark.webp",
+            include_bytes!("../../../assets/practice/images/practice_bg_dark.webp"),
+        ),
+        (
+            "images/practice_bg_light.webp",
+            include_bytes!("../../../assets/practice/images/practice_bg_light.webp"),
+        ),
+        (
+            "images/practice_hero_dark.webp",
+            include_bytes!("../../../assets/practice/images/practice_hero_dark.webp"),
+        ),
+        (
+            "images/practice_hero_light.webp",
+            include_bytes!("../../../assets/practice/images/practice_hero_light.webp"),
+        ),
+        (
+            "video/valluvar_dark.webm",
+            include_bytes!("../../../assets/practice/video/valluvar_dark.webm"),
+        ),
+        (
+            "video/valluvar_light.webm",
+            include_bytes!("../../../assets/practice/video/valluvar_light.webm"),
+        ),
+    ];
+
+    fn write_if_changed(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+        let up_to_date = std::fs::metadata(path)
+            .map(|m| m.is_file() && m.len() == bytes.len() as u64)
+            .unwrap_or(false);
+        if up_to_date {
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+        }
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+        Ok(())
+    }
+
+    let candidates = [
+        std::env::var_os("KURAL_DATA_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        Some(PathBuf::from("/data/user/0/com.raspi.thiruvalluvar/files")),
+        Some(PathBuf::from("/data/data/com.raspi.thiruvalluvar/files")),
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        Some(std::env::temp_dir().join("raspi-thiruvalluvar")),
+    ];
+    let base = candidates
+        .into_iter()
+        .flatten()
+        .find(|dir| std::fs::create_dir_all(dir).is_ok())
+        .ok_or_else(|| "no writable Android app storage directory found".to_string())?;
+
+    let db_path = base.join("data").join("thirukkural.db");
+    write_if_changed(&db_path, KURAL_DB_BYTES)?;
+
+    let practice_dir = base.join("assets").join("practice");
+    for (rel, bytes) in PRACTICE_FILES {
+        write_if_changed(&practice_dir.join(rel), bytes)?;
+    }
+
+    let user_db_path = base.join("data").join("user_state.db");
+    let models_dir = base.join("models");
+    let _ = std::fs::create_dir_all(&models_dir);
+
+    let esc = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/").replace('"', "\\\"");
+    let cfg_path = base.join("config.toml");
+    let cfg_toml = format!(
+        r#"config_schema_version = "5.1.0"
+
+[paths]
+kural_db = "{kural_db}"
+user_state_db = "{user_db}"
+models_dir = "{models}"
+
+[audio]
+gpio_button_enabled = false
+gpio_button_pin = 26
+
+[ai]
+llm_auto_spawn = false
+reranker_enabled = false
+
+[ui]
+viewport_mode = "desktop"
+toast_duration_ms = 4500
+
+[telemetry]
+trace_enabled = false
+
+[governance]
+verify_manifest_on_startup = false
+strict_manifest = false
+sentence_governance_enabled = true
+"#,
+        kural_db = esc(&db_path),
+        user_db = esc(&user_db_path),
+        models = esc(&models_dir),
+    );
+    std::fs::write(&cfg_path, cfg_toml)
+        .map_err(|e| format!("write {}: {e}", cfg_path.display()))?;
+    AppConfig::load(Some(&cfg_path)).map_err(|e| e.to_string())
 }
 
 /// Launch the desktop GUI application (shared by `raspi-thiruvalluvar` and `kural-app`).
@@ -336,6 +503,15 @@ pub fn run_app() {
         std::process::exit(kural_backend::execute_calibration_cli(&config, &opts));
     }
 
+    #[cfg(target_os = "android")]
+    let config = match load_android_config() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("Failed to initialize Android offline storage: {err}");
+            std::process::exit(1);
+        }
+    };
+    #[cfg(not(target_os = "android"))]
     let config = match AppConfig::load(cli.config.as_deref()) {
         Ok(c) => c,
         Err(err) => {
@@ -345,7 +521,6 @@ pub fn run_app() {
     };
 
     let viewport_mode = effective_viewport_mode(&config.ui.viewport_mode, &cli);
-    let auto_adapt_screen = should_auto_adapt_screen(viewport_mode, &cli);
     let toast_duration_ms = config.ui.toast_duration_ms;
 
     let backend = match BackendHandle::start(config) {
@@ -356,30 +531,59 @@ pub fn run_app() {
         }
     };
 
-    let desktop_cfg = build_desktop_config(viewport_mode, backend.clone());
-    let boot = BootContext {
-        backend,
-        toast_duration_ms,
-        audit_viewport: AuditViewport::from_mode(viewport_mode),
-        verify_layout: cli.verify_layout,
-        e2e_port: cli.e2e_port,
-        auto_adapt_screen,
-    };
+    #[cfg(feature = "desktop")]
+    {
+        let auto_adapt_screen = should_auto_adapt_screen(viewport_mode, &cli);
+        let desktop_cfg = build_desktop_config(viewport_mode, backend.clone());
+        let boot = BootContext {
+            backend,
+            toast_duration_ms,
+            audit_viewport: AuditViewport::from_mode(viewport_mode),
+            verify_layout: cli.verify_layout,
+            e2e_port: cli.e2e_port,
+            auto_adapt_screen,
+        };
 
-    dioxus::LaunchBuilder::desktop()
-        .with_context(boot)
-        .with_cfg(desktop_cfg)
-        .launch(app);
+        dioxus::LaunchBuilder::desktop()
+            .with_context(boot)
+            .with_cfg(desktop_cfg)
+            .launch(app);
+    }
+
+    #[cfg(all(feature = "mobile", not(feature = "desktop")))]
+    {
+        let boot = BootContext {
+            backend,
+            toast_duration_ms,
+            audit_viewport: AuditViewport::from_mode(viewport_mode),
+            verify_layout: cli.verify_layout,
+            e2e_port: cli.e2e_port,
+            auto_adapt_screen: false,
+        };
+
+        dioxus::LaunchBuilder::mobile()
+            .with_context(boot)
+            .launch(app);
+    }
+
+    #[cfg(not(any(feature = "desktop", feature = "mobile")))]
+    {
+        let _ = (backend, toast_duration_ms, viewport_mode, cli);
+        compile_error!("Enable either the 'desktop' or 'mobile' feature on kural-app");
+    }
 }
 
 fn app() -> Element {
+    #[cfg(any(feature = "desktop", feature = "mobile"))]
     use_asset_handler("kural", assets::serve_kural_asset);
 
+    #[cfg(feature = "desktop")]
     let desktop_window = use_window();
     let boot = use_context::<BootContext>();
     let mut ctx = state::provide_app_context(boot.backend.clone(), boot.toast_duration_ms);
     let snap = ctx.snapshot.read().clone();
 
+    #[cfg(feature = "desktop")]
     if boot.auto_adapt_screen {
         use_hook(move || {
             let window = desktop_window.clone();
@@ -428,6 +632,12 @@ fn app() -> Element {
     });
 
     rsx! {
+        if cfg!(all(feature = "mobile", not(feature = "desktop"))) {
+            document::Meta {
+                name: "viewport",
+                content: "width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover",
+            }
+        }
         document::Link { rel: "stylesheet", href: "/kural/fonts.css" }
         document::Link { rel: "stylesheet", href: "/kural/app.css" }
         match snap.screen {
@@ -1031,6 +1241,7 @@ mod tests {
         assert!(help.show_help);
         let ver = parse_cli_args(["raspi-thiruvalluvar", "--version"]).unwrap();
         assert!(ver.show_version);
+        #[cfg(feature = "desktop")]
         assert!(load_window_icon().is_some());
     }
 
@@ -1041,6 +1252,7 @@ mod tests {
         assert!(USAGE_TEXT.contains("raspi-thiruvalluvar"));
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn connected_screen_classification_matches_tri_display_tiers() {
         assert_eq!(logical_monitor_size(480, 320, 1.0), (480.0, 320.0));

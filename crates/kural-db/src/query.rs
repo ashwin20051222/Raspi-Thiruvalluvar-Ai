@@ -477,14 +477,14 @@ impl KuralDb {
                         "SELECT kural_number FROM kural_child WHERE kids_featured = 1 ORDER BY kural_number ASC",
                     )?;
                     let mut rows: Vec<u16> = stmt
-                        .query_map([], |r| r.get(0))?
+                        .query_map([], |r| r.get::<_, u16>(0))?
                         .collect::<Result<Vec<_>, _>>()?;
                     if rows.is_empty() {
                         let mut fallback = conn.prepare_cached(
                             "SELECT number FROM kurals WHERE number <= 1080 ORDER BY number ASC",
                         )?;
                         rows = fallback
-                            .query_map([], |r| r.get(0))?
+                            .query_map([], |r| r.get::<_, u16>(0))?
                             .collect::<Result<Vec<_>, _>>()?;
                     }
                     rows
@@ -492,7 +492,7 @@ impl KuralDb {
                 AgeGroup::Youth | AgeGroup::Adult => {
                     let mut stmt =
                         conn.prepare_cached("SELECT number FROM kurals ORDER BY number ASC")?;
-                    stmt.query_map([], |r| r.get(0))?
+                    stmt.query_map([], |r| r.get::<_, u16>(0))?
                         .collect::<Result<Vec<_>, _>>()?
                 }
             };
@@ -688,12 +688,12 @@ impl KuralDb {
                              WHERE kids_featured = 1 AND kural_number <= 1080
                              ORDER BY kural_number ASC",
                         )?;
-                        stmt.query_map([], |r| r.get(0))?
+                        stmt.query_map([], |r| r.get::<_, u16>(0))?
                             .collect::<Result<Vec<_>, _>>()?
                     } else {
                         let mut stmt =
                             conn.prepare_cached("SELECT number FROM kurals ORDER BY number ASC")?;
-                        stmt.query_map([], |r| r.get(0))?
+                        stmt.query_map([], |r| r.get::<_, u16>(0))?
                             .collect::<Result<Vec<_>, _>>()?
                     }
                 }
@@ -705,8 +705,10 @@ impl KuralDb {
                            AND (?2 = 0 OR (kc.kids_featured = 1 AND k.number <= 1080))
                          ORDER BY k.number ASC",
                     )?;
-                    stmt.query_map(params![div_id, i64::from(kids_only)], |r| r.get(0))?
-                        .collect::<Result<Vec<_>, _>>()?
+                    stmt.query_map(params![div_id, i64::from(kids_only)], |r| {
+                        r.get::<_, u16>(0)
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
                 }
                 Some(ActiveFilter::Tag(slug)) => {
                     let clean_slug = slug.trim().to_ascii_lowercase();
@@ -719,8 +721,10 @@ impl KuralDb {
                            AND (?2 = 0 OR (kc.kids_featured = 1 AND k.number <= 1080))
                          ORDER BY k.number ASC",
                     )?;
-                    stmt.query_map(params![clean_slug, i64::from(kids_only)], |r| r.get(0))?
-                        .collect::<Result<Vec<_>, _>>()?
+                    stmt.query_map(params![clean_slug, i64::from(kids_only)], |r| {
+                        r.get::<_, u16>(0)
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
                 }
                 Some(ActiveFilter::ResearchTheme(theme)) => {
                     let mut stmt = conn.prepare_cached(
@@ -731,8 +735,10 @@ impl KuralDb {
                            AND (?2 = 0 OR (kc.kids_featured = 1 AND k.number <= 1080))
                          ORDER BY k.number ASC",
                     )?;
-                    stmt.query_map(params![theme.as_str(), i64::from(kids_only)], |r| r.get(0))?
-                        .collect::<Result<Vec<_>, _>>()?
+                    stmt.query_map(params![theme.as_str(), i64::from(kids_only)], |r| {
+                        r.get::<_, u16>(0)
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
                 }
             };
             Ok(out)

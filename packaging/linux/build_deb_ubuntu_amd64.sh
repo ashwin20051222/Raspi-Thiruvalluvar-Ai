@@ -142,7 +142,7 @@ run_native_build() {
         fi
         apt-get install -y --no-install-recommends \
             build-essential pkg-config curl git ca-certificates cmake file \
-            libwebkit2gtk-4.1-dev libgtk-3-dev libasound2-dev libudev-dev \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libasound2-dev libudev-dev libxdo-dev \
             libonig-dev libssl-dev libsqlite3-dev libgomp1 espeak-ng dpkg-dev
     fi
 

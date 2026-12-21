@@ -79,7 +79,11 @@ if [[ "${SKIP_BUILD}" -eq 0 ]]; then
     (
         cd "${ROOT_DIR}"
         if [[ "${HOST_ARCH}" == "aarch64" ]]; then
-            export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=cortex-a72"
+            export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=cortex-a72 -C target-feature=-aes,-sha2"
+            export CFLAGS="${CFLAGS:-} -mcpu=cortex-a72+nocrypto"
+            export CXXFLAGS="${CXXFLAGS:-} -mcpu=cortex-a72+nocrypto"
+            export CMAKE_C_FLAGS="${CMAKE_C_FLAGS:-} -mcpu=cortex-a72+nocrypto"
+            export CMAKE_CXX_FLAGS="${CMAKE_CXX_FLAGS:-} -mcpu=cortex-a72+nocrypto"
         fi
         cargo build --release \
             --bin raspi-thiruvalluvar \

@@ -18,7 +18,11 @@ fi
 
 ARCH="$(uname -m)"
 if [[ "${ARCH}" == "aarch64" ]]; then
-    export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=cortex-a72"
+    export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=cortex-a72 -C target-feature=-aes,-sha2"
+    export CFLAGS="${CFLAGS:-} -mcpu=cortex-a72+nocrypto"
+    export CXXFLAGS="${CXXFLAGS:-} -mcpu=cortex-a72+nocrypto"
+    export CMAKE_C_FLAGS="${CMAKE_C_FLAGS:-} -mcpu=cortex-a72+nocrypto"
+    export CMAKE_CXX_FLAGS="${CMAKE_CXX_FLAGS:-} -mcpu=cortex-a72+nocrypto"
     log "Building ARM64 release binaries with RUSTFLAGS='${RUSTFLAGS}' (target dir: ${CARGO_TARGET_DIR})"
 else
     log "Building host '${ARCH}' release binaries cleanly (target dir: ${CARGO_TARGET_DIR})"

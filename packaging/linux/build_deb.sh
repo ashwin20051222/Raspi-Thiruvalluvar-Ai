@@ -121,7 +121,14 @@ if [[ "${DO_BUILD}" -eq 1 ]]; then
             (
                 cd "${ROOT_DIR}"
                 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER:-aarch64-linux-gnu-gcc}"
-                export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=cortex-a72"
+                # BCM2711 Cortex-A72 (Raspberry Pi 4B) lacks ARMv8 Crypto extensions; explicitly disable aes/sha2
+                # so std::arch::is_aarch64_feature_detected! uses runtime AT_HWCAP instead of constant-folding to true.
+                export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=cortex-a72 -C target-feature=-aes,-sha2"
+                export CFLAGS="${CFLAGS:-} -mcpu=cortex-a72+nocrypto"
+                export CXXFLAGS="${CXXFLAGS:-} -mcpu=cortex-a72+nocrypto"
+                export CMAKE_C_FLAGS="${CMAKE_C_FLAGS:-} -mcpu=cortex-a72+nocrypto"
+                export CMAKE_CXX_FLAGS="${CMAKE_CXX_FLAGS:-} -mcpu=cortex-a72+nocrypto"
+                export CARGO_PROFILE_RELEASE_STRIP="${CARGO_PROFILE_RELEASE_STRIP:-none}"
                 cargo build --release --target aarch64-unknown-linux-gnu \
                     --bin raspi-thiruvalluvar \
                     --bin audio_test
@@ -135,7 +142,12 @@ if [[ "${DO_BUILD}" -eq 1 ]]; then
         (
             cd "${ROOT_DIR}"
             if [[ "${HOST_UNAME_ARCH}" == "aarch64" ]]; then
-                export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=cortex-a72"
+                export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=cortex-a72 -C target-feature=-aes,-sha2"
+                export CFLAGS="${CFLAGS:-} -mcpu=cortex-a72+nocrypto"
+                export CXXFLAGS="${CXXFLAGS:-} -mcpu=cortex-a72+nocrypto"
+                export CMAKE_C_FLAGS="${CMAKE_C_FLAGS:-} -mcpu=cortex-a72+nocrypto"
+                export CMAKE_CXX_FLAGS="${CMAKE_CXX_FLAGS:-} -mcpu=cortex-a72+nocrypto"
+                export CARGO_PROFILE_RELEASE_STRIP="${CARGO_PROFILE_RELEASE_STRIP:-none}"
             fi
             cargo build --release \
                 --bin raspi-thiruvalluvar \
@@ -182,6 +194,183 @@ if command -v file >/dev/null 2>&1; then
         printf 'ERROR: binary %s is not amd64 ELF ("%s").\n' "${MAIN_BIN}" "${ELF_DESC}" >&2
         exit 1
     fi
+fi
+
+# Build-time anti-SIGILL gate for Raspberry Pi 4B (BCM2711 Cortex-A72, no ARMv8 Crypto extensions).
+# Fails if any illegal ARMv8 Crypto instruction (64-bit pmull/pmull2 .1d/.2d, aese/aesd/aesmc/aesimc,
+# sha1*, sha256*) appears unguarded or in binaries that must have strictly zero crypto instructions.
+verify_arm64_anti_sigill() {
+    local main_bin="$1"
+    local audio_bin="$2"
+    local llama_bin="$3"
+    local objdump_bin=""
+
+    if [[ "${HOST_UNAME_ARCH}" == "aarch64" ]] && command -v objdump >/dev/null 2>&1; then
+        objdump_bin="objdump"
+    elif command -v aarch64-linux-gnu-objdump >/dev/null 2>&1; then
+        objdump_bin="aarch64-linux-gnu-objdump"
+    elif command -v llvm-objdump >/dev/null 2>&1; then
+        objdump_bin="llvm-objdump"
+    else
+        printf 'ERROR: anti-SIGILL gate requires objdump, aarch64-linux-gnu-objdump, or llvm-objdump for arm64 builds.\n' >&2
+        exit 1
+    fi
+
+    if ! command -v python3 >/dev/null 2>&1; then
+        printf 'ERROR: anti-SIGILL gate requires python3 at build time.\n' >&2
+        exit 1
+    fi
+
+    log "Running ARM64 anti-SIGILL gate using ${objdump_bin}..."
+    python3 - "${objdump_bin}" "${main_bin}" "${audio_bin}" "${llama_bin}" <<'PY'
+import os, re, shutil, subprocess, sys
+from collections import defaultdict
+
+objdump_bin, main_bin, audio_bin, llama_bin = sys.argv[1:5]
+CRYPTO_RE = re.compile(
+    r"^\s*([0-9a-fA-F]+):\s+[0-9a-fA-F]+\s+"
+    r"(pmull2?\s+[^\n]*\.[12]d\b|(?:aese|aesd|aesmc|aesimc|sha1[chmpu]|sha256h2?|sha256su[01])\b[^\n]*)"
+)
+FUNC_RE = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:")
+# Runtime AT_HWCAP-guarded symbols explicitly audited safe on BCM2711 Cortex-A72:
+# - ring v0.17.14: FORCE_DYNAMIC_DETECTION + getauxval(AT_HWCAP) in src/cpu/arm/linux.rs
+# - crc32fast v1.5.6: std::arch::is_aarch64_feature_detected!("aes") (only safe when built with -aes!)
+ALLOWLIST_RE = re.compile(
+    r"(ring_core_0_17_14|aesv8|vpaes|ghash|sha256_block_data_order_hw|armv8_mont|"
+    r"crc32fast.*(?:calculate_pmull|fold_streams|fold))"
+)
+
+def find_nm():
+    for cand in (objdump_bin.replace("objdump", "nm"), "aarch64-linux-gnu-nm", "llvm-nm", "nm"):
+        if shutil.which(cand):
+            return cand
+    return None
+
+def scan_binary(path, strict_zero=False):
+    proc = subprocess.Popen(
+        [objdump_bin, "-d", "-C", path],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        errors="replace",
+    )
+    cur_sym = "<unknown>"
+    counts = defaultdict(int)
+    sym_counts = defaultdict(int)
+    has_rust_symbols = False
+    crc_update_syms = {}
+    in_crc_update = False
+    crc_update_has_guard = False
+    crc_update_has_pmull = False
+    for line in proc.stdout:
+        fm = FUNC_RE.match(line)
+        if fm:
+            if in_crc_update:
+                crc_update_syms[cur_sym] = (crc_update_has_pmull, crc_update_has_guard)
+            cur_sym = fm.group(1)
+            if cur_sym.startswith(("kural_", "raspi_", "core::", "std::", "crc32fast::", "ring::")):
+                has_rust_symbols = True
+            in_crc_update = (
+                "crc32fast" in cur_sym
+                and ("State" in cur_sym or "Hasher" in cur_sym)
+                and "update" in cur_sym
+                and "calculate_pmull" not in cur_sym
+            )
+            crc_update_has_guard = False
+            crc_update_has_pmull = False
+            continue
+        if in_crc_update:
+            if "std_detect" in line or "CACHE" in line or "getauxval" in line or "aarch64_cpu_features" in line:
+                crc_update_has_guard = True
+            if "pmull" in line and (".1d" in line or ".2d" in line):
+                crc_update_has_pmull = True
+        m = CRYPTO_RE.match(line)
+        if m:
+            ins = m.group(2).split()[0]
+            counts[ins] += 1
+            sym_counts[cur_sym] += 1
+    if in_crc_update:
+        crc_update_syms[cur_sym] = (crc_update_has_pmull, crc_update_has_guard)
+    rc = proc.wait()
+    if rc != 0:
+        raise SystemExit(f"ERROR: {objdump_bin} failed on {path} (exit {rc})")
+
+    total = sum(counts.values())
+    summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "none"
+    print(f"[anti-sigill] {os.path.basename(path)}: total={total} ({summary})")
+
+    if strict_zero:
+        if total > 0:
+            raise SystemExit(
+                f"ERROR: anti-SIGILL gate FAILED: {path} contains {total} illegal ARMv8 Crypto instructions ({summary})"
+            )
+        return
+
+    if total == 0:
+        return
+
+    nm_bin = find_nm()
+    if not nm_bin:
+        raise SystemExit("ERROR: anti-SIGILL gate requires nm/aarch64-linux-gnu-nm/llvm-nm to verify dynamic getauxval.")
+    dynsyms = subprocess.check_output([nm_bin, "-D", path], stderr=subprocess.DEVNULL, text=True, errors="replace")
+    if "getauxval" not in dynsyms:
+        raise SystemExit(
+            f"ERROR: anti-SIGILL gate FAILED: {path} contains crypto instructions ({summary}) without dynamic getauxval!"
+        )
+
+    if not has_rust_symbols:
+        print(f"[anti-sigill] WARNING: {path} is stripped (no Rust symbols found).")
+        if os.environ.get("ALLOW_STRIPPED_SIGILL_AUDIT") != "1":
+            raise SystemExit(
+                f"ERROR: anti-SIGILL gate cannot prove {path} is runtime-guarded while stripped. "
+                "Build with CARGO_PROFILE_RELEASE_STRIP=none (packaging strips the staged copy automatically)."
+            )
+        print(f"[anti-sigill] ALLOW_STRIPPED_SIGILL_AUDIT=1 set; skipping symbol-level check.")
+        return
+
+    bad = []
+    for sym, cnt in sorted(sym_counts.items()):
+        # State::update is checked separately below to ensure it gates pmull on std_detect/CACHE.
+        if sym in crc_update_syms:
+            has_pmull, has_guard = crc_update_syms[sym]
+            if has_pmull and not has_guard:
+                bad.append((f"{sym} [UNFOLDED/UNGUARDED pmull!]", cnt))
+            continue
+        if not ALLOWLIST_RE.search(sym):
+            bad.append((sym, cnt))
+
+    # Even if calculate_pmull is not inlined into State::update, verify State::update does not lack a guard.
+    for sym, (has_pmull, has_guard) in sorted(crc_update_syms.items()):
+        if has_pmull and not has_guard:
+            bad.append((f"{sym} [UNFOLDED/UNGUARDED pmull!]", 1))
+        elif has_guard:
+            print(f"[anti-sigill] runtime HWCAP check VERIFIED in {sym}")
+
+    if bad:
+        detail = ", ".join(f"{s}({c})" for s, c in bad[:10])
+        raise SystemExit(
+            f"ERROR: anti-SIGILL gate FAILED: unallowlisted/unguarded crypto instructions in {path}: {detail}"
+        )
+
+    print(f"[anti-sigill] {os.path.basename(path)}: 0 unguarded crypto instructions ({total} total, all inside AT_HWCAP-guarded symbols):")
+    for sym, cnt in sorted(sym_counts.items()):
+        print(f"[anti-sigill]   guarded: {sym} ({cnt})")
+
+scan_binary(main_bin, strict_zero=False)
+scan_binary(audio_bin, strict_zero=True)
+if llama_bin and os.path.isfile(llama_bin):
+    scan_binary(llama_bin, strict_zero=True)
+PY
+}
+
+if [[ "${DEB_ARCH}" == "arm64" ]]; then
+    CANDIDATE_LLAMA_BIN=""
+    if [[ -n "${KURAL_LLAMA_BIN_DIR:-}" ]] && [[ -x "${KURAL_LLAMA_BIN_DIR}/llama-server" ]]; then
+        CANDIDATE_LLAMA_BIN="${KURAL_LLAMA_BIN_DIR}/llama-server"
+    elif [[ -x "${ROOT_DIR}/models/bin/arm64/llama-server" ]]; then
+        CANDIDATE_LLAMA_BIN="${ROOT_DIR}/models/bin/arm64/llama-server"
+    fi
+    verify_arm64_anti_sigill "${MAIN_BIN}" "${AUDIO_BIN}" "${CANDIDATE_LLAMA_BIN}"
 fi
 
 # Validate static packaging resources

@@ -61,6 +61,7 @@ enum ControllerMsg {
     PttStart,
     PttFinish {
         discard: bool,
+        hold_ms: u64,
     },
     SimulateStartVoice {
         pcm_16k: Vec<f32>,
@@ -1171,12 +1172,18 @@ impl BackendHandle {
             move |cmd| {
                 let msg = match cmd {
                     crate::gpio_button::PttCommand::StartCapture => ControllerMsg::PttStart,
-                    crate::gpio_button::PttCommand::FinishCapture { .. }
-                    | crate::gpio_button::PttCommand::MaxHoldReached { .. } => {
-                        ControllerMsg::PttFinish { discard: false }
+                    crate::gpio_button::PttCommand::FinishCapture { hold_ms }
+                    | crate::gpio_button::PttCommand::MaxHoldReached { hold_ms } => {
+                        ControllerMsg::PttFinish {
+                            discard: false,
+                            hold_ms,
+                        }
                     }
-                    crate::gpio_button::PttCommand::DiscardShortTap { .. } => {
-                        ControllerMsg::PttFinish { discard: true }
+                    crate::gpio_button::PttCommand::DiscardShortTap { hold_ms } => {
+                        ControllerMsg::PttFinish {
+                            discard: true,
+                            hold_ms,
+                        }
                     }
                 };
                 if let Err(mpsc::error::TrySendError::Full(queued)) = btn_cmd_tx.try_send(msg) {
@@ -1250,7 +1257,10 @@ impl BackendHandle {
 
     /// Inject a synthetic GPIO R13-507 push-to-talk release event (for tests).
     pub fn simulate_ptt_finish(&self, discard: bool) {
-        let msg = ControllerMsg::PttFinish { discard };
+        let msg = ControllerMsg::PttFinish {
+            discard,
+            hold_ms: 0,
+        };
         let _ = self.inner.cmd_tx.try_send(msg);
     }
 
@@ -1513,8 +1523,8 @@ impl BackendController {
                         Some(ControllerMsg::PttStart) => {
                             self.handle_ptt_start();
                         }
-                        Some(ControllerMsg::PttFinish { discard }) => {
-                            self.handle_ptt_finish(discard);
+                        Some(ControllerMsg::PttFinish { discard, hold_ms }) => {
+                            self.handle_ptt_finish(discard, hold_ms);
                         }
                         Some(ControllerMsg::SimulateStartVoice {
                             pcm_16k,
@@ -2451,16 +2461,21 @@ impl BackendController {
     }
 
     fn handle_ptt_start(&mut self) {
+        let bcm_pin = self.config.audio.gpio_button_pin;
+        let physical_pin = crate::gpio_button::physical_header_pin(bcm_pin);
         if self.active_voice_task.is_some()
             || matches!(
                 self.state.audio_state,
                 AudioState::Listening | AudioState::CapturingSpeech | AudioState::Processing
             )
         {
-            tracing::debug!(
+            tracing::info!(
+                bcm_pin,
+                ?physical_pin,
                 owner = ?self.active_voice_owner,
                 audio_state = ?self.state.audio_state,
-                "Ignoring GPIO push-to-talk press while Input Way #1 or voice task is active"
+                screen = ?self.state.screen,
+                "Ignoring GPIO push-to-talk press while Input Way #1 or voice task owns mic"
             );
             self.sync_mic_busy();
             return;
@@ -2470,6 +2485,14 @@ impl BackendController {
         let max_duration_ms =
             (self.config.audio.gpio_max_hold_secs.clamp(1, 300) as u32).saturating_mul(1000);
         let mode = CaptureMode::PushToTalk { max_duration_ms };
+        tracing::info!(
+            bcm_pin,
+            ?physical_pin,
+            screen = ?self.state.screen,
+            modal = ?self.state.modal,
+            max_duration_ms,
+            "GPIO push-to-talk starting mic capture"
+        );
         if self.state.screen == AppScreen::Start {
             self.start_voice_age_detect_with_mode(false, mode, VoiceCaptureOwner::GpioPtt);
         } else if self.state.screen == AppScreen::Practice {
@@ -2484,15 +2507,40 @@ impl BackendController {
         }
     }
 
-    fn handle_ptt_finish(&mut self, discard: bool) {
+    fn handle_ptt_finish(&mut self, discard: bool, hold_ms: u64) {
+        let bcm_pin = self.config.audio.gpio_button_pin;
+        let physical_pin = crate::gpio_button::physical_header_pin(bcm_pin);
         if self.active_voice_owner != Some(VoiceCaptureOwner::GpioPtt) {
+            tracing::debug!(
+                bcm_pin,
+                ?physical_pin,
+                owner = ?self.active_voice_owner,
+                discard,
+                hold_ms,
+                "Ignoring GPIO push-to-talk release because GPIO PTT does not own mic"
+            );
             return;
         }
         if discard {
+            tracing::info!(
+                bcm_pin,
+                ?physical_pin,
+                hold_ms,
+                screen = ?self.state.screen,
+                "GPIO push-to-talk discarded short tap -> cancelled mic capture"
+            );
             self.cancel_active_capture();
             self.publish_snapshot();
             return;
         }
+        tracing::info!(
+            bcm_pin,
+            ?physical_pin,
+            hold_ms,
+            screen = ?self.state.screen,
+            modal = ?self.state.modal,
+            "GPIO push-to-talk stopping mic capture -> submitting speech"
+        );
         self.audio.finish_capture_nowait();
     }
 
@@ -6778,7 +6826,8 @@ mod tests {
     use tempfile::TempDir;
 
     fn test_config(tmp: &TempDir) -> AppConfig {
-        let mut cfg = AppConfig::load(None).expect("load workspace default config");
+        let ws_cfg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.toml");
+        let mut cfg = AppConfig::load(Some(&ws_cfg)).expect("load workspace default config");
         cfg.paths.user_state_db = tmp.path().join("user_state.db");
         cfg.paths.models_dir = tmp.path().join("empty_models");
         cfg.ai.llm_auto_spawn = false;
@@ -8937,7 +8986,7 @@ mod tests {
         assert_eq!(ctrl.active_voice_owner, Some(VoiceCaptureOwner::UiButton));
         assert_eq!(ctrl.voice_session_id, session_before);
 
-        ctrl.handle_ptt_finish(true);
+        ctrl.handle_ptt_finish(true, 100);
         assert_eq!(ctrl.active_voice_owner, Some(VoiceCaptureOwner::UiButton));
         assert!(ctrl.active_voice_task.is_some());
 
@@ -8951,7 +9000,7 @@ mod tests {
         assert_eq!(ctrl.active_voice_owner, Some(VoiceCaptureOwner::GpioPtt));
         assert!(ctrl.mic_busy_for_ptt.load(Ordering::Acquire));
 
-        ctrl.handle_ptt_finish(true);
+        ctrl.handle_ptt_finish(true, 120);
         assert_eq!(ctrl.active_voice_owner, None);
         assert!(!ctrl.mic_busy_for_ptt.load(Ordering::Acquire));
         while let Ok(ev) = events.try_recv() {
@@ -8966,7 +9015,7 @@ mod tests {
         ctrl.handle_ptt_start();
         assert_eq!(ctrl.active_voice_owner, Some(VoiceCaptureOwner::GpioPtt));
         assert!(ctrl.mic_busy_for_ptt.load(Ordering::Acquire));
-        ctrl.handle_ptt_finish(false);
+        ctrl.handle_ptt_finish(false, 450);
         tokio::time::timeout(Duration::from_secs(2), async {
             while let Some(msg) = ctrl.internal_rx.recv().await {
                 ctrl.handle_internal(msg);
@@ -9858,6 +9907,63 @@ mod tests {
         assert_eq!(key_a, key_b);
         assert_ne!(key_a, key_c);
         assert_ne!(key_a, key_d);
+    }
+
+    #[tokio::test]
+    async fn ptt_routes_press_and_release_across_all_screens_and_modals() {
+        let dir = TempDir::new().unwrap();
+        let cfg = test_config(&dir);
+        assert_eq!(cfg.audio.gpio_button_pin, 26);
+        let (mut ctrl, _snap_rx, _events, audio, ai) = spawn_test_controller(&cfg);
+        ctrl.handle_command(BackendCommand::SetAutoSpeakText(false));
+
+        let contexts = [
+            ("Start", None),
+            ("Kids", Some(BackendCommand::SelectAge(AgeGroup::Kids))),
+            ("Youth", Some(BackendCommand::SelectAge(AgeGroup::Youth))),
+            ("Adult", Some(BackendCommand::SelectAge(AgeGroup::Adult))),
+            (
+                "AiChat",
+                Some(BackendCommand::OpenModal(ModalKind::AiChat {
+                    seed_kural: Some(1),
+                })),
+            ),
+            ("Practice", Some(BackendCommand::EnterPractice)),
+        ];
+
+        for (label, setup_cmd) in contexts {
+            if let Some(cmd) = setup_cmd {
+                ctrl.handle_command(cmd);
+            }
+            while let Ok(msg) = ctrl.internal_rx.try_recv() {
+                ctrl.handle_internal(msg);
+            }
+            ctrl.handle_ptt_start();
+            assert_eq!(
+                ctrl.active_voice_owner,
+                Some(VoiceCaptureOwner::GpioPtt),
+                "{label}: GpioPtt must own capture"
+            );
+            assert!(
+                ctrl.mic_busy_for_ptt.load(Ordering::Acquire),
+                "{label}: mic_busy_for_ptt must be true while holding"
+            );
+            ctrl.handle_ptt_finish(false, 500);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(msg) = ctrl.internal_rx.recv().await {
+                    ctrl.handle_internal(msg);
+                    if ctrl.active_voice_owner.is_none() {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{label}: PTT capture should settle cleanly"));
+            assert!(!ctrl.mic_busy_for_ptt.load(Ordering::Acquire), "{label}");
+        }
+
+        audio.shutdown();
+        ai.shutdown();
     }
 
     #[test]

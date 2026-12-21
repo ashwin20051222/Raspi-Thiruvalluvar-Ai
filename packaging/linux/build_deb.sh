@@ -91,7 +91,7 @@ log() {
 }
 
 PKG_VERSION="${PKG_VERSION:-$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' "${ROOT_DIR}/Cargo.toml")}"
-PKG_VERSION="${PKG_VERSION:-4.1.0}"
+PKG_VERSION="${PKG_VERSION:-5.0.0}"
 
 if [[ -z "${BIN_DIR}" ]]; then
     if [[ "${DEB_ARCH}" == "${DEFAULT_DEB_ARCH}" ]]; then

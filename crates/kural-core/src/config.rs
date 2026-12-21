@@ -626,8 +626,8 @@ pub struct AudioConfig {
     /// Safe to leave `true` everywhere: it silently no-ops on machines without a Raspberry Pi
     /// GPIO header chip, or when `/dev/gpiochip*` is not accessible.
     pub gpio_button_enabled: bool,
-    /// BCM GPIO number of the push button (default `17` = physical Pin 11), wired active-low
-    /// between this GPIO and GND (Pin 6) with the Pi's internal pull-up enabled.
+    /// BCM GPIO number of the push button (default `26` = physical Pin 37), wired active-low
+    /// between this GPIO and GND (Pin 39) with the Pi's internal pull-up enabled.
     pub gpio_button_pin: u16,
     /// Symmetric contact-bounce settle period (ms) for GPIO push-to-talk press and release edges.
     pub gpio_debounce_ms: u64,
@@ -653,7 +653,7 @@ impl Default for AudioConfig {
             mic_to_listen_guard_ms: 400,
             voice_loop_max_silence_timeouts: 2,
             gpio_button_enabled: true,
-            gpio_button_pin: 17,
+            gpio_button_pin: 26,
             gpio_debounce_ms: 40,
             gpio_min_hold_ms: 250,
             gpio_max_hold_secs: 30,
@@ -846,7 +846,7 @@ mod tests {
     fn gpio_button_defaults_and_overrides_keep_existing_configs_working() {
         let defaults = AudioConfig::default();
         assert!(defaults.gpio_button_enabled);
-        assert_eq!(defaults.gpio_button_pin, 17);
+        assert_eq!(defaults.gpio_button_pin, 26);
         assert_eq!(defaults.gpio_debounce_ms, 40);
         assert_eq!(defaults.gpio_min_hold_ms, 250);
         assert_eq!(defaults.gpio_max_hold_secs, 30);
@@ -854,7 +854,7 @@ mod tests {
         // A pre-existing `[audio]` section without any gpio keys still parses with defaults.
         let legacy: AppConfig = toml::from_str("[audio]\nmaster_volume = 0.5\n").expect("legacy");
         assert!(legacy.audio.gpio_button_enabled);
-        assert_eq!(legacy.audio.gpio_button_pin, 17);
+        assert_eq!(legacy.audio.gpio_button_pin, 26);
         assert_eq!(legacy.audio.gpio_debounce_ms, 40);
         assert_eq!(legacy.audio.gpio_min_hold_ms, 250);
         assert_eq!(legacy.audio.gpio_max_hold_secs, 30);

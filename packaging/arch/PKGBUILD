@@ -1,6 +1,6 @@
 # Maintainer: Raspi Thiruvalluvar Contributors <https://github.com/ashwin20051222/Raspi-Thiruvalluvar-Ai>
 pkgname=raspi-thiruvalluvar
-pkgver=4.1.0
+pkgver=5.0.0
 pkgrel=1
 pkgdesc="Raspi Thiruvalluvar — 100% offline bilingual Tamil & English Thirukkural companion with voice interaction"
 arch=('x86_64' 'aarch64')

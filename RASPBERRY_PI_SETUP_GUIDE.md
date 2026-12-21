@@ -1,4 +1,4 @@
-# Raspi Thiruvalluvar (`v1.0.0`) — Raspberry Pi & Arch Linux Setup Guide
+# Raspi Thiruvalluvar (`v5.0.0`) — Raspberry Pi & Arch Linux Setup Guide
 
 **Raspi Thiruvalluvar** (`raspi-thiruvalluvar`) is a **100% Pure Rust, 100% offline** bilingual Tamil & English Thirukkural companion. Every voice and language component—`sherpa-onnx` STT/TTS/VAD, bundled `llama-server`, quantized `Qwen3.5-2B-Q4_K_M.gguf`, and the complete `1,330`-couplet database—is pre-packaged inside the `.deb` and `.pkg.tar.zst` installers with **zero Python**, **zero Ollama**, and **zero cloud calls**.
 
@@ -18,11 +18,11 @@
 
 ---
 
-## 2. Download & Verify Integrity (`v1.0.0`)
+## 2. Download & Verify Integrity (`v5.0.0`)
 
-Download these two files from the [GitHub Release `v1.0.0`](https://github.com/ashwin20051222/Raspi-Thiruvalluvar-Ai/releases/tag/v1.0.0) into the same folder on your Raspberry Pi:
+Download these two files from the [GitHub Release `v5.0.0`](https://github.com/ashwin20051222/Raspi-Thiruvalluvar-Ai/releases/tag/v5.0.0) into the same folder on your Raspberry Pi:
 
-- `raspi-thiruvalluvar_1.0.0_arm64.deb`
+- `raspi-thiruvalluvar_5.0.0_arm64.deb`
 - `SHA256SUMS`
 
 Verify the package checksum before installing:
@@ -31,7 +31,7 @@ Verify the package checksum before installing:
 sha256sum -c SHA256SUMS --ignore-missing
 ```
 
-Expect `raspi-thiruvalluvar_1.0.0_arm64.deb: OK`.
+Expect `raspi-thiruvalluvar_5.0.0_arm64.deb: OK`.
 
 ---
 
@@ -41,7 +41,7 @@ Expect `raspi-thiruvalluvar_1.0.0_arm64.deb: OK`.
 
 ```bash
 sudo apt update
-sudo apt install ./raspi-thiruvalluvar_1.0.0_arm64.deb
+sudo apt install ./raspi-thiruvalluvar_5.0.0_arm64.deb
 ```
 
 ### Completely Air-Gapped Install (if target Pi has zero internet)
@@ -62,7 +62,7 @@ Ensure these standard Debian/Raspberry Pi OS runtime packages are already presen
 Then install offline:
 
 ```bash
-sudo dpkg -i ./raspi-thiruvalluvar_1.0.0_arm64.deb
+sudo dpkg -i ./raspi-thiruvalluvar_5.0.0_arm64.deb
 ```
 
 ### Pre-Bundled Offline Assets (`/usr/share/raspi-thiruvalluvar/`)
@@ -75,7 +75,7 @@ Nothing needs to be downloaded at runtime:
 - `models/tts/en/vits-piper-en_US-lessac-medium/` — neural English VITS voice (`22,050 Hz` synthesized → `48,000 Hz` playback)
 - `models/stt_ta/`, `models/stt_en/`, `models/vad/` — offline `sherpa-onnx` speech recognition and Silero VAD
 - `data/thirukkural.db` — full 1,330-couplet database + commentaries
-- `config.toml` — tuned Pi defaults (`4` LLM threads, `2048` context, `gpio_button_pin = 17`)
+- `config.toml` — tuned Pi defaults (`3` LLM threads, `1024` context, `gpio_button_pin = 26`)
 
 Installed CLI executables under `/usr/bin/`:
 
@@ -111,29 +111,29 @@ raspi-thiruvalluvar-audio-test --seconds 2 --no-playback
 
 **Input Way #1** (touching/clicking the on-screen microphone button) always remains active. **Input Way #2** adds a physical momentary push-to-talk (PTT) button wired across `/dev/gpiochip*`.
 
-### Wiring (`BCM GPIO 17` — Active-LOW Internal Pull-Up)
+### Wiring (`BCM GPIO 26` — Active-LOW Internal Pull-Up)
 
 Wire the two unpolarized solder lugs of the **Green R13-507 momentary normally-open (SPST-NO)** push button directly between:
 
 | R13-507 Pin | Raspberry Pi 40-Pin Header | Signal |
 |---|---|---|
-| Switch lug 1 | **Physical Pin 11** (`BCM GPIO 17`) | Input with internal pull-up |
-| Switch lug 2 | **Physical Pin 6** (`GND`) | Ground |
+| Switch lug 1 | **Physical Pin 37** (`BCM GPIO 26`) | Input with internal pull-up |
+| Switch lug 2 | **Physical Pin 39** (`GND`) | Ground (adjacent to Pin 37) |
 
-> **WARNING:** Never connect the R13-507 button to **5V** (Pins 2/4) or **3.3V**! Applying 5V to a GPIO pin can permanently damage the Raspberry Pi SoC. Either lug of the R13-507 can go to Pin 11 or Pin 6 because the switch is unpolarized.
+> **WARNING:** Never connect the R13-507 button to **5V** (Pins 2/4) or **3.3V**! Applying 5V to a GPIO pin can permanently damage the Raspberry Pi SoC. Either lug of the R13-507 can go to Pin 37 or Pin 39 because the switch is unpolarized.
 
 ### Quick Switch Verification with `pinctrl`
 
 Verify the physical switch polarity and `gpio` group permissions before starting the app:
 
 ```bash
-# Released (open circuit, internal pull-up -> must read "hi")
-pinctrl get 17
-# Expected: 17: ip    pu | hi // GPIO17 = input
+# Enable internal pull-up and read released state (open circuit -> must read "hi")
+pinctrl set 26 ip pu && pinctrl get 26
+# Expected: 26: ip    pu | hi // GPIO26 = input
 
 # Hold the Green R13-507 button down and re-run -> must read "lo"
-pinctrl get 17
-# Expected: 17: ip    pu | lo // GPIO17 = input
+pinctrl get 26
+# Expected: 26: ip    pu | lo // GPIO26 = input
 ```
 
 ### Push-to-Talk Behavior & Configuration (`config.toml`)
@@ -142,7 +142,7 @@ Default settings under `[audio]` in `/usr/share/raspi-thiruvalluvar/config.toml`
 
 ```toml
 gpio_button_enabled = true
-gpio_button_pin = 17
+gpio_button_pin = 26
 gpio_debounce_ms = 40
 gpio_min_hold_ms = 250
 gpio_max_hold_secs = 30
@@ -200,9 +200,9 @@ sudo systemctl enable --now raspi-thiruvalluvar-kiosk.service
 
    ```bash
    sudo pacman -Rns thiruvalluvar-ai
-   sudo pacman -U raspi-thiruvalluvar-1.0.0-1-x86_64.pkg.tar.zst
+   sudo pacman -U raspi-thiruvalluvar-5.0.0-1-x86_64.pkg.tar.zst
    ```
 
-   *(If installing cleanly without the legacy package, run only `sudo pacman -U raspi-thiruvalluvar-1.0.0-1-x86_64.pkg.tar.zst`.)*
+   *(If installing cleanly without the legacy package, run only `sudo pacman -U raspi-thiruvalluvar-5.0.0-1-x86_64.pkg.tar.zst`.)*
 
 3. Launch `raspi-thiruvalluvar` from your application menu or terminal (even offline with Wi-Fi disabled and no Ollama). The GPIO push-to-talk listener safely no-ops on `x86_64` laptops while all voice, Kural, LLM, and TTS features remain fully active.

@@ -1,8 +1,9 @@
 //! Optional Raspberry Pi hardware push-to-talk button (Input Way #2).
 //!
 //! Designed for a momentary normally-open SPST switch such as the **Green R13-507** wired between
-//! **BCM GPIO17 (physical Pin 11)** and **GND (Pin 6)**. Never wire to 5V. Internal pull-up is
-//! enabled so the line idles `HIGH` (3.3V) and pulls `LOW` (0V) while physically held down.
+//! **BCM GPIO 26 (physical Pin 37)** and **GND (physical Pin 39)**. Never wire to 5V. Internal
+//! pull-up is enabled so the line idles `HIGH` (3.3V) and pulls `LOW` (0V) while physically held
+//! down.
 //!
 //! Behaviour:
 //! - **Boot guard**: if already `LOW` at startup, waits for stable `HIGH` before arming.
@@ -13,7 +14,10 @@
 //! - **Release (`LOW -> HIGH`, stable for `gpio_debounce_ms`)**: stops capture immediately; taps
 //!   shorter than `gpio_min_hold_ms` (default 250 ms) are discarded silently, while valid holds submit
 //!   the `16 kHz` PCM buffer into the shared voice pipeline (Start-screen routing or active-screen
-//!   STT -> LLM -> TTS).
+//!   STT -> LLM -> TTS / Practice).
+//! - **Edge + Polling resilience**: requests `Bias::PullUp` + `BothEdges`, with clean fallback to
+//!   periodic polling if kernel edge interrupts are rejected or fail at runtime, so a press or
+//!   release can never get stuck.
 //! - **Non-Pi fallback**: on laptops or systems lacking a Raspberry Pi header `/dev/gpiochip*`
 //!   (or `gpio` group permissions), logs once and returns `None` so Input Way #1 works normally.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -31,8 +35,48 @@ const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// Active-hold watchdog wake interval so `max_hold` cuts off promptly even without edges.
 const HOLD_WATCHDOG_INTERVAL: Duration = Duration::from_millis(50);
-/// Consecutive GPIO read/wait failures tolerated before disabling the hardware listener cleanly.
+/// Periodic level-check interval when operating in polling fallback mode without edge IRQs.
+const POLL_FALLBACK_INTERVAL: Duration = Duration::from_millis(15);
+/// Maximum queued edge events drained per wake so a noisy contact bounce cannot loop forever.
+const MAX_EDGE_DRAIN_EVENTS: usize = 64;
+/// Consecutive GPIO pin-level read failures tolerated before disabling the hardware listener cleanly.
 const MAX_CONSECUTIVE_ERRORS: u32 = 5;
+
+/// Map a standard Raspberry Pi 40-pin header BCM GPIO number to its physical header pin.
+#[must_use]
+pub(crate) const fn physical_header_pin(bcm: u16) -> Option<u8> {
+    match bcm {
+        2 => Some(3),
+        3 => Some(5),
+        4 => Some(7),
+        14 => Some(8),
+        15 => Some(10),
+        17 => Some(11),
+        18 => Some(12),
+        27 => Some(13),
+        22 => Some(15),
+        23 => Some(16),
+        24 => Some(18),
+        10 => Some(19),
+        9 => Some(21),
+        25 => Some(22),
+        11 => Some(23),
+        8 => Some(24),
+        7 => Some(26),
+        0 => Some(27),
+        1 => Some(28),
+        5 => Some(29),
+        6 => Some(31),
+        12 => Some(32),
+        13 => Some(33),
+        19 => Some(35),
+        16 => Some(36),
+        26 => Some(37),
+        20 => Some(38),
+        21 => Some(40),
+        _ => None,
+    }
+}
 
 /// Runtime configuration for the Raspberry Pi GPIO Push-to-Talk switch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +92,7 @@ impl Default for GpioButtonConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            pin: 17,
+            pin: 26,
             debounce_ms: 40,
             min_hold_ms: 250,
             max_hold_secs: 30,
@@ -357,37 +401,41 @@ pub(crate) fn run_ptt_loop_with_clock<S, D, B, C>(
     B: Fn() -> bool,
     C: Fn() -> Instant,
 {
+    let physical_pin = physical_header_pin(cfg.pin);
     let initial = match source.read_level() {
         Ok(level) => level,
         Err(err) => {
-            tracing::warn!(%err, pin = cfg.pin, "GPIO PTT initial pin read failed; disabling hardware button");
+            tracing::warn!(%err, bcm_pin = cfg.pin, ?physical_pin, "GPIO PTT initial pin read failed; disabling hardware button");
             return;
         }
     };
     if initial == PinLevel::Low {
         tracing::warn!(
-            pin = cfg.pin,
-            "GPIO PTT switch already LOW at startup; waiting for HIGH release before arming"
+            bcm_pin = cfg.pin,
+            ?physical_pin,
+            "GPIO PTT switch already LOW at startup; waiting for stable HIGH release before arming"
         );
     }
 
     let mut machine = PttStateMachine::new(initial, cfg);
-    let mut consecutive_errors = 0_u32;
+    let mut consecutive_read_errors = 0_u32;
+    let mut wait_err_logged = false;
 
     while !stop.load(Ordering::Acquire) {
         let timeout = machine.next_poll_timeout(clock());
         if let Err(err) = source.wait_and_drain(timeout) {
-            consecutive_errors += 1;
-            tracing::warn!(%err, "GPIO PTT wait failed");
-            if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
-                tracing::warn!("GPIO PTT listener stopping after repeated wait errors");
-                if machine.is_holding() {
-                    dispatch(PttCommand::DiscardShortTap { hold_ms: 0 });
-                }
-                return;
+            if !wait_err_logged {
+                tracing::warn!(
+                    %err,
+                    bcm_pin = cfg.pin,
+                    ?physical_pin,
+                    "GPIO PTT wait error; falling back to direct pin level polling"
+                );
+                wait_err_logged = true;
+            } else {
+                tracing::debug!(%err, bcm_pin = cfg.pin, "GPIO PTT wait fallback poll");
             }
-            thread::sleep(Duration::from_millis(20));
-            continue;
+            thread::sleep(timeout.min(POLL_FALLBACK_INTERVAL));
         }
         if stop.load(Ordering::Acquire) {
             break;
@@ -395,25 +443,28 @@ pub(crate) fn run_ptt_loop_with_clock<S, D, B, C>(
 
         match source.read_level() {
             Ok(level) => {
-                consecutive_errors = 0;
+                consecutive_read_errors = 0;
                 if let Some(cmd) = machine.step(level, clock(), is_mic_busy()) {
                     match cmd {
                         PttCommand::StartCapture => {
                             tracing::info!(
-                                pin = cfg.pin,
+                                bcm_pin = cfg.pin,
+                                ?physical_pin,
                                 "GPIO push-to-talk pressed -> capture started"
                             );
                         }
                         PttCommand::FinishCapture { hold_ms } => {
                             tracing::info!(
-                                pin = cfg.pin,
+                                bcm_pin = cfg.pin,
+                                ?physical_pin,
                                 hold_ms,
                                 "GPIO push-to-talk released -> submitting speech"
                             );
                         }
                         PttCommand::DiscardShortTap { hold_ms } => {
-                            tracing::debug!(
-                                pin = cfg.pin,
+                            tracing::info!(
+                                bcm_pin = cfg.pin,
+                                ?physical_pin,
                                 hold_ms,
                                 min_hold_ms = cfg.min_hold_ms,
                                 "GPIO short tap discarded silently"
@@ -421,7 +472,8 @@ pub(crate) fn run_ptt_loop_with_clock<S, D, B, C>(
                         }
                         PttCommand::MaxHoldReached { hold_ms } => {
                             tracing::info!(
-                                pin = cfg.pin,
+                                bcm_pin = cfg.pin,
+                                ?physical_pin,
                                 hold_ms,
                                 "GPIO push-to-talk max hold reached -> submitting speech"
                             );
@@ -431,10 +483,20 @@ pub(crate) fn run_ptt_loop_with_clock<S, D, B, C>(
                 }
             }
             Err(err) => {
-                consecutive_errors += 1;
-                tracing::warn!(%err, "GPIO PTT pin read failed");
-                if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
-                    tracing::warn!("GPIO PTT listener stopping after repeated read errors");
+                consecutive_read_errors += 1;
+                tracing::warn!(
+                    %err,
+                    bcm_pin = cfg.pin,
+                    ?physical_pin,
+                    consecutive_read_errors,
+                    "GPIO PTT pin read failed"
+                );
+                if consecutive_read_errors >= MAX_CONSECUTIVE_ERRORS {
+                    tracing::warn!(
+                        bcm_pin = cfg.pin,
+                        ?physical_pin,
+                        "GPIO PTT listener stopping after repeated read errors"
+                    );
                     if machine.is_holding() {
                         dispatch(PttCommand::DiscardShortTap { hold_ms: 0 });
                     }
@@ -529,8 +591,13 @@ where
     D: Fn(PttCommand) + Send + 'static,
     B: Fn() -> bool + Send + 'static,
 {
-    let (mut source, chip_name) = match hardware::open(cfg.pin) {
-        hardware::Opened::Armed { source, chip_name } => (source, chip_name),
+    let (mut source, chip_name, chip_label, mode) = match hardware::open(cfg.pin) {
+        hardware::Opened::Armed {
+            source,
+            chip_name,
+            chip_label,
+            mode,
+        } => (source, chip_name, chip_label, mode),
         hardware::Opened::NoHeaderChip => {
             tracing::info!(
                 "No Raspberry Pi GPIO header chip found; hardware push-to-talk disabled"
@@ -538,18 +605,29 @@ where
             return None;
         }
         hardware::Opened::Unavailable(reason) => {
-            tracing::warn!(pin = cfg.pin, %reason, "GPIO push-to-talk unavailable; continuing with on-screen mic only");
+            tracing::warn!(
+                bcm_pin = cfg.pin,
+                physical_pin = physical_header_pin(cfg.pin),
+                %reason,
+                "GPIO push-to-talk unavailable; continuing with on-screen mic only"
+            );
             return None;
         }
     };
+    let physical_pin = physical_header_pin(cfg.pin);
     tracing::info!(
-        pin = cfg.pin,
+        bcm_pin = cfg.pin,
+        ?physical_pin,
+        pull_up = true,
+        mode,
         debounce_ms = cfg.debounce_ms,
         min_hold_ms = cfg.min_hold_ms,
         max_hold_secs = cfg.max_hold_secs,
         chip = %chip_name,
-        "GPIO push-to-talk armed (active-LOW pull-up between BCM GPIO{} and GND)",
-        cfg.pin
+        chip_label = %chip_label,
+        "GPIO push-to-talk armed (active-LOW pull-up between BCM GPIO{} / Physical Pin {} and GND)",
+        cfg.pin,
+        physical_pin.map_or_else(|| "?".to_string(), |p| p.to_string())
     );
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -573,17 +651,23 @@ where
 
 #[cfg(target_os = "linux")]
 mod hardware {
-    use super::{KERNEL_DEBOUNCE, PinLevel, PttLineSource, is_raspberry_pi_header_chip};
+    use super::{
+        KERNEL_DEBOUNCE, MAX_EDGE_DRAIN_EVENTS, POLL_FALLBACK_INTERVAL, PinLevel, PttLineSource,
+        is_raspberry_pi_header_chip,
+    };
     use gpiocdev::Request;
     use gpiocdev::chip::Chip;
     use gpiocdev::line::{Bias, EdgeDetection, Value};
     use std::path::PathBuf;
+    use std::thread;
     use std::time::Duration;
 
     pub(super) enum Opened {
         Armed {
             source: GpioSource,
             chip_name: String,
+            chip_label: String,
+            mode: &'static str,
         },
         NoHeaderChip,
         Unavailable(String),
@@ -592,20 +676,56 @@ mod hardware {
     pub(super) struct GpioSource {
         request: Request,
         offset: u32,
+        polling_only: bool,
     }
 
     impl PttLineSource for GpioSource {
         fn wait_and_drain(&mut self, timeout: Duration) -> Result<(), String> {
-            let ready = self
-                .request
-                .wait_edge_event(timeout)
-                .map_err(|e| e.to_string())?;
-            if ready {
-                while self.request.has_edge_event().map_err(|e| e.to_string())? {
-                    let _ = self.request.read_edge_event().map_err(|e| e.to_string())?;
+            if self.polling_only {
+                thread::sleep(timeout.min(POLL_FALLBACK_INTERVAL));
+                return Ok(());
+            }
+            match self.request.wait_edge_event(timeout) {
+                Ok(true) => {
+                    for _ in 0..MAX_EDGE_DRAIN_EVENTS {
+                        match self.request.has_edge_event() {
+                            Ok(true) => {
+                                if let Err(err) = self.request.read_edge_event() {
+                                    tracing::warn!(
+                                        %err,
+                                        bcm_pin = self.offset,
+                                        "GPIO edge read failed; switching to polling fallback"
+                                    );
+                                    self.polling_only = true;
+                                    break;
+                                }
+                            }
+                            Ok(false) => break,
+                            Err(err) => {
+                                tracing::warn!(
+                                    %err,
+                                    bcm_pin = self.offset,
+                                    "GPIO edge status check failed; switching to polling fallback"
+                                );
+                                self.polling_only = true;
+                                break;
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                Ok(false) => Ok(()),
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        bcm_pin = self.offset,
+                        "GPIO edge event wait failed; switching to polling fallback"
+                    );
+                    self.polling_only = true;
+                    thread::sleep(timeout.min(POLL_FALLBACK_INTERVAL));
+                    Ok(())
                 }
             }
-            Ok(())
         }
 
         fn read_level(&mut self) -> Result<PinLevel, String> {
@@ -623,6 +743,7 @@ mod hardware {
     struct HeaderChip {
         path: PathBuf,
         name: String,
+        label: String,
         num_lines: u32,
     }
 
@@ -649,6 +770,7 @@ mod hardware {
                 return Ok(Some(HeaderChip {
                     path,
                     name: info.name,
+                    label: info.label,
                     num_lines: info.num_lines,
                 }));
             }
@@ -676,37 +798,53 @@ mod hardware {
             ));
         }
 
-        let request_line = |with_kernel_debounce: bool| {
+        let request_line = |with_edge: bool, with_kernel_debounce: bool| {
             let mut builder = Request::builder();
             builder
                 .on_chip(chip.path.clone())
                 .with_consumer("raspi-thiruvalluvar-ptt")
                 .with_line(offset)
                 .as_input()
-                .with_bias(Bias::PullUp)
-                .with_edge_detection(EdgeDetection::BothEdges);
-            if with_kernel_debounce {
-                builder.with_debounce_period(KERNEL_DEBOUNCE);
+                .with_bias(Bias::PullUp);
+            if with_edge {
+                builder.with_edge_detection(EdgeDetection::BothEdges);
+                if with_kernel_debounce {
+                    builder.with_debounce_period(KERNEL_DEBOUNCE);
+                }
             }
             builder.request()
         };
 
-        // Some GPIO drivers reject hardware debounce; the 40 ms software state machine still protects us.
-        let request = match request_line(true).or_else(|_| request_line(false)) {
-            Ok(request) => request,
-            Err(err) => {
-                let reason = match &err {
-                    gpiocdev::Error::Os(errno) if errno.0 == 16 => format!(
-                        "GPIO{pin} is already in use by another driver (for example an LCD touch controller): {err}"
-                    ),
-                    other => other.to_string(),
-                };
-                return Opened::Unavailable(reason);
-            }
+        // 1. Both-edge interrupts + kernel debounce (optimal lowest-CPU path)
+        // 2. Both-edge interrupts without kernel debounce (software 40 ms debounce still protects)
+        // 3. Input pull-up polling fallback if kernel edge detection is unavailable
+        let (request, polling_only, mode) = match request_line(true, true) {
+            Ok(req) => (req, false, "edge+kernel-debounce+poll"),
+            Err(_) => match request_line(true, false) {
+                Ok(req) => (req, false, "edge+poll"),
+                Err(_) => match request_line(false, false) {
+                    Ok(req) => (req, true, "poll-fallback"),
+                    Err(err) => {
+                        let reason = match &err {
+                            gpiocdev::Error::Os(errno) if errno.0 == 16 => format!(
+                                "GPIO{pin} is already in use by another driver (for example an LCD or SPI device): {err}"
+                            ),
+                            other => other.to_string(),
+                        };
+                        return Opened::Unavailable(reason);
+                    }
+                },
+            },
         };
         Opened::Armed {
-            source: GpioSource { request, offset },
+            source: GpioSource {
+                request,
+                offset,
+                polling_only,
+            },
             chip_name: chip.name,
+            chip_label: chip.label,
+            mode,
         }
     }
 }
@@ -1102,6 +1240,143 @@ mod tests {
             &|| base + Duration::from_millis(err_clock.load(Ordering::Relaxed)),
         );
         assert!(err_cmds.into_inner().expect("err_cmds").is_empty());
+    }
+
+    #[test]
+    fn default_pin_is_bcm_26_physical_pin_37() {
+        let cfg = cfg_default();
+        assert_eq!(cfg.pin, 26);
+        assert_eq!(physical_header_pin(cfg.pin), Some(37));
+        assert_eq!(physical_header_pin(26), Some(37));
+    }
+
+    #[test]
+    fn polling_fallback_handles_edge_wait_failures_without_dropping_press_or_release() {
+        let base = Instant::now();
+        let clock_ms = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let steps = vec![
+            SimStep {
+                advance_ms: 0,
+                level: Ok(PinLevel::Low),
+                wait_err: Some("edge irq unavailable"),
+            },
+            SimStep {
+                advance_ms: 40,
+                level: Ok(PinLevel::Low),
+                wait_err: Some("edge irq unavailable"),
+            },
+            SimStep {
+                advance_ms: 400,
+                level: Ok(PinLevel::High),
+                wait_err: Some("edge irq unavailable"),
+            },
+            SimStep {
+                advance_ms: 40,
+                level: Ok(PinLevel::High),
+                wait_err: Some("edge irq unavailable"),
+            },
+        ];
+        // Build a wrapper source that keeps wait returning an error WITHOUT consuming the level step
+        // so we prove run_ptt_loop_with_clock falls through to read_level() on wait errors.
+        struct WaitErrPollingSource {
+            inner: FakeLineSource,
+        }
+        impl PttLineSource for WaitErrPollingSource {
+            fn wait_and_drain(&mut self, _timeout: Duration) -> Result<(), String> {
+                match self.inner.steps.front() {
+                    None => {
+                        self.inner.stop.store(true, Ordering::Release);
+                        Ok(())
+                    }
+                    Some(step) => {
+                        self.inner
+                            .clock_ms
+                            .fetch_add(step.advance_ms, Ordering::Relaxed);
+                        if let Some(err) = step.wait_err {
+                            return Err(err.to_string());
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            fn read_level(&mut self) -> Result<PinLevel, String> {
+                self.inner.read_level()
+            }
+        }
+        let mut source = WaitErrPollingSource {
+            inner: FakeLineSource::new(
+                PinLevel::High,
+                steps,
+                Arc::clone(&clock_ms),
+                Arc::clone(&stop),
+            ),
+        };
+        let cmds: Mutex<Vec<PttCommand>> = Mutex::new(Vec::new());
+        run_ptt_loop_with_clock(
+            &mut source,
+            &stop,
+            cfg_default(),
+            &|cmd| cmds.lock().expect("lock").push(cmd),
+            &|| false,
+            &|| base + Duration::from_millis(clock_ms.load(Ordering::Relaxed)),
+        );
+        assert_eq!(
+            cmds.into_inner().expect("cmds"),
+            vec![
+                PttCommand::StartCapture,
+                PttCommand::FinishCapture { hold_ms: 440 },
+            ]
+        );
+    }
+
+    #[test]
+    fn repeated_read_errors_stop_listener_and_discard_active_hold() {
+        let base = Instant::now();
+        let clock_ms = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut steps = vec![
+            SimStep {
+                advance_ms: 0,
+                level: Ok(PinLevel::Low),
+                wait_err: None,
+            },
+            SimStep {
+                advance_ms: 40,
+                level: Ok(PinLevel::Low),
+                wait_err: None,
+            },
+        ];
+        // Queue more than MAX_CONSECUTIVE_ERRORS read errors while holding.
+        for _ in 0..(MAX_CONSECUTIVE_ERRORS + 4) {
+            steps.push(SimStep {
+                advance_ms: 15,
+                level: Err("gpio read boom"),
+                wait_err: None,
+            });
+        }
+        let mut source = FakeLineSource::new(
+            PinLevel::High,
+            steps,
+            Arc::clone(&clock_ms),
+            Arc::clone(&stop),
+        );
+        let cmds: Mutex<Vec<PttCommand>> = Mutex::new(Vec::new());
+        run_ptt_loop_with_clock(
+            &mut source,
+            &stop,
+            cfg_default(),
+            &|cmd| cmds.lock().expect("lock").push(cmd),
+            &|| false,
+            &|| base + Duration::from_millis(clock_ms.load(Ordering::Relaxed)),
+        );
+        assert_eq!(
+            cmds.into_inner().expect("cmds"),
+            vec![
+                PttCommand::StartCapture,
+                PttCommand::DiscardShortTap { hold_ms: 0 },
+            ]
+        );
     }
 
     #[test]

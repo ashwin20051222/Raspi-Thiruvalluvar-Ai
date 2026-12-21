@@ -4,6 +4,16 @@ All notable changes to **Raspi Thiruvalluvar** (`raspi-thiruvalluvar`) are docum
 
 ---
 
+## [5.0.0] — 2026-12-21
+
+**Hardware button migration & GPIO hardening release** moving the physical R13-507 push-to-talk switch off LCD-conflicting GPIO 17 to **BCM GPIO 26 (Physical Pin 37) / GND (Physical Pin 39)**, hardening kernel edge detection with automatic polling fallback, and verifying full-screen PTT routing across all views.
+
+- **GPIO 26 Hardware Default (`config.toml`, `config.package.toml`, `kural-core`)**: Changed `gpio_button_pin` default from `17` to `26` (Physical Pin 37, adjacent to GND Pin 39) across runtime configs, `AudioConfig::default()`, `GpioButtonConfig::default()`, setup guides (`RASPBERRY_PI_SETUP_GUIDE.md`, `RASPBERRY_PI_INSTALL_GUIDE.md`), and `config_validation_tests`.
+- **Hardened Edge + Polling Resilience (`gpio_button.rs`)**: Added `physical_header_pin()` mapping, bounded edge-event draining (`MAX_EDGE_DRAIN_EVENTS = 64`), 3-stage line opening (`BothEdges + kernel debounce` → `BothEdges` → `Bias::PullUp` polling fallback at `15 ms`), automatic runtime fallback to direct level polling when `wait_edge_event` / `read_edge_event` fails so presses/releases never stick, and full `info`-level hardware telemetry (`chip`, `chip_label`, `bcm_pin`, `physical_pin`, `pull_up`, `mode`, press/release `hold_ms`).
+- **Controller PTT Telemetry & Cross-Screen Coverage (`controller.rs`)**: Forwarded exact hold duration (`hold_ms`) into `ControllerMsg::PttFinish`, added structured `info` telemetry across Start, Kids, Youth, Adult, AI Chat modal, and Practice (`பயிற்சி`) turns while preserving Input Way #1 mutual exclusion, and expanded unit tests (`default_pin_is_bcm_26_physical_pin_37`, `polling_fallback_handles_edge_wait_failures_without_dropping_press_or_release`, `repeated_read_errors_stop_listener_and_discard_active_hold`, `ptt_routes_press_and_release_across_all_screens_and_modals`).
+
+---
+
 ## [4.1.0] — 2026-12-20
 
 **Feature & polish release** adding the isolated **Practice (`பயிற்சி`)** Kural recitation mode across all 3 tiers (`Kids`, `Youth`, `Adult`) in both Tamil and English, full-detail Light Kalvettu and Dark Gopuram hero stage media, smooth zero-bounce ping-pong video loops, `160 ms` trailing audio drain padding to eliminate clipped Tamil word endings, and zero-delay RAM caching/batching for Practice audio replays.

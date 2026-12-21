@@ -1,4 +1,4 @@
-config_schema_version = "4.1.0"
+config_schema_version = "5.0.0"
 
 [paths]
 kural_db = "data/thirukkural.db"
@@ -18,7 +18,7 @@ vad_threshold = 0.42
 aec_enabled = false
 mic_to_listen_guard_ms = 400
 gpio_button_enabled = true
-gpio_button_pin = 17
+gpio_button_pin = 26
 gpio_debounce_ms = 40
 gpio_min_hold_ms = 250
 gpio_max_hold_secs = 30

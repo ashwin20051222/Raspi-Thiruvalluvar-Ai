@@ -1,4 +1,4 @@
-# Raspi Thiruvalluvar (`v1.0.0`) — Step-by-Step Raspberry Pi Installation & Dependency Guide
+# Raspi Thiruvalluvar (`v5.0.0`) — Step-by-Step Raspberry Pi Installation & Dependency Guide
 
 Complete step-by-step instructions (Step 1 to Step 12) to install all required dependency packages and run **Raspi Thiruvalluvar** (`raspi-thiruvalluvar`) **100% offline** on a **Raspberry Pi 4B or Raspberry Pi 5** running **Raspberry Pi OS 64-bit (`arm64` / `aarch64`)**.
 
@@ -154,7 +154,7 @@ Choose the command matching your network state:
   - `models/llm/Qwen3.5-2B-Q4_K_M.gguf`
   - `models/tts/`, `models/stt_ta/`, `models/stt_en/`, `models/vad/`, `models/embeddings/`, `models/reranker/`, `models/manifest.json`
   - `data/thirukkural.db` (1,330 Kurals + Tamil/English commentaries)
-  - `config.toml` (`4` LLM threads, `2048` context, `gpio_button_pin = 17`)
+  - `config.toml` (`3` LLM threads, `1024` context, `gpio_button_pin = 26`)
 - **Desktop & Systemd Integration**:
   - `/usr/share/applications/raspi-thiruvalluvar.desktop` (+ Desktop shortcut)
   - `/lib/systemd/system/raspi-thiruvalluvar-kiosk.service`
@@ -206,19 +206,19 @@ The on-screen microphone button always works. To also enable physical push-to-ta
 
    | R13-507 Switch | Raspberry Pi 40-Pin Header | Signal |
    |---|---|---|
-   | Lug 1 | **Physical Pin 11** (`BCM GPIO 17`) | Input (internal pull-up) |
-   | Lug 2 | **Physical Pin 6** (`GND`) | Ground |
+   | Lug 1 | **Physical Pin 37** (`BCM GPIO 26`) | Input (internal pull-up) |
+   | Lug 2 | **Physical Pin 39** (`GND`) | Ground (adjacent to Pin 37) |
 
    > **WARNING:** Never wire the switch to **5V** (Pins 2/4) or **3.3V** — doing so can permanently damage the Raspberry Pi SoC.
 
 2. **Power on** and verify switch polarity with `pinctrl`:
 
    ```bash
-   # Released (must show "hi")
-   pinctrl get 17
+   # Enable internal pull-up and read released state (must show "hi")
+   pinctrl set 26 ip pu && pinctrl get 26
 
    # Press and hold the button while running (must show "lo")
-   pinctrl get 17
+   pinctrl get 26
    ```
 
 ---

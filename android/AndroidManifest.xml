@@ -2,7 +2,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.raspi.thiruvalluvar">
 
-    <!-- 100% offline mode: intentionally NO android.permission.INTERNET -->
+    <!-- Required strictly for dioxus-desktop 0.7.10's loopback-only 127.0.0.1:0 WebSocket IPC
+         listener (without INTERNET, Android strips AID_INET and the app SIGABRTs on launch).
+         External network traffic is blocked by network_security_config.xml + navigation handler. -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
@@ -15,6 +18,7 @@
         android:allowBackup="false"
         android:hardwareAccelerated="true"
         android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:supportsRtl="true">
         <activity
             android:name=".MainActivity"

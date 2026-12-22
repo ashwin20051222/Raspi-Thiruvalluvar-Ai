@@ -49,8 +49,8 @@ impl SherpaSileroVad {
             silero_vad: SileroVadModelConfig {
                 model: Some(model_str),
                 threshold,
-                min_silence_duration: 0.14,
-                min_speech_duration: 0.064,
+                min_silence_duration: 0.30,
+                min_speech_duration: 0.036,
                 window_size: FRAME_SAMPLES_16K as i32,
                 max_speech_duration: 15.0,
             },

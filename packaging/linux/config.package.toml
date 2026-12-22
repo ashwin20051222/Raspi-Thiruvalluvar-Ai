@@ -1,4 +1,4 @@
-config_schema_version = "5.1.0"
+config_schema_version = "5.2.0"
 
 [paths]
 kural_db = "/usr/share/raspi-thiruvalluvar/data/thirukkural.db"
@@ -14,7 +14,7 @@ echo_cooldown_ms = 250
 listening_timeout_ms = 7000
 max_command_duration_ms = 9000
 age_sample_duration_ms = 3200
-vad_threshold = 0.52
+vad_threshold = 0.40
 aec_enabled = false
 mic_to_listen_guard_ms = 400
 gpio_button_enabled = true
@@ -33,7 +33,7 @@ f0_offset_hz = 0.0
 vtl_offset_cm = 0.0
 
 [ai]
-onnx_intra_threads = 3
+onnx_intra_threads = 2
 onnx_allow_spinning = false
 min_vec_candidate_cosine = 0.25
 oos_min_vector_cosine = 0.36
@@ -44,8 +44,8 @@ tts_cache_max_entries = 16
 tts_cache_max_bytes = 16777216
 tts_noise_scale = 0.62
 tts_noise_scale_w = 0.78
-tts_length_scale = 1.02
-tts_num_threads = 2
+tts_length_scale = 1.08
+tts_num_threads = 1
 reranker_enabled = true
 reranker_top_k = 15
 reranker_blend_alpha = 0.65

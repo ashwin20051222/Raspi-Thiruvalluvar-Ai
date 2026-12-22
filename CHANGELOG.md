@@ -4,6 +4,24 @@ All notable changes to **Raspi Thiruvalluvar** (`raspi-thiruvalluvar`) are docum
 
 ---
 
+## [5.2.0] — 2026-12-22
+
+**Android APK launch-crash fix, reliable VAD/audio detection, STT accuracy recovery & natural TTS tail/pacing release** keeping `gpio_button_pin = 26`, the `v4` `Qwen3.5-2B-Q4_K_M.gguf` model, and all 4 desktop/Pi LCD layouts (`1280×720`, `1024×600`, `800×480`, `480×320`) intact.
+
+- **Android APK Launch Crash Fix & Reproducible Builder (`android/AndroidManifest.xml`, `crates/kural-app/src/lib.rs`, `crates/kural-audio/src/practice_sfx.rs`, `packaging/android/build_apk.sh`)**:
+  - Restored `android.permission.INTERNET` strictly for `dioxus-desktop 0.7.10`'s loopback-only `127.0.0.1:0` WebSocket IPC listener (stripping it removed `AID_INET` and caused guaranteed `SIGABRT` on launch) and locked `res/xml/network_security_config.xml` to deny external cleartext traffic (`127.0.0.1`/`localhost` only).
+  - Enforced `minSdk = 26` (required by `libaaudio.so`), `targetSdk = 35`, `versionCode = 2`, `versionName = "5.2.0"`, and `"Raspi Thiruvalluvar"` app label in the generated Gradle project via `packaging/android/build_apk.sh`, and stripped unused `libc++_shared.so` (~9.2 MB).
+  - Hardened Android storage/asset extraction with secondary-user fallbacks, write-probing, atomic `.kural_assets_version` sentinel updates, zero-panic diagnostic error card (no `exit(1)`), mobile dark `#0B1412` launch config, single `<meta viewport>`, optional `devtools` gating, and wrapped portrait dock clearance for `#voice-hud` / `#toast-banner`.
+- **VAD, Noise Handling & Practice Capture Recovery (`dsp.rs`, `vad.rs`, `actor.rs`, `kural-ai/src/vad.rs`, `controller.rs`)**:
+  - Widened `VadBandpassFilter` (`300–3400 Hz -> 100–4800 Hz`), lowered `ZCR_MIN_SPEECH` (`0.02 -> 0.008`), stopped mid-speech `noise_floor` creep (`!in_speech`, `SUSTAINED_ELEVATED_MIN_FRAMES = 160`, `q10` + stationarity guard), softened onset confirmation (`3-of-4 -> 2-of-3`), and increased `PRE_ROLL_SAMPLES_16K` (`4000 -> 5600` / `350 ms`).
+  - Restored `TRAILING_SILENCE_MS` (`850 -> 1400 ms`) with dedicated **`2000 ms`** Practice recitation trailing silence, `STREAM_PREBUFFER_MS` (`140 -> 220 ms`), `OUTPUT_TAIL_SILENCE_MS` (`80 -> 160 ms`), `OUTPUT_FADE_MS` (`18 -> 8 ms`), Silero `min_silence_duration` (`0.14 -> 0.30 s`) / `min_speech_duration` (`0.064 -> 0.036 s`), and script-pure retry feedback when Practice hears no speech.
+- **STT Conditioning, Calm Natural TTS & Config Schema Migration (`stt.rs`, `tts.rs`, `governance.rs`, `config.rs`, `config*.toml`, `scripts/build_pi_release.sh`)**:
+  - Softened STFT subtraction (`alpha=0.30`, `floor=0.50`, skip above `12 dB` SNR — lowering `en_conv` `+15 dB` WER from `28.6% -> 7.1%`), added gentle `80 Hz` HPF, capped AGC gain at `+10 dB` (`3.16×`), added 2-frame spike rejection in trimming, and restored `300/400 ms` offline STT padding.
+  - Fixed `trim_and_taper_vits_chunk` (`silence_thresh = max(0.0025, peak_rms * 0.012)`, `80 ms` release guard, `20 ms` fade-out strictly after `last_active`, `150 ms` final zero pad) so trailing consonants are preserved cleanly without cliffs or drone.
+  - Restored calm natural delivery (`VITS_LENGTH_SCALE_TAMIL = 1.08`, `VITS_LENGTH_SCALE_ENGLISH = 1.03`, `COUPLET_PAUSE_MS = 250`, `SENTENCE_PAUSE_MS = 450`), balanced 4-core Pi thread caps `(3, 1)` with `onnx_intra_threads = 2`, and added `config_schema_version = "5.2.0"` migration preserving `gpio_button_pin = 26`.
+
+---
+
 ## [5.1.0] — 2026-12-21
 
 **Low-latency voice, noisy-room frontend, human-grade 4+3 TTS cadence & Android phone-UI readiness release** keeping `gpio_button_pin = 26`, the `v4` `Qwen3.5-2B-Q4_K_M.gguf` model, and all 4 desktop/Pi LCD layouts (`1280×720`, `1024×600`, `800×480`, `480×320`) intact.

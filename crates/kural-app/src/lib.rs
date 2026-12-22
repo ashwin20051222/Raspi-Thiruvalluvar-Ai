@@ -25,7 +25,9 @@ use dioxus::desktop::{
     Config, DesktopContext, LogicalSize, WindowBuilder, use_asset_handler, use_window,
 };
 #[cfg(all(feature = "mobile", not(feature = "desktop")))]
-use dioxus::mobile::use_asset_handler;
+use dioxus::mobile::{
+    Config as MobileConfig, WindowBuilder as MobileWindowBuilder, use_asset_handler,
+};
 use dioxus::prelude::*;
 use kural_backend::BackendHandle;
 use kural_core::{
@@ -314,6 +316,219 @@ fn build_desktop_config(mode: &str, backend: BackendHandle) -> Config {
         })
 }
 
+#[cfg(any(all(feature = "mobile", not(feature = "desktop")), test))]
+fn build_mobile_index_html() -> String {
+    format!(
+        r#"<!DOCTYPE html>
+<html>
+    <head>
+        <meta charset="utf-8">
+        <title>{APP_NAME}</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+        <style>html,body{{width:100%;height:100dvh;margin:0;overflow-x:hidden;background:#0B1412;color:#E9DFCA;}}</style>
+    </head>
+    <body>
+        <div id="main"></div>
+        <!-- MODULE LOADER -->
+    </body>
+</html>"#
+    )
+}
+
+#[cfg(all(feature = "mobile", not(feature = "desktop")))]
+fn build_mobile_config() -> MobileConfig {
+    let wb = MobileWindowBuilder::new().with_title(APP_NAME);
+    MobileConfig::new()
+        .with_window(wb)
+        .with_custom_index(build_mobile_index_html())
+        .with_disable_context_menu(true)
+        .with_disable_drag_drop_handler(true)
+        .with_navigation_handler(|uri| {
+            let lower = uri.to_ascii_lowercase();
+            lower.starts_with("dioxus://")
+                || lower.starts_with("kural://")
+                || lower.split_once("://").is_some_and(|(scheme, rest)| {
+                    (scheme == "http" || scheme == "https") && rest.starts_with("dioxus.")
+                })
+        })
+        .with_background_color((11, 20, 18, 255))
+}
+
+#[cfg(all(target_os = "android", feature = "mobile", not(feature = "desktop")))]
+#[derive(Clone)]
+struct MobileBootError(String);
+
+#[cfg(all(target_os = "android", feature = "mobile", not(feature = "desktop")))]
+fn mobile_error_app() -> Element {
+    let err = use_context::<MobileBootError>();
+    rsx! { DiagnosticErrorCard { message: err.0 } }
+}
+
+#[cfg(all(target_os = "android", feature = "mobile", not(feature = "desktop")))]
+#[component]
+fn DiagnosticErrorCard(message: String) -> Element {
+    rsx! {
+        div {
+            id: "startup-error-screen",
+            style: "min-height:100dvh; box-sizing:border-box; padding:calc(24px + env(safe-area-inset-top)) 18px calc(24px + env(safe-area-inset-bottom)); display:flex; align-items:center; justify-content:center; background:#0B1412; color:#E9DFCA; font-family:sans-serif;",
+            div {
+                style: "width:100%; max-width:460px; border:1px solid #C89B3C; border-radius:16px; background:#12201D; padding:22px 20px; box-sizing:border-box; box-shadow:0 12px 32px rgba(0,0,0,0.45);",
+                h1 {
+                    style: "margin:0 0 6px; font-size:20px; font-weight:800; color:#F2C96B;",
+                    "{APP_NAME}"
+                }
+                p {
+                    style: "margin:0 0 14px; font-size:14px; color:#B7C4BF; line-height:1.45;",
+                    "Offline storage could not be initialized on this device. Please ensure free storage is available and reopen the app."
+                }
+                p {
+                    style: "margin:0 0 12px; font-size:14px; color:#B7C4BF; line-height:1.5;",
+                    "இந்த சாதனத்தில் ஆஃப்லைன் சேமிப்பகத்தைத் தொடங்க முடியவில்லை. போதுமான சேமிப்பிடம் உள்ளதா என்பதைச் சரிபார்த்து செயலியை மீண்டும் திறக்கவும்."
+                }
+                pre {
+                    style: "margin:0; padding:12px; border-radius:10px; background:#09110F; border:1px solid rgba(200,155,60,0.35); color:#F49B8E; font-family:monospace; font-size:12px; line-height:1.45; white-space:pre-wrap; word-break:break-word;",
+                    "{message}"
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+const ANDROID_ASSET_VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(any(target_os = "android", test))]
+const ANDROID_ASSET_SENTINEL_NAME: &str = ".kural_assets_version";
+
+#[cfg(any(target_os = "android", test))]
+fn asset_sentinel_matches(base_dir: &std::path::Path, expected_version: &str) -> bool {
+    let sentinel_path = base_dir.join(ANDROID_ASSET_SENTINEL_NAME);
+    std::fs::read_to_string(sentinel_path)
+        .map(|s| s.trim() == expected_version)
+        .unwrap_or(false)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn write_asset_sentinel(base_dir: &std::path::Path, version: &str) -> Result<(), String> {
+    let sentinel_path = base_dir.join(ANDROID_ASSET_SENTINEL_NAME);
+    let tmp = base_dir.join(format!("{ANDROID_ASSET_SENTINEL_NAME}.tmp"));
+    std::fs::write(&tmp, version).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &sentinel_path)
+        .map_err(|e| format!("rename {}: {e}", sentinel_path.display()))?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "android", test))]
+fn write_if_changed(
+    path: &std::path::Path,
+    bytes: &[u8],
+    version_matches: bool,
+) -> Result<bool, String> {
+    let up_to_date = version_matches
+        && std::fs::metadata(path)
+            .map(|m| m.is_file() && m.len() == bytes.len() as u64)
+            .unwrap_or(false);
+    if up_to_date {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+    }
+    let tmp_name = path
+        .file_name()
+        .map(|n| format!("{}.tmp", n.to_string_lossy()))
+        .unwrap_or_else(|| "asset.tmp".to_string());
+    let tmp = path.with_file_name(tmp_name);
+    std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    Ok(true)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn android_storage_candidates(
+    kural_data_dir: Option<PathBuf>,
+    home: Option<PathBuf>,
+    xdg_data_home: Option<PathBuf>,
+    tmpdir: Option<PathBuf>,
+    scanned_user_dirs: Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(8);
+    if let Some(dir) = kural_data_dir.filter(|p| !p.as_os_str().is_empty()) {
+        candidates.push(dir);
+    }
+    candidates.push(PathBuf::from("/data/user/0/com.raspi.thiruvalluvar/files"));
+    candidates.push(PathBuf::from("/data/data/com.raspi.thiruvalluvar/files"));
+    for dir in scanned_user_dirs {
+        candidates.push(dir);
+    }
+    if let Some(h) = home.filter(|p| !p.as_os_str().is_empty() && p != std::path::Path::new("/")) {
+        candidates.push(h);
+    }
+    if let Some(xdg) = xdg_data_home.filter(|p| !p.as_os_str().is_empty()) {
+        candidates.push(xdg.join("raspi-thiruvalluvar"));
+    }
+    if let Some(tmp) = tmpdir.filter(|p| !p.as_os_str().is_empty()) {
+        candidates.push(tmp.join("raspi-thiruvalluvar"));
+    }
+    candidates.push(std::env::temp_dir().join("raspi-thiruvalluvar"));
+    candidates
+}
+
+#[cfg(any(target_os = "android", test))]
+fn dir_is_writable(dir: &std::path::Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(".kural_write_probe");
+    if std::fs::write(&probe, b"ok").is_err() {
+        return false;
+    }
+    let _ = std::fs::remove_file(&probe);
+    true
+}
+
+#[cfg(any(target_os = "android", test))]
+fn render_android_config_toml(
+    db_path: &std::path::Path,
+    user_db_path: &std::path::Path,
+    models_dir: &std::path::Path,
+) -> String {
+    let esc = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/").replace('"', "\\\"");
+    format!(
+        r#"config_schema_version = "{schema_version}"
+
+[paths]
+kural_db = "{kural_db}"
+user_state_db = "{user_db}"
+models_dir = "{models}"
+
+[audio]
+gpio_button_enabled = false
+gpio_button_pin = 26
+
+[ai]
+llm_auto_spawn = false
+reranker_enabled = false
+
+[ui]
+viewport_mode = "desktop"
+toast_duration_ms = 4500
+
+[telemetry]
+trace_enabled = false
+
+[governance]
+verify_manifest_on_startup = false
+strict_manifest = false
+sentence_governance_enabled = true
+"#,
+        schema_version = kural_core::CONFIG_SCHEMA_VERSION,
+        kural_db = esc(db_path),
+        user_db = esc(user_db_path),
+        models = esc(models_dir),
+    )
+}
+
 #[cfg(target_os = "android")]
 fn load_android_config() -> Result<AppConfig, String> {
     const KURAL_DB_BYTES: &[u8] = include_bytes!("../../../data/thirukkural.db");
@@ -380,88 +595,59 @@ fn load_android_config() -> Result<AppConfig, String> {
         ),
     ];
 
-    fn write_if_changed(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-        let up_to_date = std::fs::metadata(path)
-            .map(|m| m.is_file() && m.len() == bytes.len() as u64)
-            .unwrap_or(false);
-        if up_to_date {
-            return Ok(());
+    let mut scanned_user_dirs = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/data/user") {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("com.raspi.thiruvalluvar/files");
+            if candidate.is_dir() {
+                scanned_user_dirs.push(candidate);
+            }
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
-        Ok(())
     }
 
-    let candidates = [
+    let candidates = android_storage_candidates(
         std::env::var_os("KURAL_DATA_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from),
-        Some(PathBuf::from("/data/user/0/com.raspi.thiruvalluvar/files")),
-        Some(PathBuf::from("/data/data/com.raspi.thiruvalluvar/files")),
         std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from),
-        Some(std::env::temp_dir().join("raspi-thiruvalluvar")),
-    ];
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        std::env::var_os("TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        scanned_user_dirs,
+    );
     let base = candidates
         .into_iter()
-        .flatten()
-        .find(|dir| std::fs::create_dir_all(dir).is_ok())
+        .find(|dir| dir_is_writable(dir))
         .ok_or_else(|| "no writable Android app storage directory found".to_string())?;
 
+    let version_matches = asset_sentinel_matches(&base, ANDROID_ASSET_VERSION);
+
     let db_path = base.join("data").join("thirukkural.db");
-    write_if_changed(&db_path, KURAL_DB_BYTES)?;
+    write_if_changed(&db_path, KURAL_DB_BYTES, version_matches)?;
 
     let practice_dir = base.join("assets").join("practice");
     for (rel, bytes) in PRACTICE_FILES {
-        write_if_changed(&practice_dir.join(rel), bytes)?;
+        write_if_changed(&practice_dir.join(rel), bytes, version_matches)?;
+    }
+    if !version_matches {
+        write_asset_sentinel(&base, ANDROID_ASSET_VERSION)?;
     }
 
     let user_db_path = base.join("data").join("user_state.db");
     let models_dir = base.join("models");
     let _ = std::fs::create_dir_all(&models_dir);
 
-    let esc = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/").replace('"', "\\\"");
     let cfg_path = base.join("config.toml");
-    let cfg_toml = format!(
-        r#"config_schema_version = "5.1.0"
-
-[paths]
-kural_db = "{kural_db}"
-user_state_db = "{user_db}"
-models_dir = "{models}"
-
-[audio]
-gpio_button_enabled = false
-gpio_button_pin = 26
-
-[ai]
-llm_auto_spawn = false
-reranker_enabled = false
-
-[ui]
-viewport_mode = "desktop"
-toast_duration_ms = 4500
-
-[telemetry]
-trace_enabled = false
-
-[governance]
-verify_manifest_on_startup = false
-strict_manifest = false
-sentence_governance_enabled = true
-"#,
-        kural_db = esc(&db_path),
-        user_db = esc(&user_db_path),
-        models = esc(&models_dir),
-    );
-    std::fs::write(&cfg_path, cfg_toml)
-        .map_err(|e| format!("write {}: {e}", cfg_path.display()))?;
+    let cfg_toml = render_android_config_toml(&db_path, &user_db_path, &models_dir);
+    let tmp_cfg = base.join("config.toml.tmp");
+    std::fs::write(&tmp_cfg, cfg_toml).map_err(|e| format!("write {}: {e}", tmp_cfg.display()))?;
+    std::fs::rename(&tmp_cfg, &cfg_path)
+        .map_err(|e| format!("rename {}: {e}", cfg_path.display()))?;
     AppConfig::load(Some(&cfg_path)).map_err(|e| e.to_string())
 }
 
@@ -504,72 +690,114 @@ pub fn run_app() {
     }
 
     #[cfg(target_os = "android")]
-    let config = match load_android_config() {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("Failed to initialize Android offline storage: {err}");
-            std::process::exit(1);
+    {
+        dioxus::logger::tracing::info!("Initializing {APP_NAME} on Android");
+        let init_result = load_android_config().and_then(|config| {
+            let viewport_mode = effective_viewport_mode(&config.ui.viewport_mode, &cli);
+            let toast_duration_ms = config.ui.toast_duration_ms;
+            let backend = BackendHandle::start(config)
+                .map_err(|err| format!("Failed to start offline {APP_NAME} backend: {err}"))?;
+            Ok((backend, viewport_mode, toast_duration_ms))
+        });
+
+        #[cfg(all(feature = "mobile", not(feature = "desktop")))]
+        {
+            let mobile_cfg = build_mobile_config();
+            match init_result {
+                Ok((backend, viewport_mode, toast_duration_ms)) => {
+                    let boot = BootContext {
+                        backend,
+                        toast_duration_ms,
+                        audit_viewport: AuditViewport::from_mode(viewport_mode),
+                        verify_layout: cli.verify_layout,
+                        e2e_port: cli.e2e_port,
+                        auto_adapt_screen: false,
+                    };
+                    dioxus::LaunchBuilder::mobile()
+                        .with_cfg(mobile_cfg)
+                        .with_context(boot)
+                        .launch(app);
+                }
+                Err(err) => {
+                    dioxus::logger::tracing::error!("Android offline initialization failed: {err}");
+                    eprintln!("Android offline initialization failed: {err}");
+                    dioxus::LaunchBuilder::mobile()
+                        .with_cfg(mobile_cfg)
+                        .with_context(MobileBootError(err))
+                        .launch(mobile_error_app);
+                }
+            }
+            return;
         }
-    };
+        #[cfg(not(all(feature = "mobile", not(feature = "desktop"))))]
+        {
+            let _ = init_result;
+        }
+    }
+
     #[cfg(not(target_os = "android"))]
-    let config = match AppConfig::load(cli.config.as_deref()) {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("Failed to load configuration: {err}");
-            std::process::exit(1);
-        }
-    };
-
-    let viewport_mode = effective_viewport_mode(&config.ui.viewport_mode, &cli);
-    let toast_duration_ms = config.ui.toast_duration_ms;
-
-    let backend = match BackendHandle::start(config) {
-        Ok(b) => b,
-        Err(err) => {
-            eprintln!("Failed to start offline {APP_NAME} backend: {err}");
-            std::process::exit(1);
-        }
-    };
-
-    #[cfg(feature = "desktop")]
     {
-        let auto_adapt_screen = should_auto_adapt_screen(viewport_mode, &cli);
-        let desktop_cfg = build_desktop_config(viewport_mode, backend.clone());
-        let boot = BootContext {
-            backend,
-            toast_duration_ms,
-            audit_viewport: AuditViewport::from_mode(viewport_mode),
-            verify_layout: cli.verify_layout,
-            e2e_port: cli.e2e_port,
-            auto_adapt_screen,
+        let config = match AppConfig::load(cli.config.as_deref()) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("Failed to load configuration: {err}");
+                std::process::exit(1);
+            }
         };
 
-        dioxus::LaunchBuilder::desktop()
-            .with_context(boot)
-            .with_cfg(desktop_cfg)
-            .launch(app);
-    }
+        let viewport_mode = effective_viewport_mode(&config.ui.viewport_mode, &cli);
+        let toast_duration_ms = config.ui.toast_duration_ms;
 
-    #[cfg(all(feature = "mobile", not(feature = "desktop")))]
-    {
-        let boot = BootContext {
-            backend,
-            toast_duration_ms,
-            audit_viewport: AuditViewport::from_mode(viewport_mode),
-            verify_layout: cli.verify_layout,
-            e2e_port: cli.e2e_port,
-            auto_adapt_screen: false,
+        let backend = match BackendHandle::start(config) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("Failed to start offline {APP_NAME} backend: {err}");
+                std::process::exit(1);
+            }
         };
 
-        dioxus::LaunchBuilder::mobile()
-            .with_context(boot)
-            .launch(app);
-    }
+        #[cfg(feature = "desktop")]
+        {
+            let auto_adapt_screen = should_auto_adapt_screen(viewport_mode, &cli);
+            let desktop_cfg = build_desktop_config(viewport_mode, backend.clone());
+            let boot = BootContext {
+                backend,
+                toast_duration_ms,
+                audit_viewport: AuditViewport::from_mode(viewport_mode),
+                verify_layout: cli.verify_layout,
+                e2e_port: cli.e2e_port,
+                auto_adapt_screen,
+            };
 
-    #[cfg(not(any(feature = "desktop", feature = "mobile")))]
-    {
-        let _ = (backend, toast_duration_ms, viewport_mode, cli);
-        compile_error!("Enable either the 'desktop' or 'mobile' feature on kural-app");
+            dioxus::LaunchBuilder::desktop()
+                .with_context(boot)
+                .with_cfg(desktop_cfg)
+                .launch(app);
+        }
+
+        #[cfg(all(feature = "mobile", not(feature = "desktop")))]
+        {
+            let mobile_cfg = build_mobile_config();
+            let boot = BootContext {
+                backend,
+                toast_duration_ms,
+                audit_viewport: AuditViewport::from_mode(viewport_mode),
+                verify_layout: cli.verify_layout,
+                e2e_port: cli.e2e_port,
+                auto_adapt_screen: false,
+            };
+
+            dioxus::LaunchBuilder::mobile()
+                .with_cfg(mobile_cfg)
+                .with_context(boot)
+                .launch(app);
+        }
+
+        #[cfg(not(any(feature = "desktop", feature = "mobile")))]
+        {
+            let _ = (backend, toast_duration_ms, viewport_mode, cli);
+            compile_error!("Enable either the 'desktop' or 'mobile' feature on kural-app");
+        }
     }
 }
 
@@ -632,12 +860,6 @@ fn app() -> Element {
     });
 
     rsx! {
-        if cfg!(all(feature = "mobile", not(feature = "desktop"))) {
-            document::Meta {
-                name: "viewport",
-                content: "width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover",
-            }
-        }
         document::Link { rel: "stylesheet", href: "/kural/fonts.css" }
         document::Link { rel: "stylesheet", href: "/kural/app.css" }
         match snap.screen {
@@ -2221,5 +2443,99 @@ mod tests {
             backend.shutdown();
             let _ = fs::remove_dir_all(&tmp_dir);
         }
+    }
+
+    #[test]
+    fn android_write_if_changed_respects_version_sentinel() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kural_android_sentinel_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let file = dir.join("data/sample.db");
+
+        // Missing sentinel -> initial write always occurs.
+        assert!(!asset_sentinel_matches(&dir, ANDROID_ASSET_VERSION));
+        assert!(write_if_changed(&file, b"aaaa", false).expect("first write"));
+        assert_eq!(std::fs::read(&file).expect("read"), b"aaaa");
+
+        // Write matching sentinel -> same-length asset is skipped.
+        write_asset_sentinel(&dir, ANDROID_ASSET_VERSION).expect("write sentinel");
+        assert!(asset_sentinel_matches(&dir, ANDROID_ASSET_VERSION));
+        assert!(!write_if_changed(&file, b"bbbb", true).expect("skip same len"));
+        assert_eq!(std::fs::read(&file).expect("read"), b"aaaa");
+
+        // Matching sentinel + different byte length -> refreshed atomically.
+        assert!(write_if_changed(&file, b"cccccc", true).expect("rewrite diff len"));
+        assert_eq!(std::fs::read(&file).expect("read"), b"cccccc");
+
+        // Stale sentinel (upgrade) + identical byte length -> MUST refresh!
+        write_asset_sentinel(&dir, "0.0.1-old").expect("stale sentinel");
+        let version_matches = asset_sentinel_matches(&dir, ANDROID_ASSET_VERSION);
+        assert!(!version_matches);
+        assert!(write_if_changed(&file, b"dddddd", version_matches).expect("upgrade rewrite"));
+        assert_eq!(std::fs::read(&file).expect("read"), b"dddddd");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_fallback_config_loads_without_env_or_external_binaries() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("kural_android_cfg_{}_{nanos}", std::process::id()));
+        assert!(dir_is_writable(&dir));
+
+        let cands =
+            android_storage_candidates(None, Some(PathBuf::from("/")), None, None, Vec::new());
+        assert!(
+            cands
+                .iter()
+                .any(|p| p == Path::new("/data/user/0/com.raspi.thiruvalluvar/files"))
+        );
+        assert!(!cands.iter().any(|p| p == Path::new("/")));
+        assert!(cands.iter().any(|p| p.ends_with("raspi-thiruvalluvar")));
+
+        let db_path = dir.join("data/thirukkural.db");
+        let user_db_path = dir.join("data/user_state.db");
+        let models_dir = dir.join("models");
+        std::fs::create_dir_all(dir.join("data")).expect("mkdir data");
+        std::fs::write(&db_path, b"placeholder").expect("write db");
+
+        let cfg_toml = render_android_config_toml(&db_path, &user_db_path, &models_dir);
+        assert!(cfg_toml.contains(&format!(
+            "config_schema_version = \"{}\"",
+            kural_core::CONFIG_SCHEMA_VERSION
+        )));
+        assert!(cfg_toml.contains("llm_auto_spawn = false"));
+        assert!(cfg_toml.contains("gpio_button_enabled = false"));
+        assert!(cfg_toml.contains("reranker_enabled = false"));
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(&cfg_path, cfg_toml).expect("write config");
+
+        let cfg = AppConfig::load(Some(&cfg_path)).expect("AppConfig::load should succeed");
+        assert!(!cfg.ai.llm_auto_spawn);
+        assert!(!cfg.ai.reranker_enabled);
+        assert!(!cfg.audio.gpio_button_enabled);
+        assert!(!cfg.governance.verify_manifest_on_startup);
+        assert_eq!(cfg.paths.kural_db, db_path);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mobile_index_html_has_single_viewport_meta_and_dark_theme() {
+        let html = build_mobile_index_html();
+        assert_eq!(html.matches("<meta name=\"viewport\"").count(), 1);
+        assert!(html.contains("viewport-fit=cover"));
+        assert!(html.contains("#0B1412"));
+        assert!(html.contains(APP_NAME));
     }
 }

@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// Pause injected between Thirukkural Adi 1 and Adi 2 (matches `tts.rs`).
-pub const COUPLET_PAUSE_MS: u32 = 290;
+pub const COUPLET_PAUSE_MS: u32 = 250;
 /// Pause injected between newline-separated lines (matches `tts.rs`).
 pub const LINE_PAUSE_MS: u32 = 220;
 /// Pause injected at clause boundaries (matches `tts.rs`).
@@ -20,8 +20,8 @@ pub const SENTENCE_PAUSE_MS: u32 = 450;
 
 pub const VITS_NOISE_SCALE: f32 = 0.62;
 pub const VITS_NOISE_W: f32 = 0.78;
-pub const VITS_LENGTH_SCALE_TAMIL: f32 = 1.02;
-pub const VITS_LENGTH_SCALE_ENGLISH: f32 = 1.00;
+pub const VITS_LENGTH_SCALE_TAMIL: f32 = 1.08;
+pub const VITS_LENGTH_SCALE_ENGLISH: f32 = 1.03;
 
 /// Discovered English STT model file bundle (unused when built without `sherpa`).
 #[derive(Debug, Clone, PartialEq, Eq)]

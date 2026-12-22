@@ -3252,6 +3252,23 @@ impl BackendController {
         origin: VoiceOrigin,
         lang: kural_core::Language,
     ) {
+        self.start_voice_command_with_mode_and_lang_and_silence(
+            capture_mode,
+            owner,
+            origin,
+            lang,
+            None,
+        );
+    }
+
+    fn start_voice_command_with_mode_and_lang_and_silence(
+        &mut self,
+        capture_mode: CaptureMode,
+        owner: VoiceCaptureOwner,
+        origin: VoiceOrigin,
+        lang: kural_core::Language,
+        trailing_silence_ms: Option<u32>,
+    ) {
         self.cancel_active_ai();
         self.cancel_active_tts();
         self.cancel_active_capture();
@@ -3287,7 +3304,9 @@ impl BackendController {
             muted: self.state.prefs.muted,
         };
 
-        let capture_fut = self.audio.start_capture_queued(capture_mode);
+        let capture_fut = self
+            .audio
+            .start_capture_queued_with_trailing_silence(capture_mode, trailing_silence_ms);
         let audio = self.audio.clone();
         let internal_tx = self.internal_tx.clone();
         let cancel = CancellationToken::new();
@@ -3298,7 +3317,23 @@ impl BackendController {
             let mut task_guard =
                 VoiceTaskGuard::new(&internal_tx, session_id, nav_epoch, &task_cancel);
             let captured = match capture_fut.await {
-                Ok(c) => c,
+                Ok(c) => {
+                    let peak = c.samples_16k.iter().fold(0.0_f32, |acc, &s| {
+                        if s.is_finite() { acc.max(s.abs()) } else { acc }
+                    });
+                    let duration_ms = (c.samples_16k.len() as u64 * 1000) / 16_000;
+                    tracing::info!(
+                        rms = format_args!("{:.4}", c.rms_level),
+                        peak = format_args!("{:.4}", peak),
+                        voiced_ms = c.voiced_ms,
+                        duration_ms,
+                        trailing_silence_ms = trailing_silence_ms.unwrap_or(1_400),
+                        ?origin,
+                        ?lang,
+                        "captured utterance metrics"
+                    );
+                    c
+                }
                 Err(AudioError::Cancelled | AudioError::CaptureInProgress) => return,
                 Err(AudioError::Timeout) => {
                     let retry = retry_copy(RetryReason::TooShort);
@@ -5933,15 +5968,18 @@ impl BackendController {
             return;
         }
         self.cancel_practice_audio_only();
-        let stt_lang = match self.state.practice.as_ref() {
-            Some(p) if p.stage == PracticeStage::ListenRecitation => p.recite_lang,
-            _ => self.state.prefs.lang,
+        let (stt_lang, trailing_silence_ms) = match self.state.practice.as_ref() {
+            Some(p) if p.stage == PracticeStage::ListenRecitation => {
+                (p.recite_lang, Some(2_000_u32))
+            }
+            _ => (self.state.prefs.lang, Some(1_400_u32)),
         };
-        self.start_voice_command_with_mode_and_lang(
+        self.start_voice_command_with_mode_and_lang_and_silence(
             capture_mode,
             owner,
             VoiceOrigin::Practice,
             stt_lang,
+            trailing_silence_ms,
         );
     }
 
@@ -6052,6 +6090,14 @@ impl BackendController {
         };
 
         if trimmed.is_empty() {
+            let audio = self.audio.clone();
+            tokio::spawn(async move {
+                let _ = audio.play_earcon(EarconKind::RetryTone).await;
+            });
+            self.emit_event(UiTransientEvent::InfoToast {
+                message_ta: "குரல் கேட்கவில்லை — மீண்டும் முயற்சிக்கவும்".to_string(),
+                message_en: "No speech heard — please try again".to_string(),
+            });
             return;
         }
 

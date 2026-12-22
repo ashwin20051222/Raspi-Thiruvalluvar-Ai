@@ -102,10 +102,28 @@ fn default_config_schema_version() -> String {
 /// Auto-tuned `(llm_threads, tts_num_threads)` caps keeping total CPU demand within budget.
 ///
 /// On a 4-core Raspberry Pi 4B (`>= 4` CPUs), sets `llama-server` to `3` threads and `sherpa-onnx`
-/// TTS to `2` threads; on `<= 2` CPUs, falls back to `(2, 1)`.
+/// TTS to `1` thread (4 threads total — avoids oversubscribing 5 threads on 4 cores); on `<= 2`
+/// CPUs, falls back to `(2, 1)`.
 #[must_use]
 pub const fn auto_tuned_thread_caps(logical_cpus: usize) -> (u16, i32) {
-    if logical_cpus <= 2 { (2, 1) } else { (3, 2) }
+    if logical_cpus <= 2 { (2, 1) } else { (3, 1) }
+}
+
+fn parse_schema_version_tuple(version: &str) -> (u32, u32, u32) {
+    let mut parts = version.trim().split('.');
+    let major = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let patch = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    (major, minor, patch)
 }
 
 /// Top-level offline application configuration loaded from `config.toml`.
@@ -227,6 +245,9 @@ impl AppConfig {
             (Self::default(), fallback_base, None)
         };
 
+        if loaded_path.is_some() {
+            cfg.migrate_schema_if_needed();
+        }
         cfg.resolve_paths(&base_dir);
         #[cfg(target_os = "android")]
         cfg.apply_android_storage_override(env);
@@ -236,6 +257,49 @@ impl AppConfig {
         }
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Upgrade known regressed defaults from stale `config_schema_version` (`< 5.2.0`) in memory
+    /// while preserving `gpio_button_pin`, ALSA device overrides, and any custom user tuning.
+    pub fn migrate_schema_if_needed(&mut self) -> Vec<String> {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let old_version = self.config_schema_version.clone();
+        let migrated = self.migrate_schema_for_cpus(cpus);
+        if !migrated.is_empty() || parse_schema_version_tuple(&old_version) < (5, 2, 0) {
+            let summary = if migrated.is_empty() {
+                "schema version bumped only; no regressed defaults matched".to_string()
+            } else {
+                migrated.join(", ")
+            };
+            eprintln!(
+                "[config][warn] Migrated stale config_schema_version '{}' -> '{}' ({summary}); gpio_button_pin={} and custom overrides preserved",
+                old_version, self.config_schema_version, self.audio.gpio_button_pin
+            );
+        }
+        migrated
+    }
+
+    fn migrate_schema_for_cpus(&mut self, logical_cpus: usize) -> Vec<String> {
+        if parse_schema_version_tuple(&self.config_schema_version) >= (5, 2, 0) {
+            return Vec::new();
+        }
+        let mut migrated = Vec::new();
+        if (self.audio.vad_threshold - 0.52).abs() < 1e-4 {
+            self.audio.vad_threshold = 0.40;
+            migrated.push("audio.vad_threshold: 0.52 -> 0.40".to_string());
+        }
+        if (self.ai.tts_length_scale - 1.02).abs() < 1e-4 {
+            self.ai.tts_length_scale = 1.08;
+            migrated.push("ai.tts_length_scale: 1.02 -> 1.08".to_string());
+        }
+        if logical_cpus <= 4 && self.ai.tts_num_threads == 2 {
+            self.ai.tts_num_threads = 1;
+            migrated.push("ai.tts_num_threads: 2 -> 1".to_string());
+        }
+        self.config_schema_version = crate::CONFIG_SCHEMA_VERSION.to_string();
+        migrated
     }
 
     #[cfg(any(target_os = "android", test))]
@@ -710,7 +774,7 @@ impl Default for AudioConfig {
             listening_timeout_ms: 7000,
             max_command_duration_ms: 9000,
             age_sample_duration_ms: 3200,
-            vad_threshold: 0.52,
+            vad_threshold: 0.40,
             aec_enabled: false,
             mic_to_listen_guard_ms: 400,
             voice_loop_max_silence_timeouts: 2,
@@ -792,7 +856,7 @@ impl Default for AiConfig {
             .unwrap_or(4);
         let (llm_threads, tts_num_threads) = auto_tuned_thread_caps(cpus);
         Self {
-            onnx_intra_threads: 3,
+            onnx_intra_threads: 2,
             onnx_allow_spinning: false,
             min_vec_candidate_cosine: 0.25,
             oos_min_vector_cosine: 0.36,
@@ -821,7 +885,7 @@ impl Default for AiConfig {
             llm_first_token_timeout_ms: 30_000,
             tts_noise_scale: 0.62,
             tts_noise_scale_w: 0.78,
-            tts_length_scale: 1.02,
+            tts_length_scale: 1.08,
             tts_num_threads,
         }
     }
@@ -1225,24 +1289,24 @@ mod tests {
         let defaults = AiConfig::default();
         assert!((defaults.tts_noise_scale - 0.62).abs() < 1e-6);
         assert!((defaults.tts_noise_scale_w - 0.78).abs() < 1e-6);
-        assert!((defaults.tts_length_scale - 1.02).abs() < 1e-6);
-        assert_eq!(defaults.onnx_intra_threads, 3);
+        assert!((defaults.tts_length_scale - 1.08).abs() < 1e-6);
+        assert_eq!(defaults.onnx_intra_threads, 2);
         let cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
         assert_eq!(defaults.tts_num_threads, auto_tuned_thread_caps(cpus).1);
-        assert!((AudioConfig::default().vad_threshold - 0.52).abs() < 1e-6);
+        assert!((AudioConfig::default().vad_threshold - 0.40).abs() < 1e-6);
 
         let legacy: AppConfig =
             toml::from_str("[ai]\nonnx_intra_threads = 1\n").expect("legacy ai config");
         assert!((legacy.ai.tts_noise_scale - 0.62).abs() < 1e-6);
         assert!((legacy.ai.tts_noise_scale_w - 0.78).abs() < 1e-6);
-        assert!((legacy.ai.tts_length_scale - 1.02).abs() < 1e-6);
+        assert!((legacy.ai.tts_length_scale - 1.08).abs() < 1e-6);
         assert_eq!(legacy.ai.tts_num_threads, auto_tuned_thread_caps(cpus).1);
         assert_eq!(legacy.config_schema_version, crate::CONFIG_SCHEMA_VERSION);
         assert_eq!(auto_tuned_thread_caps(2), (2, 1));
-        assert_eq!(auto_tuned_thread_caps(4), (3, 2));
-        assert_eq!(auto_tuned_thread_caps(8), (3, 2));
+        assert_eq!(auto_tuned_thread_caps(4), (3, 1));
+        assert_eq!(auto_tuned_thread_caps(8), (3, 1));
         assert!(legacy.validate().is_ok());
 
         // Verify Android storage override avoids read-only /usr/share and ./ fallbacks.
@@ -1310,5 +1374,84 @@ mod tests {
                 Err(CoreError::ConfigValidation(_))
             ));
         }
+    }
+
+    #[test]
+    fn schema_migration_updates_regressed_510_defaults_and_preserves_custom_values() {
+        // Stale 5.1.0 config with regressed defaults on a 4-core Pi migrates cleanly.
+        let mut stale_pi: AppConfig = toml::from_str(
+            r#"config_schema_version = "5.1.0"
+[audio]
+input_device = "plughw:1,0"
+output_device = "plughw:0,0"
+vad_threshold = 0.52
+gpio_button_pin = 26
+[ai]
+tts_length_scale = 1.02
+tts_num_threads = 2
+"#,
+        )
+        .expect("parse stale 5.1.0");
+        let changed = stale_pi.migrate_schema_for_cpus(4);
+        assert_eq!(stale_pi.config_schema_version, "5.2.0");
+        assert!((stale_pi.audio.vad_threshold - 0.40).abs() < 1e-6);
+        assert!((stale_pi.ai.tts_length_scale - 1.08).abs() < 1e-6);
+        assert_eq!(stale_pi.ai.tts_num_threads, 1);
+        assert_eq!(stale_pi.audio.gpio_button_pin, 26);
+        assert_eq!(stale_pi.audio.input_device, "plughw:1,0");
+        assert_eq!(stale_pi.audio.output_device, "plughw:0,0");
+        assert_eq!(changed.len(), 3);
+        assert!(stale_pi.validate().is_ok());
+
+        // Custom user values on a stale 5.0.0 config must NOT be overwritten.
+        let mut custom: AppConfig = toml::from_str(
+            r#"config_schema_version = "5.0.0"
+[audio]
+vad_threshold = 0.35
+gpio_button_pin = 26
+[ai]
+tts_length_scale = 1.15
+tts_num_threads = 3
+"#,
+        )
+        .expect("parse custom 5.0.0");
+        let custom_changed = custom.migrate_schema_for_cpus(4);
+        assert_eq!(custom.config_schema_version, "5.2.0");
+        assert!(custom_changed.is_empty());
+        assert!((custom.audio.vad_threshold - 0.35).abs() < 1e-6);
+        assert!((custom.ai.tts_length_scale - 1.15).abs() < 1e-6);
+        assert_eq!(custom.ai.tts_num_threads, 3);
+        assert_eq!(custom.audio.gpio_button_pin, 26);
+
+        // On >4 cores, tts_num_threads = 2 is left untouched.
+        let mut desktop: AppConfig = toml::from_str(
+            r#"config_schema_version = "5.1.0"
+[audio]
+vad_threshold = 0.52
+[ai]
+tts_length_scale = 1.02
+tts_num_threads = 2
+"#,
+        )
+        .expect("parse desktop 5.1.0");
+        let desktop_changed = desktop.migrate_schema_for_cpus(8);
+        assert_eq!(desktop.ai.tts_num_threads, 2);
+        assert!((desktop.audio.vad_threshold - 0.40).abs() < 1e-6);
+        assert!((desktop.ai.tts_length_scale - 1.08).abs() < 1e-6);
+        assert_eq!(desktop_changed.len(), 2);
+
+        // End-to-end AppConfig::load on a temp stale 5.1.0 file triggers migration.
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("stale.toml");
+        fs::write(
+            &path,
+            "config_schema_version = \"5.1.0\"\n[audio]\nvad_threshold = 0.52\ngpio_button_pin = 26\n[ai]\ntts_length_scale = 1.02\n",
+        )
+        .expect("write stale");
+        let loaded = AppConfig::load(Some(&path)).expect("load stale");
+        assert_eq!(loaded.config_schema_version, "5.2.0");
+        assert!((loaded.audio.vad_threshold - 0.40).abs() < 1e-6);
+        assert!((loaded.ai.tts_length_scale - 1.08).abs() < 1e-6);
+        assert_eq!(loaded.audio.gpio_button_pin, 26);
     }
 }

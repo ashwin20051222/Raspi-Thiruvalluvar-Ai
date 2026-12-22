@@ -22,9 +22,10 @@ path = "src/bin/gen_icons.rs"
 default = ["desktop"]
 desktop = ["dioxus/desktop", "kural-backend/speech"]
 mobile = ["dioxus/mobile"]
+devtools = ["dioxus/devtools"]
 
 [dependencies]
-dioxus = { workspace = true, features = ["launch", "devtools", "logger", "lib"] }
+dioxus = { workspace = true, features = ["launch", "logger", "lib"] }
 image.workspace = true
 kural-audio = { path = "../kural-audio", default-features = false }
 kural-backend = { path = "../kural-backend", default-features = false }

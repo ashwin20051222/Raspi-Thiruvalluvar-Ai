@@ -101,12 +101,9 @@ fn practice_assets_candidates(
     }
     #[cfg(target_os = "android")]
     {
-        candidates.push(PathBuf::from(
-            "/data/user/0/com.raspi.thiruvalluvar/files/assets/practice",
-        ));
-        candidates.push(PathBuf::from(
-            "/data/data/com.raspi.thiruvalluvar/files/assets/practice",
-        ));
+        for dir in android_practice_asset_candidates() {
+            candidates.push(dir);
+        }
     }
     candidates.push(PathBuf::from("assets/practice"));
     if let Some(exe) = exe_path
@@ -124,6 +121,66 @@ fn practice_assets_candidates(
         "/usr/share/raspi-thiruvalluvar/assets/practice",
     ));
     candidates
+}
+
+#[cfg(any(target_os = "android", test))]
+fn android_practice_asset_candidates_from(
+    home: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+    tmpdir: Option<&Path>,
+    scanned_user_dirs: Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(8);
+    out.push(PathBuf::from(
+        "/data/user/0/com.raspi.thiruvalluvar/files/assets/practice",
+    ));
+    out.push(PathBuf::from(
+        "/data/data/com.raspi.thiruvalluvar/files/assets/practice",
+    ));
+    for dir in scanned_user_dirs {
+        out.push(dir.join("assets/practice"));
+    }
+    if let Some(h) = home
+        && h != Path::new("/")
+    {
+        out.push(h.join("assets/practice"));
+    }
+    if let Some(xdg) = xdg_data_home {
+        out.push(xdg.join("raspi-thiruvalluvar/assets/practice"));
+    }
+    if let Some(tmp) = tmpdir {
+        out.push(tmp.join("raspi-thiruvalluvar/assets/practice"));
+    }
+    out.push(std::env::temp_dir().join("raspi-thiruvalluvar/assets/practice"));
+    out
+}
+
+#[cfg(target_os = "android")]
+fn android_practice_asset_candidates() -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let xdg_data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let tmpdir = std::env::var_os("TMPDIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut scanned = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/data/user") {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("com.raspi.thiruvalluvar/files");
+            if candidate.is_dir() {
+                scanned.push(candidate);
+            }
+        }
+    }
+    android_practice_asset_candidates_from(
+        home.as_deref(),
+        xdg_data_home.as_deref(),
+        tmpdir.as_deref(),
+        scanned,
+    )
 }
 
 fn first_existing_dir(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
@@ -725,6 +782,52 @@ mod tests {
         let first = resolve_practice_assets_dir();
         let second = resolve_practice_assets_dir();
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn android_practice_asset_candidates_include_secondary_user_and_fallbacks() {
+        let cands = android_practice_asset_candidates_from(
+            Some(Path::new("/data/user/10/com.raspi.thiruvalluvar/files")),
+            Some(Path::new("/tmp/xdg")),
+            Some(Path::new("/data/local/tmp")),
+            vec![PathBuf::from("/data/user/11/com.raspi.thiruvalluvar/files")],
+        );
+        assert!(
+            cands
+                .iter()
+                .any(|p| p
+                    == Path::new("/data/user/0/com.raspi.thiruvalluvar/files/assets/practice"))
+        );
+        assert!(
+            cands
+                .iter()
+                .any(|p| p
+                    == Path::new("/data/user/10/com.raspi.thiruvalluvar/files/assets/practice"))
+        );
+        assert!(
+            cands
+                .iter()
+                .any(|p| p
+                    == Path::new("/data/user/11/com.raspi.thiruvalluvar/files/assets/practice"))
+        );
+        assert!(
+            cands
+                .iter()
+                .any(|p| p == Path::new("/tmp/xdg/raspi-thiruvalluvar/assets/practice"))
+        );
+        assert!(
+            cands
+                .iter()
+                .any(|p| p == Path::new("/data/local/tmp/raspi-thiruvalluvar/assets/practice"))
+        );
+        // Root "/" HOME must never be treated as an app storage dir.
+        let root_cands =
+            android_practice_asset_candidates_from(Some(Path::new("/")), None, None, Vec::new());
+        assert!(
+            !root_cands
+                .iter()
+                .any(|p| p == Path::new("/assets/practice"))
+        );
     }
 
     #[test]

@@ -118,6 +118,12 @@ if [[ -n "${PRESERVED_CFG}" ]]; then
     sudo chmod 0644 "${TARGET_DIR}/config.toml"
     rm -f "${PRESERVED_CFG}"
     printf '[install] Preserved existing %s/config.toml (new template saved to config.toml.default).\n' "${TARGET_DIR}"
+    OLD_SCHEMA="$(sed -n 's/^config_schema_version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${TARGET_DIR}/config.toml" | head -n 1 || true)"
+    NEW_SCHEMA="$(sed -n 's/^config_schema_version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${TARGET_DIR}/config.toml.default" | head -n 1 || true)"
+    if [[ -n "${NEW_SCHEMA}" && "${OLD_SCHEMA}" != "${NEW_SCHEMA}" ]]; then
+        printf '[install][warn] Preserved config.toml has stale config_schema_version="%s" (bundle default is "%s").\n' "${OLD_SCHEMA:-missing}" "${NEW_SCHEMA}" >&2
+        printf '[install][warn] Runtime migration updates known regressed defaults (vad_threshold, tts_length_scale, tts_num_threads) while preserving gpio_button_pin=26 & custom overrides; review diff against %s/config.toml.default.\n' "${TARGET_DIR}" >&2
+    fi
 fi
 
 sudo chown -R "${SERVICE_USER}:${SERVICE_USER}" "${TARGET_DIR}"

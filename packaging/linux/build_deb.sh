@@ -91,7 +91,7 @@ log() {
 }
 
 PKG_VERSION="${PKG_VERSION:-$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' "${ROOT_DIR}/Cargo.toml")}"
-PKG_VERSION="${PKG_VERSION:-5.1.0}"
+PKG_VERSION="${PKG_VERSION:-5.2.0}"
 
 if [[ -z "${BIN_DIR}" ]]; then
     if [[ "${DEB_ARCH}" == "${DEFAULT_DEB_ARCH}" ]]; then
@@ -231,7 +231,7 @@ CRYPTO_RE = re.compile(
     r"^\s*([0-9a-fA-F]+):\s+[0-9a-fA-F]+\s+"
     r"(pmull2?\s+[^\n]*\.[12]d\b|(?:aese|aesd|aesmc|aesimc|sha1[chmpu]|sha256h2?|sha256su[01])\b[^\n]*)"
 )
-FUNC_RE = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:")
+FUNC_RE = re.compile(r"^[0-9a-fA-F]+\s+<(.+)>:")
 # Runtime AT_HWCAP-guarded symbols explicitly audited safe on BCM2711 Cortex-A72:
 # - ring v0.17.14: FORCE_DYNAMIC_DETECTION + getauxval(AT_HWCAP) in src/cpu/arm/linux.rs
 # - crc32fast v1.5.6: std::arch::is_aarch64_feature_detected!("aes") (only safe when built with -aes!)
@@ -268,7 +268,7 @@ def scan_binary(path, strict_zero=False):
             if in_crc_update:
                 crc_update_syms[cur_sym] = (crc_update_has_pmull, crc_update_has_guard)
             cur_sym = fm.group(1)
-            if cur_sym.startswith(("kural_", "raspi_", "core::", "std::", "crc32fast::", "ring::")):
+            if "@" not in cur_sym and cur_sym.startswith(("kural_", "raspi_", "core::", "crc32fast::", "ring::")):
                 has_rust_symbols = True
             in_crc_update = (
                 "crc32fast" in cur_sym

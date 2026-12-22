@@ -23,8 +23,8 @@ pub const OUTPUT_SOFT_LIMIT_CEILING: f32 = 0.84;
 /// Target hardware output sample rate (`48,000 Hz`) matching Raspberry Pi USB audio & PipeWire.
 pub const OUTPUT_TARGET_SAMPLE_RATE_HZ: u32 = 48_000;
 
-/// Raised-cosine boundary fade duration (`18 ms`) for output PCM click/pop elimination.
-pub const OUTPUT_FADE_MS: u32 = 18;
+/// Raised-cosine boundary fade duration (`8 ms`) for output PCM click/pop elimination.
+pub const OUTPUT_FADE_MS: u32 = 8;
 
 /// Linear threshold below which the output soft-limiter is unity gain (`<= 0.70` untouched).
 const OUTPUT_SOFT_LIMIT_KNEE: f32 = 0.70;
@@ -134,18 +134,18 @@ const HPF_CUTOFF_HZ: f32 = 80.0;
 const BUTTERWORTH_4TH_Q1: f32 = 0.541_196_1;
 const BUTTERWORTH_4TH_Q2: f32 = 1.306_563;
 
-/// Parallel speech-band bandpass cutoffs (`300 Hz`–`3400 Hz`) used for VAD sidechain gating.
-const VAD_HPF_CUTOFF_HZ: f32 = 300.0;
-const VAD_LPF_CUTOFF_HZ: f32 = 3_400.0;
+/// Parallel speech-band bandpass cutoffs (`100 Hz`–`4800 Hz`) used for VAD sidechain gating.
+/// Preserves adult male F0 (~110 Hz), female F0 (~220 Hz), and Tamil/English fricatives (up to ~4.8 kHz).
+const VAD_HPF_CUTOFF_HZ: f32 = 100.0;
+const VAD_LPF_CUTOFF_HZ: f32 = 4_800.0;
 const BUTTERWORTH_2ND_Q: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
-/// Pre-STT capture conditioning constants (`16 kHz` mono).
-const STT_COND_FRAME_SAMPLES: usize = 320; // 20 ms @ 16 kHz
-const STT_COND_NOISE_GATE_RATIO: f32 = 1.5;
-const STT_COND_NOISE_GATE_FLOOR: f32 = 0.25;
-const STT_COND_TARGET_RMS: f32 = 0.10;
+/// Gentle pre-STT capture conditioning constants (`16 kHz` mono).
+/// No harsh frame gate and no +18 dB AGC — preserves soft consonants and quiet speech dynamics.
+const STT_COND_HPF_HZ: f32 = 80.0;
+const STT_COND_TARGET_RMS: f32 = 0.08;
 const STT_COND_TARGET_PEAK: f32 = 0.85;
-const STT_COND_MAX_GAIN: f32 = 8.0; // +18 dB max boost
+const STT_COND_MAX_GAIN: f32 = 2.5; // +8 dB gentle max boost
 const STT_COND_MIN_ACTIVE_RMS: f32 = 0.002;
 const STT_COND_SOFT_LIMIT_KNEE: f32 = 0.78;
 
@@ -425,9 +425,9 @@ impl AudioConditioner {
     }
 }
 
-/// Parallel speech-band bandpass sidechain filter (`300 Hz` 2nd-order HPF + `3400 Hz` 2nd-order LPF)
-/// for fallback energy VAD so fan/AC rumble, table bumps, and high-frequency hiss/clatter do not
-/// trigger or hold VAD open while full wideband `80 Hz+` audio is preserved for STT and age analysis.
+/// Parallel speech-band bandpass sidechain filter (`100 Hz` 2nd-order HPF + `4800 Hz` 2nd-order LPF)
+/// for fallback energy VAD so sub-bass rumble and ultra-high hiss do not trigger VAD while adult male
+/// F0 (~110 Hz), female F0 (~220 Hz), and fricatives (up to ~4.8 kHz) are preserved cleanly.
 #[derive(Debug, Clone)]
 pub struct VadBandpassFilter {
     hpf: BiquadFilter,
@@ -445,7 +445,7 @@ impl VadBandpassFilter {
         }
     }
 
-    /// Process a single sample through the `300 Hz`–`3400 Hz` bandpass sidechain.
+    /// Process a single sample through the `100 Hz`–`4800 Hz` bandpass sidechain.
     pub fn process_sample(&mut self, x: f32) -> f32 {
         if !x.is_finite() {
             self.reset();
@@ -477,92 +477,36 @@ impl VadBandpassFilter {
     }
 }
 
-/// Lightweight pure-Rust adaptive noise-gate and bounded RMS+peak AGC for `16 kHz` pre-STT PCM.
+/// Gentle pure-Rust pre-STT conditioning for `16 kHz` mono PCM.
 ///
 /// 1. Sanitizes non-finite samples to `0.0`.
-/// 2. Computes `20 ms` (`320`-sample) frame RMS and estimates `noise_rms` from the lowest 20th-percentile frames.
-/// 3. Gently attenuates pure-noise frames well below `1.5 * noise_rms` via smooth downward expansion
-///    (floor `0.25`, linearly interpolated across frames so soft Tamil consonants and English word
-///    endings are never hard-clipped or clicky).
-/// 4. Normalizes active-speech RMS toward `0.10` with peak capped at `<= 0.85` and gain bounded to
-///    `8.0x` (`+18 dB`), skipped when `active_rms < 0.002` so background hiss is never amplified.
-/// 5. Applies smooth `tanh` knee soft-limiting and strict clamp to `[-0.98, 0.98]`.
+/// 2. Applies a gentle `80 Hz` 2nd-order Butterworth high-pass filter (no harsh 20 ms gate).
+/// 3. Applies soft bounded RMS+peak normalization (gain capped at `2.5x` / `+8 dB`, skipped when
+///    overall RMS `< 0.002` so background hiss is never amplified).
+/// 4. Applies smooth `tanh` knee soft-limiting and strict clamp to `[-0.98, 0.98]`.
 pub fn condition_stt_pcm_16k(samples: &mut [f32]) {
     if samples.is_empty() {
         return;
     }
 
+    let mut hpf = BiquadFilter::highpass_butterworth_2nd(
+        TARGET_SAMPLE_RATE_HZ as f32,
+        STT_COND_HPF_HZ,
+        BUTTERWORTH_2ND_Q,
+    );
     for s in samples.iter_mut() {
-        if !s.is_finite() {
-            *s = 0.0;
-        }
-    }
-
-    let num_frames = samples.len().div_ceil(STT_COND_FRAME_SAMPLES);
-    let mut frame_rms = Vec::with_capacity(num_frames);
-    for chunk in samples.chunks(STT_COND_FRAME_SAMPLES) {
-        frame_rms.push(compute_rms(chunk));
-    }
-
-    let mut sorted_rms = frame_rms.clone();
-    sorted_rms.sort_by(f32::total_cmp);
-    let q20_idx = ((sorted_rms.len() - 1) * 20) / 100;
-    let noise_rms = sorted_rms[q20_idx];
-
-    // Smooth downward expansion for quiet noise-only frames.
-    let gate_threshold = noise_rms * STT_COND_NOISE_GATE_RATIO;
-    let mut gate_gains = Vec::with_capacity(num_frames);
-    for &rms in &frame_rms {
-        let g = if gate_threshold > 1e-6 && rms < gate_threshold {
-            let ratio = (rms / gate_threshold).clamp(0.0, 1.0);
-            (ratio * ratio).clamp(STT_COND_NOISE_GATE_FLOOR, 1.0)
+        *s = if s.is_finite() {
+            hpf.process_sample(*s)
         } else {
-            1.0
+            hpf.reset();
+            0.0
         };
-        gate_gains.push(g);
     }
 
-    // Apply frame gate gains with linear interpolation between frame midpoints to avoid steps.
-    let mut prev_gain = gate_gains[0];
-    for (frame_idx, chunk) in samples.chunks_mut(STT_COND_FRAME_SAMPLES).enumerate() {
-        let target_gain = gate_gains[frame_idx];
-        let len = chunk.len() as f32;
-        for (i, s) in chunk.iter_mut().enumerate() {
-            let t = if len > 1.0 {
-                i as f32 / (len - 1.0)
-            } else {
-                1.0
-            };
-            *s *= prev_gain + (target_gain - prev_gain) * t;
-        }
-        prev_gain = target_gain;
-    }
-
-    // Estimate active-speech RMS from frames above the noise gate.
-    let active_cutoff = gate_threshold.max(STT_COND_MIN_ACTIVE_RMS);
-    let mut active_sum_sq = 0.0_f64;
-    let mut active_count = 0usize;
-    for chunk in samples.chunks(STT_COND_FRAME_SAMPLES) {
-        let r = compute_rms(chunk);
-        if r >= active_cutoff {
-            for &s in chunk {
-                let v = f64::from(s);
-                active_sum_sq += v * v;
-            }
-            active_count += chunk.len();
-        }
-    }
-
-    let active_rms = if active_count > 0 {
-        (active_sum_sq / active_count as f64).sqrt() as f32
-    } else {
-        let q75_idx = ((sorted_rms.len() - 1) * 75) / 100;
-        sorted_rms[q75_idx]
-    };
-
-    let agc_gain = if active_rms >= STT_COND_MIN_ACTIVE_RMS {
+    let overall_rms = compute_rms(samples);
+    let gain = if overall_rms >= STT_COND_MIN_ACTIVE_RMS {
         let max_peak = samples.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
-        let rms_gain = (STT_COND_TARGET_RMS / active_rms).min(STT_COND_MAX_GAIN);
+        let rms_gain = (STT_COND_TARGET_RMS / overall_rms).min(STT_COND_MAX_GAIN);
         let peak_gain = if max_peak > 1e-6 {
             STT_COND_TARGET_PEAK / max_peak
         } else {
@@ -575,7 +519,7 @@ pub fn condition_stt_pcm_16k(samples: &mut [f32]) {
 
     let headroom = OUTPUT_HARD_CLAMP_CEILING - STT_COND_SOFT_LIMIT_KNEE;
     for s in samples.iter_mut() {
-        let scaled = *s * agc_gain;
+        let scaled = *s * gain;
         let abs = scaled.abs();
         let limited = if abs <= STT_COND_SOFT_LIMIT_KNEE {
             scaled
@@ -1269,7 +1213,7 @@ impl OutputPcmConditioner {
 /// 2. Apply DC-blocking high-pass filter (`DC_BLOCKER_POLE = 0.995`),
 /// 3. Sinc-resample from `src_rate_hz` to `dst_rate_hz` via `rubato::Async::<f32>::new_sinc`,
 /// 4. Smoothly soft-limit peaks to `<= 0.84` (`OUTPUT_SOFT_LIMIT_CEILING`),
-/// 5. Apply `10 ms` raised-cosine (`0.5 * (1 - cos(pi * t))`) fade-in and fade-out,
+/// 5. Apply `8 ms` raised-cosine (`0.5 * (1 - cos(pi * t))`) fade-in and fade-out,
 /// 6. Adapt mono to interleaved `dst_channels` (e.g. stereo).
 pub fn condition_output_pcm(
     mono_samples: &[f32],
@@ -1320,7 +1264,7 @@ fn raised_cosine_fade_gain(pos: usize, fade_len: usize) -> f32 {
 }
 
 /// Apply a smooth raised-cosine (`0.5 * (1 - cos(pi * t))`) fade-in and fade-out envelope
-/// of `fade_ms` duration (e.g., `10 ms` = [`OUTPUT_FADE_MS`]) to eliminate boundary clicks/pops.
+/// of `fade_ms` duration (e.g., `8 ms` = [`OUTPUT_FADE_MS`]) to eliminate boundary clicks/pops.
 pub fn apply_raised_cosine_fade(samples: &mut [f32], sample_rate_hz: u32, fade_ms: u32) {
     if samples.len() <= 1 || sample_rate_hz == 0 || fade_ms == 0 {
         return;
@@ -1802,20 +1746,20 @@ mod tests {
     }
 
     #[test]
-    fn apply_raised_cosine_fade_smooths_18ms_boundaries_and_preserves_middle() {
+    fn apply_raised_cosine_fade_smooths_8ms_boundaries_and_preserves_middle() {
         assert_eq!(OUTPUT_TARGET_SAMPLE_RATE_HZ, 48_000);
-        assert_eq!(OUTPUT_FADE_MS, 18);
+        assert_eq!(OUTPUT_FADE_MS, 8);
         let mut samples = vec![1.0_f32; 4_800]; // 100 ms @ 48 kHz
         apply_raised_cosine_fade(&mut samples, OUTPUT_TARGET_SAMPLE_RATE_HZ, OUTPUT_FADE_MS);
-        // 18 ms @ 48 kHz = 864 samples fade-in & fade-out (midpoint at 432).
+        // 8 ms @ 48 kHz = 384 samples fade-in & fade-out (midpoint at 192).
         assert!(samples[0].abs() < 1e-6);
-        assert!((samples[432] - 0.5).abs() < 0.02);
+        assert!((samples[192] - 0.5).abs() < 0.02);
         assert!((samples[2_400] - 1.0).abs() < 1e-6);
         assert!(samples[samples.len() - 1].abs() < 1e-6);
     }
 
     #[test]
-    fn vad_bandpass_filter_attenuates_rumble_and_hiss_while_preserving_speech_band() {
+    fn vad_bandpass_filter_preserves_voice_fundamentals_and_fricatives() {
         let fs = 16_000_u32;
         let settle = 3_200_usize;
         let measure = 3_200_usize;
@@ -1833,26 +1777,51 @@ mod tests {
             20.0 * (in_rms / out_rms).log10()
         };
 
+        let atten_30 = measure_bp(30.0);
         let atten_60 = measure_bp(60.0);
-        let atten_6k = measure_bp(6_000.0);
+        let atten_110 = measure_bp(110.0);
+        let atten_220 = measure_bp(220.0);
+        let atten_320 = measure_bp(320.0);
         let loss_1k = measure_bp(1_000.0);
+        let atten_4500 = measure_bp(4_500.0);
+        let atten_7k = measure_bp(7_000.0);
 
         assert!(
-            atten_60 >= 25.0,
-            "expected 60 Hz rumble attenuated >= 25 dB, got {atten_60:.1} dB"
+            atten_30 >= 18.0,
+            "expected 30 Hz sub-bass attenuated >= 18 dB, got {atten_30:.2} dB"
         );
         assert!(
-            atten_6k >= 9.0,
-            "expected 6 kHz hiss attenuated >= 9 dB, got {atten_6k:.1} dB"
+            atten_60 >= 8.0,
+            "expected 60 Hz rumble attenuated >= 8 dB, got {atten_60:.2} dB"
+        );
+        assert!(
+            atten_110 <= 4.0,
+            "expected 110 Hz male F0 preserved <= 4 dB loss, got {atten_110:.2} dB"
+        );
+        assert!(
+            atten_220 <= 4.0,
+            "expected 220 Hz female F0 preserved <= 4 dB loss, got {atten_220:.2} dB"
+        );
+        assert!(
+            atten_320 <= 4.0,
+            "expected 320 Hz child F0 preserved <= 4 dB loss, got {atten_320:.2} dB"
         );
         assert!(
             loss_1k.abs() <= 1.0,
             "expected 1 kHz speech preserved <= 1 dB loss, got {loss_1k:.2} dB"
         );
+        assert!(
+            atten_4500 <= 4.0,
+            "expected 4.5 kHz fricatives preserved <= 4 dB loss, got {atten_4500:.2} dB"
+        );
+        assert!(
+            atten_7k >= 8.0,
+            "expected 7 kHz hiss attenuated >= 8 dB, got {atten_7k:.2} dB"
+        );
     }
 
     #[test]
-    fn condition_stt_pcm_16k_boosts_quiet_speech_suppresses_noise_and_skips_silence() {
+    fn condition_stt_pcm_16k_applies_gentle_hpf_and_bounded_normalization() {
         // 1. Near-silence hiss (< 0.002 RMS) must NOT be amplified.
         let mut quiet_hiss: Vec<f32> = (0..8_000)
             .map(|i| 0.0005 * (2.0 * PI * 500.0 * i as f64 / 16_000.0).sin() as f32)
@@ -1865,7 +1834,7 @@ mod tests {
             "quiet hiss was amplified: before={before_rms:.6}, after={after_rms:.6}"
         );
 
-        // 2. Quiet speech (RMS ~0.014) over low noise gets bounded gain toward ~0.10 without clipping.
+        // 2. Quiet speech gets gentle bounded boost (<= 2.5x, no +18 dB AGC, no harsh gate).
         let mut buf = Vec::with_capacity(16_000);
         for i in 0..8_000 {
             let n = 0.001 * (2.0 * PI * 180.0 * i as f64 / 16_000.0).sin() as f32;
@@ -1875,26 +1844,18 @@ mod tests {
             let s = 0.02 * (2.0 * PI * 440.0 * i as f64 / 16_000.0).sin() as f32;
             buf.push(s);
         }
-        let noise_before = compute_rms(&buf[..4_000]);
         let speech_before = compute_rms(&buf[8_000..]);
         condition_stt_pcm_16k(&mut buf);
-        let noise_after = compute_rms(&buf[..4_000]);
         let speech_after = compute_rms(&buf[8_000..]);
         let peak = buf.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
 
         assert!(
-            speech_after > speech_before * 4.0,
-            "quiet speech should be boosted"
+            speech_after > speech_before * 1.5 && speech_after <= speech_before * 2.6,
+            "expected gentle bounded gain (1.5x..2.6x), before={speech_before:.4}, after={speech_after:.4}"
         );
         assert!(
             peak <= OUTPUT_HARD_CLAMP_CEILING,
             "peak {peak} exceeded clamp"
-        );
-        let snr_before = 20.0 * (speech_before / noise_before.max(1e-7)).log10();
-        let snr_after = 20.0 * (speech_after / noise_after.max(1e-7)).log10();
-        assert!(
-            snr_after > snr_before + 3.0,
-            "expected SNR improvement > 3 dB, before={snr_before:.1}, after={snr_after:.1}"
         );
 
         // 3. Hot input is soft-limited and clamped cleanly inside [-0.98, 0.98].

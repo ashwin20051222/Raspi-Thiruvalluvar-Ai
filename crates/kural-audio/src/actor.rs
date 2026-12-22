@@ -25,20 +25,30 @@ use tokio::sync::{mpsc, oneshot, watch};
 const ACTOR_TICK_MS: u64 = 16;
 const STREAM_ACTIVE_TICK_MS: u64 = 4;
 const COMMAND_QUEUE_CAP: usize = 64;
-const TRAILING_SILENCE_MS: u32 = 850;
+const TRAILING_SILENCE_MS: u32 = 1_400;
 const DEFAULT_TTS_CACHE_MAX_ENTRIES: usize = 16;
 const WATCHDOG_TIMEOUT_MS: u64 = 500;
 const REOPEN_BACKOFF_MS: [u64; 3] = [500, 1000, 2000];
 const MAX_TICKS_RING_DRAIN_CHUNKS: usize = 16;
-/// Pre-buffer window (`140 ms`) held before starting streaming playback to prevent Pi 4 underruns
-/// while keeping time-to-first-audio snappy.
-pub const STREAM_PREBUFFER_MS: u64 = 140;
+/// Pre-buffer window (`220 ms`) held before starting streaming playback to prevent Pi 4 underruns.
+pub const STREAM_PREBUFFER_MS: u64 = 220;
 const OUTPUT_RING_CAPACITY_SECS: usize = 6;
 const MAX_STREAM_FRAMES_PER_TICK: usize = 256;
 /// Trailing zero-PCM silence appended after completed speech/SFX so the ALSA/PipeWire hardware
 /// buffer drains the final spoken syllable (especially Tamil word endings) before capture or the
 /// next utterance interrupts playback. Cancellation via `stop_and_clear()` remains instant.
-pub(crate) const OUTPUT_TAIL_SILENCE_MS: u32 = 80;
+pub(crate) const OUTPUT_TAIL_SILENCE_MS: u32 = 160;
+
+fn log_captured_utterance(captured: &CapturedAudio, trailing_silence_ms: u32) {
+    let peak = captured.samples_16k.iter().fold(0.0_f32, |acc, &s| {
+        if s.is_finite() { acc.max(s.abs()) } else { acc }
+    });
+    let duration_ms = (captured.samples_16k.len() as u64 * 1000) / u64::from(TARGET_SAMPLE_RATE_HZ);
+    eprintln!(
+        "kural-audio capture complete: rms={:.4} peak={:.4} voiced_ms={} duration_ms={} trailing_silence_ms={}",
+        captured.rms_level, peak, captured.voiced_ms, duration_ms, trailing_silence_ms
+    );
+}
 
 fn append_trailing_silence_interleaved(
     buf: &mut Vec<f32>,
@@ -424,6 +434,7 @@ impl WatchdogState {
 enum ActorCommand {
     StartCapture {
         mode: CaptureMode,
+        trailing_silence_ms: Option<u32>,
         reply: oneshot::Sender<Result<CapturedAudio, AudioError>>,
     },
     FinishCapture {
@@ -624,8 +635,12 @@ impl AudioHandle {
     /// Start a capture session (`FixedAgeSample` or `VadCommand`) guarded by `ListenStart` and
     /// `earcon_guard_ms`.
     pub async fn start_capture(&self, mode: CaptureMode) -> Result<CapturedAudio, AudioError> {
-        self.call(|reply| ActorCommand::StartCapture { mode, reply })
-            .await
+        self.call(|reply| ActorCommand::StartCapture {
+            mode,
+            trailing_silence_ms: None,
+            reply,
+        })
+        .await
     }
 
     /// Enqueue `StartCapture` synchronously onto the actor FIFO channel and return a `'static`
@@ -635,8 +650,22 @@ impl AudioHandle {
         &self,
         mode: CaptureMode,
     ) -> impl std::future::Future<Output = Result<CapturedAudio, AudioError>> + Send + 'static {
+        self.start_capture_queued_with_trailing_silence(mode, None)
+    }
+
+    /// Same as [`start_capture_queued`](Self::start_capture_queued) with an optional per-capture
+    /// VAD trailing-silence override (e.g., `2000 ms` for Practice recitation pauses).
+    pub fn start_capture_queued_with_trailing_silence(
+        &self,
+        mode: CaptureMode,
+        trailing_silence_ms: Option<u32>,
+    ) -> impl std::future::Future<Output = Result<CapturedAudio, AudioError>> + Send + 'static {
         let (tx, rx) = oneshot::channel();
-        self.send_cmd_nowait(ActorCommand::StartCapture { mode, reply: tx });
+        self.send_cmd_nowait(ActorCommand::StartCapture {
+            mode,
+            trailing_silence_ms,
+            reply: tx,
+        });
         async move {
             rx.await.map_err(|_| {
                 AudioError::StreamError("audio actor dropped capture reply channel".to_string())
@@ -1534,6 +1563,7 @@ struct InputCaptureSlot {
 
 struct ActiveCaptureJob {
     mode: CaptureMode,
+    trailing_silence_ms: u32,
     framer: Option<UtteranceFramer>,
     reply: oneshot::Sender<Result<CapturedAudio, AudioError>>,
     pending_16k: Vec<f32>,
@@ -1701,7 +1731,7 @@ impl AudioActor {
         let _ = health_tx.send(health);
 
         let effective_earcon_guard_ms = match &output {
-            OutputSink::Hardware { .. } => config.earcon_guard_ms.max(350),
+            OutputSink::Hardware { .. } => config.earcon_guard_ms.max(160),
             #[cfg(test)]
             OutputSink::Simulated { .. } => config.earcon_guard_ms,
             OutputSink::Unavailable => config.earcon_guard_ms,
@@ -1796,8 +1826,12 @@ impl AudioActor {
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             match cmd {
                 ActorCommand::Shutdown => return false,
-                ActorCommand::StartCapture { mode, reply } => {
-                    self.handle_start_capture(mode, reply, now);
+                ActorCommand::StartCapture {
+                    mode,
+                    trailing_silence_ms,
+                    reply,
+                } => {
+                    self.handle_start_capture(mode, trailing_silence_ms, reply, now);
                 }
                 ActorCommand::FinishCapture { reply } => {
                     self.handle_finish_capture();
@@ -1939,9 +1973,13 @@ impl AudioActor {
     fn handle_start_capture(
         &mut self,
         mode: CaptureMode,
+        trailing_silence_ms: Option<u32>,
         reply: oneshot::Sender<Result<CapturedAudio, AudioError>>,
         now: Instant,
     ) {
+        let trailing_silence_ms = trailing_silence_ms
+            .filter(|&ms| ms > 0)
+            .unwrap_or(TRAILING_SILENCE_MS);
         if !self.health.input_ok {
             let _ = reply.send(Err(AudioError::DeviceUnavailable(
                 "audio input device unavailable".to_string(),
@@ -1966,10 +2004,11 @@ impl AudioActor {
                 mode,
                 self.config.vad_threshold,
                 self.config.listening_timeout_ms,
-                TRAILING_SILENCE_MS,
+                trailing_silence_ms,
             );
             self.active_capture = Some(ActiveCaptureJob {
                 mode,
+                trailing_silence_ms,
                 framer: Some(framer),
                 reply,
                 pending_16k: Vec::new(),
@@ -2012,6 +2051,7 @@ impl AudioActor {
                 }
                 self.active_capture = Some(ActiveCaptureJob {
                     mode,
+                    trailing_silence_ms,
                     framer: None,
                     reply,
                     pending_16k: Vec::new(),
@@ -2024,13 +2064,14 @@ impl AudioActor {
                         mode,
                         self.config.vad_threshold,
                         self.config.listening_timeout_ms,
-                        TRAILING_SILENCE_MS,
+                        trailing_silence_ms,
                     ))
                 } else {
                     None
                 };
                 self.active_capture = Some(ActiveCaptureJob {
                     mode,
+                    trailing_silence_ms,
                     framer,
                     reply,
                     pending_16k: Vec::new(),
@@ -2055,10 +2096,11 @@ impl AudioActor {
                     job.mode,
                     self.config.vad_threshold,
                     self.config.listening_timeout_ms,
-                    TRAILING_SILENCE_MS,
+                    job.trailing_silence_ms,
                 )
             });
             let captured = framer.finish_now_with_tail(&job.pending_16k);
+            log_captured_utterance(&captured, job.trailing_silence_ms);
             let _ = job.reply.send(Ok(captured));
             self.publish_rms(0.0);
             self.publish_state();
@@ -2553,7 +2595,7 @@ impl AudioActor {
 
             // Always feed AudioConditioner continuously so 4th-order 80 Hz HPF and 50/60 Hz
             // notch biquad state stays settled without step-response spikes.
-            // Note: EnergyZcrVad runs its own parallel 300-3400 Hz VadBandpassFilter sidechain
+            // Note: EnergyZcrVad runs its own parallel 100-4800 Hz VadBandpassFilter sidechain
             // internally, so wideband 80 Hz+ conditioned PCM stays untouched for STT and age estimation.
             self.conditioner.process_in_place(&mut mono_16k);
 
@@ -2576,7 +2618,7 @@ impl AudioActor {
                             job.mode,
                             self.config.vad_threshold,
                             self.config.listening_timeout_ms,
-                            TRAILING_SILENCE_MS,
+                            job.trailing_silence_ms,
                         )
                     });
 
@@ -2589,6 +2631,7 @@ impl AudioActor {
                         Ok(FrameAction::CaptureComplete(captured)) => {
                             self.echo_guard.finish_capture();
                             if let Some(done_job) = self.active_capture.take() {
+                                log_captured_utterance(&captured, done_job.trailing_silence_ms);
                                 let _ = done_job.reply.send(Ok(captured));
                             }
                             publish_rms_to(&self.rms_tx, 0.0);
@@ -2889,7 +2932,7 @@ impl AudioActor {
                     job.mode,
                     self.config.vad_threshold,
                     self.config.listening_timeout_ms,
-                    TRAILING_SILENCE_MS,
+                    job.trailing_silence_ms,
                 ));
             }
         }
@@ -3761,7 +3804,7 @@ mod tests {
 
     #[tokio::test]
     async fn actor_stream_conditions_immediately_without_double_prebuffer_or_double_fade() {
-        assert_eq!(STREAM_PREBUFFER_MS, 140);
+        assert_eq!(STREAM_PREBUFFER_MS, 220);
         let cfg = AudioConfig {
             echo_cooldown_ms: 40,
             earcon_guard_ms: 20,
@@ -3921,7 +3964,7 @@ mod tests {
     }
 
     #[test]
-    fn ringbuf_playback_source_prebuffers_140ms_at_48khz_and_finishes_cleanly() {
+    fn ringbuf_playback_source_prebuffers_220ms_at_48khz_and_finishes_cleanly() {
         use rodio::Source;
 
         let (mut writer, mut source) =
@@ -3929,29 +3972,29 @@ mod tests {
         assert_eq!(source.sample_rate().get(), 48_000);
         assert_eq!(source.channels().get(), 2);
 
-        // 140 ms @ 48 kHz stereo = 13_440 samples. Pushing 6_720 keeps pre-buffer silent with 0 underruns.
-        writer.push_interleaved(&vec![0.25_f32; 6_720]);
+        // 220 ms @ 48 kHz stereo = 21_120 samples. Pushing 10_560 keeps pre-buffer silent with 0 underruns.
+        writer.push_interleaved(&vec![0.25_f32; 10_560]);
         for _ in 0..8 {
             assert_eq!(source.next(), Some(0.0));
         }
         assert_eq!(writer.underruns(), 0);
 
-        // Crossing 13_440 threshold releases queued samples immediately.
-        writer.push_interleaved(&vec![0.5_f32; 6_720]);
+        // Crossing 21_120 threshold releases queued samples immediately.
+        writer.push_interleaved(&vec![0.5_f32; 10_560]);
         let mut played = Vec::new();
         writer.mark_finished();
         for s in &mut source {
             played.push(s);
         }
-        assert_eq!(played.len(), 13_440);
+        assert_eq!(played.len(), 21_120);
         assert!((played[0] - 0.25).abs() < 1e-6);
-        assert!((played[6_720] - 0.5).abs() < 1e-6);
+        assert!((played[10_560] - 0.5).abs() < 1e-6);
         assert_eq!(writer.underruns(), 0);
 
         // Stop immediately halts source iteration.
         let (mut w2, mut s2) =
             create_ringbuf_playback_pair(48_000, 2, STREAM_PREBUFFER_MS).expect("ring pair 2");
-        w2.push_interleaved(&vec![0.1_f32; 13_440]);
+        w2.push_interleaved(&vec![0.1_f32; 21_120]);
         assert!((s2.next().unwrap() - 0.1).abs() < 1e-6);
         w2.stop();
         assert_eq!(s2.next(), None);

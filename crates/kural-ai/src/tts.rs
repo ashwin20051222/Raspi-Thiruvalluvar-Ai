@@ -19,8 +19,10 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// Silent pause duration inserted between Thirukkural Adi 1 and Adi 2 (`290 ms`).
-pub const COUPLET_PAUSE_MS: u32 = 290;
+/// Silent pause duration inserted between Thirukkural Adi 1 and Adi 2 (`250 ms`).
+/// Combined with the `80 ms` release guard and `60 ms` internal chunk pad, total perceived
+/// inter-Adi silence stays a crisp natural `~320–390 ms`.
+pub const COUPLET_PAUSE_MS: u32 = 250;
 /// Silent pause duration inserted between newline-separated prose lines (`220 ms`).
 pub const LINE_PAUSE_MS: u32 = 220;
 /// Silent pause duration inserted at commas, semicolons, and colons (`160 ms`).
@@ -31,8 +33,8 @@ pub const SENTENCE_PAUSE_MS: u32 = 450;
 /// Human prosody synthesis parameters for `sherpa-onnx` VITS models.
 pub const VITS_NOISE_SCALE: f32 = 0.62;
 pub const VITS_NOISE_W: f32 = 0.78;
-pub const VITS_LENGTH_SCALE_TAMIL: f32 = 1.02;
-pub const VITS_LENGTH_SCALE_ENGLISH: f32 = 1.00;
+pub const VITS_LENGTH_SCALE_TAMIL: f32 = 1.08;
+pub const VITS_LENGTH_SCALE_ENGLISH: f32 = 1.03;
 const VITS_NOISE_SCALE_ENGLISH: f32 = 0.667;
 const VITS_NOISE_W_ENGLISH: f32 = 0.80;
 
@@ -1115,9 +1117,13 @@ impl SpeechEngine {
 
     fn compute_active_tts_fingerprint(&self, lang: Language) -> u64 {
         let model_fp = compute_tts_model_fingerprint(&self.models_dir, lang);
+        let (ns, nw, ls) = prosody_params_from_config(lang, &self.ai_cfg);
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         hash = fnv1a_update(hash, self.tts_backend_name().as_bytes());
-        fnv1a_update(hash, &model_fp.to_le_bytes())
+        hash = fnv1a_update(hash, &model_fp.to_le_bytes());
+        hash = fnv1a_update(hash, &ns.to_bits().to_le_bytes());
+        hash = fnv1a_update(hash, &nw.to_bits().to_le_bytes());
+        fnv1a_update(hash, &ls.to_bits().to_le_bytes())
     }
 
     /// Return the fingerprint identifying the currently loaded TTS backend + model for the active language.
@@ -1291,7 +1297,7 @@ impl SpeechEngine {
 
     /// Stream sentence-chunked `i16` mono PCM audio over `pcm_tx` with mid-stream cancellation.
     ///
-    /// Inserts [`COUPLET_PAUSE_MS`] (`290 ms`) between Tamil Adi 1 and Adi 2, [`LINE_PAUSE_MS`]
+    /// Inserts [`COUPLET_PAUSE_MS`] (`250 ms`) between Tamil Adi 1 and Adi 2, [`LINE_PAUSE_MS`]
     /// (`220 ms`) between other newline-separated lines, [`CLAUSE_PAUSE_MS`] (`160 ms`) at long
     /// internal clause breaks, and [`SENTENCE_PAUSE_MS`] (`450 ms`) between sentences and after
     /// couplets before explanations. Stops immediately with [`AiError::Cancelled`] if `cancel` is
@@ -2272,12 +2278,14 @@ fn ensure_terminal_punctuation(sentence: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// Trim trailing near-silence and flat low-energy vowel drone from a synthesized VITS chunk, apply
-/// smooth raised-cosine fade-in (`5 ms`) and fade-out (`32 ms`), and append clean digital silence
-/// (`100 ms` on final sentence, `40 ms` on internal chunks).
+/// smooth raised-cosine fade-in (`5 ms`) and fade-out (`20 ms`, strictly inside the release guard
+/// after the last active consonant frame), and append clean digital silence (`150 ms` on final
+/// sentence, `60 ms` on internal chunks).
 fn trim_and_taper_vits_chunk(samples: &mut Vec<i16>, sample_rate_hz: u32, is_final_sentence: bool) {
     if samples.is_empty() || sample_rate_hz == 0 {
         return;
     }
+    let pad_ms = if is_final_sentence { 150_u64 } else { 60_u64 };
     let frame_len = (sample_rate_hz / 100).max(1) as usize;
     let frame_rms: Vec<f32> = samples
         .chunks(frame_len)
@@ -2294,34 +2302,39 @@ fn trim_and_taper_vits_chunk(samples: &mut Vec<i16>, sample_rate_hz: u32, is_fin
         .collect();
 
     let peak_rms = frame_rms.iter().copied().fold(0.0_f32, f32::max);
-    let silence_thresh = (0.008_f32).max(peak_rms * 0.025);
+    // Low threshold (~-52 dBFS floor) so quiet final Tamil/English consonants
+    // (க், த், ன், ம், s, t, d, k) are never clipped.
+    let silence_thresh = (0.0025_f32).max(peak_rms * 0.012);
     let last_active_frame = frame_rms.iter().rposition(|&r| r >= silence_thresh);
 
     let Some(last_active) = last_active_frame else {
         samples.clear();
-        let pad_ms = if is_final_sentence { 100_u64 } else { 40_u64 };
         let pad_samples = ((u64::from(sample_rate_hz) * pad_ms) / 1000) as usize;
         samples.resize(pad_samples, 0);
         return;
     };
 
-    // Keep up to 2 frames (~20 ms) of natural room release after the last active frame.
-    let mut trimmed_frames = (last_active + 1 + 2).min(frame_rms.len());
+    // Keep up to 8 frames (~80 ms) of natural room release after the last active frame.
+    const RELEASE_GUARD_FRAMES: usize = 8;
+    let mut trimmed_frames = (last_active + 1 + RELEASE_GUARD_FRAMES).min(frame_rms.len());
+    let mut drone_trimmed = false;
 
     // Trailing drone / sustained low-energy vowel hum guard:
-    // If trailing frames (ignoring up to 2 soft release frames < 0.008) sit flatly in
-    // [0.008, peak_rms * 0.14) for > 180 ms (> 18 frames) with low variance, trim back to
-    // ~120 ms (12 frames) past the end of the last real syllable burst.
-    let drone_lower = 0.008_f32;
-    let drone_upper = peak_rms * 0.14;
+    // Require > 300 ms (> 30 frames) of steady flat drone in [silence_thresh, peak_rms * 0.08)
+    // before trimming back to ~140 ms (14 frames) past the end of the last real syllable burst.
+    let drone_lower = silence_thresh;
+    let drone_upper = peak_rms * 0.08;
     if drone_upper > drone_lower {
         let mut tail_end = trimmed_frames;
         let mut skipped_release = 0_usize;
-        while tail_end > 0 && skipped_release < 2 && frame_rms[tail_end - 1] < drone_lower {
+        while tail_end > 0
+            && skipped_release < RELEASE_GUARD_FRAMES
+            && frame_rms[tail_end - 1] < drone_lower
+        {
             tail_end -= 1;
             skipped_release += 1;
         }
-        let inspect_floor = tail_end.saturating_sub(60);
+        let inspect_floor = tail_end.saturating_sub(80);
         let last_syllable_frame = frame_rms[..tail_end]
             .iter()
             .rposition(|&r| r >= drone_upper);
@@ -2337,7 +2350,7 @@ fn trim_and_taper_vits_chunk(samples: &mut Vec<i16>, sample_rate_hz: u32, is_fin
                     break;
                 }
             }
-            if drone_run > 18 {
+            if drone_run > 30 {
                 let drone_slice = &frame_rms[tail_end - drone_run..tail_end];
                 let mean = drone_slice.iter().sum::<f32>() / (drone_slice.len() as f32);
                 let variance = drone_slice
@@ -2351,7 +2364,11 @@ fn trim_and_taper_vits_chunk(samples: &mut Vec<i16>, sample_rate_hz: u32, is_fin
                 let std_dev = variance.sqrt();
                 let cv = if mean > 1e-6 { std_dev / mean } else { 0.0 };
                 if cv < 0.45 {
-                    trimmed_frames = (last_syl + 1 + 12).min(trimmed_frames);
+                    let candidate = (last_syl + 1 + 14).min(trimmed_frames);
+                    if candidate < trimmed_frames {
+                        trimmed_frames = candidate;
+                        drone_trimmed = true;
+                    }
                 }
             }
         }
@@ -2360,13 +2377,13 @@ fn trim_and_taper_vits_chunk(samples: &mut Vec<i16>, sample_rate_hz: u32, is_fin
     let target_len = (trimmed_frames * frame_len).min(samples.len());
     samples.truncate(target_len);
 
-    // Smooth raised-cosine fade-in (5 ms) and fade-out (32 ms) for click-free stop.
+    // Smooth raised-cosine fade-in (5 ms) and fade-out (20 ms, strictly inside release guard after
+    // last_active so the final active consonant frame is never attenuated).
     let len = samples.len();
     if len > 0 {
         let raw_fade_in = ((u64::from(sample_rate_hz) * 5) / 1000) as usize;
-        let raw_fade_out = ((u64::from(sample_rate_hz) * 32) / 1000) as usize;
+        let raw_fade_out = ((u64::from(sample_rate_hz) * 20) / 1000) as usize;
         let fade_in_len = raw_fade_in.min(len / 2);
-        let fade_out_len = raw_fade_out.min(len - fade_in_len);
 
         for (i, sample) in samples.iter_mut().take(fade_in_len).enumerate() {
             let t = if fade_in_len > 1 {
@@ -2378,19 +2395,38 @@ fn trim_and_taper_vits_chunk(samples: &mut Vec<i16>, sample_rate_hz: u32, is_fin
             *sample = (f32::from(*sample) * gain).round() as i16;
         }
 
-        let fade_out_start = len - fade_out_len;
-        for (i, sample) in samples.iter_mut().skip(fade_out_start).enumerate() {
-            let t = if fade_out_len > 1 {
-                (i as f32) / ((fade_out_len - 1) as f32)
-            } else {
-                1.0
-            };
-            let gain = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
-            *sample = (f32::from(*sample) * gain).round() as i16;
+        let active_end_sample = if drone_trimmed {
+            len.saturating_sub(raw_fade_out)
+        } else {
+            ((last_active + 1) * frame_len).min(len)
+        };
+        let available_release = len.saturating_sub(active_end_sample);
+        if available_release > 0 {
+            let fade_out_len = raw_fade_out.min(available_release);
+            let fade_out_start = len - fade_out_len;
+            for (i, sample) in samples.iter_mut().skip(fade_out_start).enumerate() {
+                let t = if fade_out_len > 1 {
+                    (i as f32) / ((fade_out_len - 1) as f32)
+                } else {
+                    1.0
+                };
+                let gain = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+                *sample = (f32::from(*sample) * gain).round() as i16;
+            }
+        } else {
+            // Input ended directly on an active frame with zero trailing release: append a
+            // short click-free 20 ms cosine release tail without attenuating the active frame.
+            let last_sample = f32::from(samples[len - 1]);
+            let tail_len = raw_fade_out.max(1);
+            samples.reserve(tail_len);
+            for i in 0..tail_len {
+                let t = ((i + 1) as f32) / (tail_len as f32);
+                let gain = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+                samples.push((last_sample * gain).round() as i16);
+            }
         }
     }
 
-    let pad_ms = if is_final_sentence { 100_u64 } else { 40_u64 };
     let pad_samples = ((u64::from(sample_rate_hz) * pad_ms) / 1000) as usize;
     samples.resize(samples.len() + pad_samples, 0);
 }
@@ -4512,7 +4548,7 @@ mod tests {
 
     #[test]
     fn couplet_and_line_pauses_use_expected_durations() {
-        assert_eq!(COUPLET_PAUSE_MS, 290);
+        assert_eq!(COUPLET_PAUSE_MS, 250);
         assert_eq!(LINE_PAUSE_MS, 220);
         assert_eq!(CLAUSE_PAUSE_MS, 160);
         assert_eq!(SENTENCE_PAUSE_MS, 450);
@@ -4524,7 +4560,7 @@ mod tests {
         assert_eq!(plan[1], SynthStep::PauseMs(LINE_PAUSE_MS));
         assert_eq!(plan[3], SynthStep::PauseMs(SENTENCE_PAUSE_MS));
 
-        // 4+3 word Adi1 + Adi2 couplet chunks emit Speak(Adi1), PauseMs(290), Speak(Adi2),
+        // 4+3 word Adi1 + Adi2 couplet chunks emit Speak(Adi1), PauseMs(250), Speak(Adi2),
         // PauseMs(450), then explanation (short clause punctuation is not over-split).
         let couplet_plan = build_synthesis_plan(
             &[
@@ -4593,8 +4629,8 @@ mod tests {
     fn prosody_tuning_and_vits_model_priority_favor_human_grade_models() {
         assert!((VITS_NOISE_SCALE - 0.62).abs() < 1e-6);
         assert!((VITS_NOISE_W - 0.78).abs() < 1e-6);
-        assert!((VITS_LENGTH_SCALE_TAMIL - 1.02).abs() < 1e-6);
-        assert!((VITS_LENGTH_SCALE_ENGLISH - 1.00).abs() < 1e-6);
+        assert!((VITS_LENGTH_SCALE_TAMIL - 1.08).abs() < 1e-6);
+        assert!((VITS_LENGTH_SCALE_ENGLISH - 1.03).abs() < 1e-6);
 
         let defaults = AiConfig::default();
         let (ta_ns, ta_nw, ta_len) = prosody_params_from_config(Language::Tamil, &defaults);
@@ -4605,18 +4641,19 @@ mod tests {
         let custom = AiConfig {
             tts_noise_scale: 0.62,
             tts_noise_scale_w: 0.78,
-            tts_length_scale: 1.02,
+            tts_length_scale: 1.08,
             ..defaults
         };
         let (cta_ns, cta_nw, cta_len) = prosody_params_from_config(Language::Tamil, &custom);
         assert!((cta_ns - 0.62).abs() < 1e-6);
         assert!((cta_nw - 0.78).abs() < 1e-6);
-        assert!((cta_len - 1.02).abs() < 1e-6);
+        assert!((cta_len - 1.08).abs() < 1e-6);
 
+        // English keeps its own calibrated prosody protected from Tamil-tuned config values.
         let (en_ns, en_nw, en_len) = prosody_params_from_config(Language::English, &custom);
         assert!((en_ns - 0.667).abs() < 1e-6);
         assert!((en_nw - 0.80).abs() < 1e-6);
-        assert!((en_len - 1.00).abs() < 1e-6);
+        assert!((en_len - 1.03).abs() < 1e-6);
 
         let dir = TempDir::new().expect("tempdir");
         let en_low = dir.path().join("tts/en/vits-piper-en_US-lessac-low-int8");
@@ -4943,9 +4980,9 @@ mod tests {
         let orig_len = samples.len();
         trim_and_taper_vits_chunk(&mut samples, sr, true);
 
-        // Expect burst (20 frames) + ~120 ms release (12 frames) + 100 ms digital silence pad (10 frames) = 42 frames.
-        let expected_max = 43 * frame_len;
-        let pad_len = ((u64::from(sr) * 100) / 1000) as usize;
+        // Expect burst (20 frames) + 140 ms release (14 frames) + 150 ms digital silence pad (15 frames) = 49 frames.
+        let expected_max = 50 * frame_len;
+        let pad_len = ((u64::from(sr) * 150) / 1000) as usize;
         assert!(
             samples.len() < orig_len,
             "expected drone and tail silence trimmed"
@@ -4958,7 +4995,7 @@ mod tests {
         assert_eq!(samples[0], 0, "fade-in must start at zero");
         assert!(
             samples[samples.len() - pad_len..].iter().all(|&s| s == 0),
-            "final 100 ms must be pure digital silence"
+            "final 150 ms must be pure digital silence"
         );
         assert_eq!(
             samples[samples.len() - pad_len - 1],
@@ -4966,15 +5003,68 @@ mod tests {
             "fade-out must end at zero"
         );
 
-        // Non-final chunk appends 40 ms digital silence pad.
+        // Non-final chunk appends 60 ms digital silence pad.
         let mut short_chunk = vec![12_000_i16; 10 * frame_len];
         trim_and_taper_vits_chunk(&mut short_chunk, sr, false);
-        let pad_40 = ((u64::from(sr) * 40) / 1000) as usize;
+        let pad_60 = ((u64::from(sr) * 60) / 1000) as usize;
         assert_eq!(short_chunk[0], 0);
         assert!(
-            short_chunk[short_chunk.len() - pad_40..]
+            short_chunk[short_chunk.len() - pad_60..]
                 .iter()
-                .all(|&s| s == 0)
+                .all(|&s| s == 0),
+            "internal chunk final 60 ms must be pure digital silence"
+        );
+        assert_eq!(
+            short_chunk[short_chunk.len() - pad_60 - 1],
+            0,
+            "appended release tail must end at zero"
+        );
+    }
+
+    #[test]
+    fn trim_and_taper_vits_chunk_preserves_quiet_trailing_consonant_burst() {
+        let sr = 16_000_u32;
+        let frame_len = (sr / 100) as usize; // 160 samples per 10 ms frame
+
+        // 200 ms vowel core (~ -6 dBFS, peak ~16_000), 60 ms stop closure (digital silence),
+        // 40 ms quiet final consonant burst (~ -45 dBFS, sine amp ~260 -> RMS ~0.0056),
+        // followed by 250 ms trailing silence.
+        let mut samples = Vec::new();
+        for i in 0..(20 * frame_len) {
+            let phase = 2.0 * std::f32::consts::PI * 220.0 * (i as f32) / (sr as f32);
+            samples.push((phase.sin() * 16_000.0) as i16);
+        }
+        let closure_start = samples.len();
+        samples.resize(closure_start + 6 * frame_len, 0);
+        let burst_start = samples.len();
+        for i in 0..(4 * frame_len) {
+            let phase = 2.0 * std::f32::consts::PI * 3_200.0 * (i as f32) / (sr as f32);
+            samples.push((phase.sin() * 260.0) as i16);
+        }
+        let burst_end = samples.len();
+        let orig_burst = samples[burst_start..burst_end].to_vec();
+        samples.resize(burst_end + 25 * frame_len, 0);
+
+        trim_and_taper_vits_chunk(&mut samples, sr, true);
+
+        // Expect vowel (20) + closure (6) + burst (4) + 8-frame release guard (8) + 15-frame pad (15) = 53 frames.
+        let pad_len = ((u64::from(sr) * 150) / 1000) as usize;
+        let expected_len = (20 + 6 + 4 + 8) * frame_len + pad_len;
+        assert_eq!(
+            samples.len(),
+            expected_len,
+            "expected quiet -45 dBFS trailing consonant burst + 80 ms release + 150 ms zero pad preserved"
+        );
+        // Active trailing consonant samples must be completely unattenuated (fade-out sits strictly
+        // inside the 80 ms release guard after last_active).
+        assert_eq!(
+            &samples[burst_start..burst_end],
+            orig_burst.as_slice(),
+            "quiet trailing consonant burst must suffer zero attenuation"
+        );
+        assert!(
+            samples[samples.len() - pad_len..].iter().all(|&s| s == 0),
+            "final 150 ms must be clean digital silence"
         );
     }
 
